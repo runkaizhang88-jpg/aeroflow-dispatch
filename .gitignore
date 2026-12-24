@@ -13,6 +13,7 @@ env/
 *.log
 .env
 .env.local
+data/.external_cache/
 
 # OS & Editors
 .DS_Store

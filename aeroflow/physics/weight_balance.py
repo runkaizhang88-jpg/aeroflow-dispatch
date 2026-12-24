@@ -1,7 +1,14 @@
-"""Weight & Balance Index/%MAC trim solver and CG envelope geometry verifier."""
+"""
+Single-Source-of-Truth Weight & Balance solver:
+1. solve_payload_manifest(): Computes deterministic ZFW, ZFW Index, ZFW %MAC, and manifest_hash.
+2. solve_flight_loadsheet(): Combines the exact payload manifest with iterative fuel plan
+   so FuelPolicy and WeightBalance share identical ZFW/Payload truth.
+"""
 
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import Any, Dict, List
 
 
@@ -27,17 +34,27 @@ def point_in_cg_envelope(mac_pct: float, weight_kg: float, polygon: List[Dict[st
     return inside
 
 
-def solve_weight_balance(
+def _idx_to_mac(idx: float, weight_kg: float, wb: Dict[str, Any]) -> float:
+    ref = float(wb["ref_arm_m"])
+    k_val = float(wb["k_constant"])
+    c_val = float(wb["c_constant"])
+    lemac = float(wb["lemac_m"])
+    mac_len = float(wb["mac_m"])
+    arm = ref + (idx - c_val) * k_val / max(weight_kg, 1.0)
+    return round(((arm - lemac) / mac_len) * 100.0, 2)
+
+
+def solve_payload_manifest(
     *,
     aircraft: Dict[str, Any],
-    takeoff_fuel_kg: float,
-    trip_fuel_kg: float,
     pax_fwd: int,
     pax_mid: int,
     pax_aft: int,
     cargo_fwd_kg: float,
     cargo_aft_kg: float,
+    baggage_adjust_kg: float = 0.0,
 ) -> Dict[str, Any]:
+    """Compute canonical ZFW and ZFW CG manifest shared by both FuelPolicy and WeightBalance."""
     lim = aircraft["limits"]
     eff = aircraft["effective"]
     wb = aircraft["weight_balance"]
@@ -45,31 +62,17 @@ def solve_weight_balance(
 
     total_pax = pax_fwd + pax_mid + pax_aft
     pax_unit = float(wb["pax_weight_kg"])
-    payload_kg = total_pax * pax_unit + cargo_fwd_kg + cargo_aft_kg
+    cargo_total = cargo_fwd_kg + cargo_aft_kg + baggage_adjust_kg
+    payload_kg = total_pax * pax_unit + cargo_total
 
     oew = float(lim["oew_kg"])
     zfw = oew + payload_kg
-    tow = zfw + takeoff_fuel_kg
-    lw = tow - trip_fuel_kg
 
     ref = float(wb["ref_arm_m"])
     k_val = float(wb["k_constant"])
-    c_val = float(wb["c_constant"])
-    lemac = float(wb["lemac_m"])
-    mac_len = float(wb["mac_m"])
 
     def d_idx(weight: float, arm: float) -> float:
         return weight * (arm - ref) / k_val
-
-    def fuel_idx(fuel_kg: float) -> float:
-        wing_cap = float(st["wing_tank_cap_kg"])
-        wf = min(fuel_kg, wing_cap)
-        cf = max(0.0, fuel_kg - wing_cap)
-        return d_idx(wf, float(st["wing_fuel_arm_m"])) + d_idx(cf, float(st["center_fuel_arm_m"]))
-
-    def to_mac(idx: float, weight: float) -> float:
-        arm = ref + (idx - c_val) * k_val / max(weight, 1.0)
-        return round(((arm - lemac) / mac_len) * 100.0, 2)
 
     zfw_idx = (
         float(wb["doi"])
@@ -77,25 +80,81 @@ def solve_weight_balance(
         + d_idx(pax_mid * pax_unit, float(st["mid_cabin_arm_m"]))
         + d_idx(pax_aft * pax_unit, float(st["aft_cabin_arm_m"]))
         + d_idx(cargo_fwd_kg, float(st["fwd_cargo_arm_m"]))
-        + d_idx(cargo_aft_kg, float(st["aft_cargo_arm_m"]))
+        + d_idx(cargo_aft_kg + baggage_adjust_kg, float(st["aft_cargo_arm_m"]))
     )
+    zfw_mac = _idx_to_mac(zfw_idx, zfw, wb)
+    zfw_in_env = point_in_cg_envelope(zfw_mac, zfw, wb["envelope_polygon"])
+    zfw_ok = zfw <= eff["mzfw_kg"]
+    seats_ok = total_pax <= int(aircraft["seats"])
+
+    canonical = {
+        "aircraft_code": aircraft["code"],
+        "registration": aircraft.get("registration", ""),
+        "oew_kg": round(oew),
+        "pax_fwd": pax_fwd,
+        "pax_mid": pax_mid,
+        "pax_aft": pax_aft,
+        "total_pax": total_pax,
+        "max_seats": int(aircraft["seats"]),
+        "cargo_fwd_kg": round(cargo_fwd_kg),
+        "cargo_aft_kg": round(cargo_aft_kg + baggage_adjust_kg),
+        "cargo_total_kg": round(cargo_total),
+        "payload_kg": round(payload_kg),
+        "zfw_kg": round(zfw),
+        "mzfw_kg": round(eff["mzfw_kg"]),
+        "zfw_index": round(zfw_idx, 2),
+        "zfw_mac": zfw_mac,
+        "zfw_in_env": zfw_in_env,
+        "zfw_ok": zfw_ok,
+        "seats_ok": seats_ok,
+    }
+    digest = hashlib.sha256(json.dumps(canonical, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    canonical["manifest_hash"] = digest
+    return canonical
+
+
+def solve_flight_loadsheet(
+    *,
+    aircraft: Dict[str, Any],
+    manifest: Dict[str, Any],
+    takeoff_fuel_kg: float,
+    trip_fuel_kg: float,
+) -> Dict[str, Any]:
+    """Compute TOW/LW mass & CG envelope directly from the canonical payload manifest."""
+    eff = aircraft["effective"]
+    wb = aircraft["weight_balance"]
+    st = wb["stations"]
+
+    zfw = float(manifest["zfw_kg"])
+    zfw_idx = float(manifest["zfw_index"])
+    tow = zfw + takeoff_fuel_kg
+    lw = tow - trip_fuel_kg
+
+    ref = float(wb["ref_arm_m"])
+    k_val = float(wb["k_constant"])
+
+    def fuel_idx(fuel_kg: float) -> float:
+        wing_cap = float(st["wing_tank_cap_kg"])
+        wf = min(fuel_kg, wing_cap)
+        cf = max(0.0, fuel_kg - wing_cap)
+        return (wf * (float(st["wing_fuel_arm_m"]) - ref) + cf * (float(st["center_fuel_arm_m"]) - ref)) / k_val
+
     tow_idx = zfw_idx + fuel_idx(takeoff_fuel_kg)
     rem_fuel = max(0.0, takeoff_fuel_kg - trip_fuel_kg)
     lw_idx = zfw_idx + fuel_idx(rem_fuel)
 
-    zfw_mac = to_mac(zfw_idx, zfw)
-    tow_mac = to_mac(tow_idx, tow)
-    lw_mac = to_mac(lw_idx, lw)
+    tow_mac = _idx_to_mac(tow_idx, tow, wb)
+    lw_mac = _idx_to_mac(lw_idx, lw, wb)
 
     poly = wb["envelope_polygon"]
-    zfw_in = point_in_cg_envelope(zfw_mac, zfw, poly)
+    zfw_in = bool(manifest["zfw_in_env"])
     tow_in = point_in_cg_envelope(tow_mac, tow, poly)
     lw_in = point_in_cg_envelope(lw_mac, lw, poly)
 
-    zfw_ok = zfw <= eff["mzfw_kg"]
+    zfw_ok = bool(manifest["zfw_ok"])
     tow_ok = tow <= eff["mtow_kg"]
     lw_ok = lw <= eff["mlw_kg"]
-    seats_ok = total_pax <= int(aircraft["seats"])
+    seats_ok = bool(manifest["seats_ok"])
     cg_ok = zfw_in and tow_in and lw_in
 
     underload_kg = round(min(eff["mzfw_kg"] - zfw, eff["mtow_kg"] - tow, eff["mlw_kg"] - lw))
@@ -103,29 +162,30 @@ def solve_weight_balance(
         [("MZFW", eff["mzfw_kg"] - zfw), ("MTOW", eff["mtow_kg"] - tow), ("MLW", eff["mlw_kg"] - lw)],
         key=lambda x: x[1],
     )[0]
-
-    # Stabilizer trim recommendation (linearized schedule vs %MAC)
     stab_trim_units = round(max(2.0, min(8.0, 7.2 - (tow_mac - 10.0) * 0.14)), 1)
 
     return {
-        "total_pax": total_pax,
-        "max_seats": int(aircraft["seats"]),
+        "manifest_hash": manifest["manifest_hash"],
+        "total_pax": manifest["total_pax"],
+        "max_seats": manifest["max_seats"],
         "seats_ok": seats_ok,
-        "cargo_total_kg": round(cargo_fwd_kg + cargo_aft_kg),
-        "payload_kg": round(payload_kg),
-        "oew_kg": round(oew),
-        "zfw_kg": round(zfw),
+        "cargo_total_kg": manifest["cargo_total_kg"],
+        "payload_kg": manifest["payload_kg"],
+        "oew_kg": manifest["oew_kg"],
+        "zfw_kg": manifest["zfw_kg"],
         "mzfw_kg": round(eff["mzfw_kg"]),
+        "takeoff_fuel_kg": round(takeoff_fuel_kg),
+        "trip_fuel_kg": round(trip_fuel_kg),
         "tow_kg": round(tow),
         "effective_mtow_kg": round(eff["mtow_kg"]),
         "lw_kg": round(lw),
         "effective_mlw_kg": round(eff["mlw_kg"]),
         "underload_kg": underload_kg,
         "limiting_weight": limiting_stage,
-        "zfw_index": round(zfw_idx, 2),
+        "zfw_index": manifest["zfw_index"],
         "tow_index": round(tow_idx, 2),
         "lw_index": round(lw_idx, 2),
-        "zfw_mac": zfw_mac,
+        "zfw_mac": manifest["zfw_mac"],
         "tow_mac": tow_mac,
         "lw_mac": lw_mac,
         "stab_trim_units": stab_trim_units,
@@ -138,3 +198,31 @@ def solve_weight_balance(
         "cg_ok": cg_ok,
         "all_ok": zfw_ok and tow_ok and lw_ok and cg_ok and seats_ok,
     }
+
+
+def solve_weight_balance(
+    *,
+    aircraft: Dict[str, Any],
+    takeoff_fuel_kg: float,
+    trip_fuel_kg: float,
+    pax_fwd: int,
+    pax_mid: int,
+    pax_aft: int,
+    cargo_fwd_kg: float,
+    cargo_aft_kg: float,
+) -> Dict[str, Any]:
+    """Convenience combined wrapper preserving backward compatibility for direct physics callers."""
+    manifest = solve_payload_manifest(
+        aircraft=aircraft,
+        pax_fwd=pax_fwd,
+        pax_mid=pax_mid,
+        pax_aft=pax_aft,
+        cargo_fwd_kg=cargo_fwd_kg,
+        cargo_aft_kg=cargo_aft_kg,
+    )
+    return solve_flight_loadsheet(
+        aircraft=aircraft,
+        manifest=manifest,
+        takeoff_fuel_kg=takeoff_fuel_kg,
+        trip_fuel_kg=trip_fuel_kg,
+    )

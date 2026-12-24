@@ -1,11 +1,11 @@
-"""WeightBalanceNode — Trim index, %MAC envelope verification, and stabilizer trim computation."""
+"""WeightBalanceNode — Computes TOW/LW trim & CG envelope directly from canonical PayloadManifest + FuelPolicy."""
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from aeroflow.engine.types import DispatchNode
-from aeroflow.physics.weight_balance import solve_weight_balance
+from aeroflow.physics.weight_balance import solve_flight_loadsheet
 
 
 class WeightBalanceNode(DispatchNode):
@@ -14,40 +14,36 @@ class WeightBalanceNode(DispatchNode):
     SUBTITLE = "Weight & Balance Trim"
     CATEGORY = "Performance & Fuel"
     STANDARD_REF = "CCAR-121.693 / IATA AHM 560"
-    DESCRIPTION = "按分舱旅客与前后货舱配载数据解算 ZFW / TOW / LW 三阶段力矩指数、重心位置（%MAC）、水平安定面配平及有效结构限重余量。"
+    DESCRIPTION = "消费与燃油解算完全一致的 PayloadManifest 舱单数据及起飞/航程油量，解算 TOW/LW 重心位置（%MAC）、安定面配平及包线校验。"
     SPEC_NOTES = [
-        "指数换算：Index = DOI + Σ W_i · (Arm_i - Ref) / K；%MAC = (Arm - LEMAC) / MAC × 100%。",
-        "自动读取 MEL 修正后的有效 MTOW / MLW 限重，实时计算受限权重阶段（MZFW/MTOW/MLW）与最大可用业载余量。",
-        "射线多边形算法严格验证 ZFW、TOW、LW 全部落在认证重心安全包线内部。",
+        "无独立旅客/货舱输入框：与 FuelPolicy 100% 共享 PayloadManifest 唯一真相源。",
+        "自动透传 manifest_hash 供 ReleaseGate 执行油/载重量一致性核验（DATA-SYNC）。",
     ]
     WIDGET = "cg_envelope"
 
     INPUTS = [
         {"name": "aircraft", "type": "AIRCRAFT", "label": "航空器构型"},
+        {"name": "payload_manifest", "type": "PAYLOAD_MANIFEST", "label": "业载舱单"},
         {"name": "fuel_plan", "type": "FUEL_PLAN", "label": "燃油解算"},
     ]
     OUTPUTS = [{"name": "loadsheet", "type": "LOADSHEET", "label": "载重平衡"}]
-    PARAMS = [
-        {"name": "pax_fwd", "label": "前舱旅客 (Zone A)", "type": "number", "default": 48, "min": 0, "max": 60, "step": 2, "unit": "PAX"},
-        {"name": "pax_mid", "label": "中舱旅客 (Zone B)", "type": "number", "default": 54, "min": 0, "max": 60, "step": 2, "unit": "PAX"},
-        {"name": "pax_aft", "label": "后舱旅客 (Zone C)", "type": "number", "default": 46, "min": 0, "max": 60, "step": 2, "unit": "PAX"},
-        {"name": "cargo_fwd_kg", "label": "前货舱业载 (CPT 1)", "type": "number", "default": 1200, "min": 0, "max": 6000, "step": 100, "unit": "kg"},
-        {"name": "cargo_aft_kg", "label": "后货舱业载 (CPT 2)", "type": "number", "default": 1300, "min": 0, "max": 6000, "step": 100, "unit": "kg"},
-    ]
+    PARAMS = []
 
-    def execute(self, inputs: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
+    def execute(
+        self,
+        inputs: Dict[str, Any],
+        params: Dict[str, Any],
+        context: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         ac = inputs["aircraft"]
+        manifest = inputs["payload_manifest"]
         fuel = inputs["fuel_plan"]
 
-        sheet = solve_weight_balance(
+        sheet = solve_flight_loadsheet(
             aircraft=ac,
+            manifest=manifest,
             takeoff_fuel_kg=float(fuel["takeoff_fuel_kg"]),
             trip_fuel_kg=float(fuel["trip_kg"]),
-            pax_fwd=int(params["pax_fwd"]),
-            pax_mid=int(params["pax_mid"]),
-            pax_aft=int(params["pax_aft"]),
-            cargo_fwd_kg=float(params["cargo_fwd_kg"]),
-            cargo_aft_kg=float(params["cargo_aft_kg"]),
         )
 
         return {

@@ -1,11 +1,12 @@
-"""AircraftConfigNode — Loads certified airframe performance, wind, and W&B envelopes."""
+"""AircraftConfigNode — Loads certified airframe baseline with SHA-256 dataset versioning."""
 
 from __future__ import annotations
 
 import copy
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
-from aeroflow.data_store import list_aircraft_codes, load_aircraft
+from aeroflow.adapters.base import build_provenance, iso_utc, utc_now
+from aeroflow.data_store import list_aircraft_codes, load_aircraft_with_meta
 from aeroflow.engine.types import DispatchNode
 
 
@@ -15,13 +16,16 @@ class AircraftConfigNode(DispatchNode):
     SUBTITLE = "Airframe Baseline"
     CATEGORY = "Inputs"
     STANDARD_REF = "FCOM / AFM Performance & W&B Envelope"
-    DESCRIPTION = "加载认证机型基础数据（结构限重、马赫巡航性能、侧风限值与重心包线），输出不可变构型对象供下游偏离节点叠加修正。"
+    DESCRIPTION = "加载机型结构限重、马赫性能、侧风包线与重心包线，并将机型配置 SHA-256 版本写入缓存签名与放行审计链。"
     SPEC_NOTES = [
-        "基础限重：OEW / MZFW / MTOW / MLW 与最大燃油容积均从 data/aircraft/*.json 读取。",
-        "有效运行包线（effective）在下游经过 MEL 修正链后逐级收敛取严。",
+        "修改 data/aircraft/*.json 会自动改变版本哈希并精准失效下游缓存。",
     ]
     INPUTS = []
     OUTPUTS = [{"name": "aircraft", "type": "AIRCRAFT", "label": "航空器构型"}]
+
+    def cache_key_extras(self, params: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any]:
+        code = str(params.get("aircraft_code", "B737-800"))
+        return {"aircraft_version": context.get("dataset_versions", {}).get(f"aircraft:{code}", "")}
 
     def get_params(self) -> List[Dict[str, Any]]:
         opts = [{"value": c, "label": c} for c in list_aircraft_codes()]
@@ -31,13 +35,20 @@ class AircraftConfigNode(DispatchNode):
             {"name": "oew_adjust_kg", "label": "空机重量修正 (ΔOEW)", "type": "number", "default": 0, "min": -2000, "max": 2000, "step": 50, "unit": "kg"},
         ]
 
-    def execute(self, inputs: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
+    def execute(
+        self,
+        inputs: Dict[str, Any],
+        params: Dict[str, Any],
+        context: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         code = str(params["aircraft_code"])
-        ac = copy.deepcopy(load_aircraft(code))
+        raw_ac, meta = load_aircraft_with_meta(code)
+        ac = copy.deepcopy(raw_ac)
         reg = str(params.get("registration") or "B-0000").strip().upper()
         oew_adj = float(params.get("oew_adjust_kg") or 0)
 
         ac["registration"] = reg
+        ac["dataset_version"] = meta["dataset_version"]
         ac["limits"]["oew_kg"] = round(ac["limits"]["oew_kg"] + oew_adj, 1)
         lim = ac["limits"]
 
@@ -58,8 +69,19 @@ class AircraftConfigNode(DispatchNode):
         }
         ac["active_mels"] = []
 
+        prov = build_provenance(
+            provider=meta["provider"],
+            mode=meta["mode"],
+            status="OK",
+            fetched_at_utc=(context or {}).get("reference_utc") or iso_utc(utc_now()),
+            dataset_version=meta["dataset_version"],
+            content_sha256=meta["content_sha256"],
+            detail=f"{code} ({reg})",
+        )
+
         return {
             "aircraft": ac,
+            "_provenance": prov,
             "_kpi": [
                 {"k": "TYPE", "v": code},
                 {"k": "REG", "v": reg},

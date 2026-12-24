@@ -1,11 +1,13 @@
 """
-Deterministic DAG topological scheduler with Merkle-style dependency hash caching.
+Deterministic DAG topological scheduler with provenance-aware Merkle dependency caching.
 
-Features:
-- Kahn topological sort with cycle interception.
-- Strict port existence, cardinality, and aviation domain type validation.
-- Incremental recomputation: unmodified upstream subgraphs resolve from cache in 0 ms.
-- Deterministic SHA-256 audit fingerprint across graph topology, parameters, and plugin versions.
+Cache signature incorporates:
+- Node type & plugin file mtime
+- Node parameter values
+- Upstream port signatures
+- Relevant dataset SHA-256 versions (airports, aircraft profiles, MEL catalog)
+- Source/freshness context (clock bucket, live-fetch toggle, external refresh epoch)
+- Post-execution external provenance digest (provider, observed/fetched timestamps, version)
 """
 
 from __future__ import annotations
@@ -15,8 +17,11 @@ import hashlib
 import json
 import time
 from collections import defaultdict, deque
-from typing import Any, Dict, List, Tuple
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
 
+from aeroflow.adapters.base import iso_utc, parse_iso_utc, utc_now
+from aeroflow.data_store import get_registry_versions
 from aeroflow.engine.registry import NodeRegistry
 
 
@@ -30,21 +35,61 @@ def compute_digest(payload: Any) -> str:
 
 
 class DAGExecutionEngine:
-    def __init__(self, registry: NodeRegistry):
+    def __init__(self, registry: NodeRegistry, allow_live_fetch: bool = True):
         self.registry = registry
+        self.allow_live_fetch = allow_live_fetch
         self._cache: Dict[str, Dict[str, Any]] = {}
+        self._external_refresh_epoch: int = 0
 
     def clear_cache(self) -> None:
         self._cache.clear()
 
-    def execute(self, workflow: Dict[str, Any], force_recompute: bool = False) -> Dict[str, Any]:
+    def bump_external_epoch(self) -> int:
+        self._external_refresh_epoch += 1
+        return self._external_refresh_epoch
+
+    def execute(
+        self,
+        workflow: Dict[str, Any],
+        force_recompute: bool = False,
+        reference_utc: Optional[str] = None,
+        allow_live_fetch: Optional[bool] = None,
+        force_refresh_external: bool = False,
+    ) -> Dict[str, Any]:
         if force_recompute:
             self.clear_cache()
+        if force_refresh_external:
+            self.bump_external_epoch()
 
         nodes_cfg: List[Dict[str, Any]] = workflow.get("nodes", [])
         edges_cfg: List[Dict[str, Any]] = workflow.get("edges", [])
         if not nodes_cfg:
             raise GraphValidationError("Workflow contains no nodes.")
+
+        # Resolve deterministic reference UTC clock & 1-minute validity bucket
+        ref_dt: datetime
+        explicit_ref = reference_utc or workflow.get("reference_utc")
+        if explicit_ref:
+            parsed_ref = parse_iso_utc(str(explicit_ref))
+            if parsed_ref is None:
+                raise GraphValidationError(f"Invalid reference_utc ISO-8601 timestamp: {explicit_ref}")
+            ref_dt = parsed_ref
+        else:
+            ref_dt = utc_now()
+
+        clock_bucket = ref_dt.strftime("%Y-%m-%dT%H:%MZ")
+        live_enabled = self.allow_live_fetch if allow_live_fetch is None else bool(allow_live_fetch)
+        dataset_versions = get_registry_versions()
+
+        context: Dict[str, Any] = {
+            "reference_utc_dt": ref_dt,
+            "reference_utc": iso_utc(ref_dt),
+            "clock_bucket": clock_bucket,
+            "allow_live_fetch": live_enabled,
+            "force_refresh_external": force_refresh_external,
+            "external_refresh_epoch": self._external_refresh_epoch,
+            "dataset_versions": dataset_versions,
+        }
 
         node_map: Dict[str, Dict[str, Any]] = {}
         instances = {}
@@ -65,13 +110,11 @@ class DAGExecutionEngine:
             dst = str(edge["target"])
             src_port = str(edge["source_port"])
             dst_port = str(edge["target_port"])
-
             if src not in node_map or dst not in node_map:
                 continue
 
             src_node = instances[src]
             dst_node = instances[dst]
-
             src_meta = next((p for p in src_node.OUTPUTS if p["name"] == src_port), None)
             dst_meta = next((p for p in dst_node.INPUTS if p["name"] == dst_port), None)
             if src_meta is None:
@@ -107,6 +150,7 @@ class DAGExecutionEngine:
         outputs_store: Dict[str, Dict[str, Any]] = {}
         signatures: Dict[str, str] = {}
         results: Dict[str, Dict[str, Any]] = {}
+        provenance_ledger: List[Dict[str, Any]] = []
         executed_count = 0
         cached_count = 0
 
@@ -134,20 +178,27 @@ class DAGExecutionEngine:
                     resolved_inputs[pname] = None
                     upstream_sigs[pname] = "NULL"
 
-            sig = compute_digest(
+            cache_extras = inst.cache_key_extras(params, context)
+            input_sig = compute_digest(
                 {
                     "type": inst.NODE_TYPE,
                     "mtime": self.registry.get_mtime(inst.NODE_TYPE),
                     "params": params,
                     "upstream": upstream_sigs,
+                    "extras": cache_extras,
                 }
             )
-            signatures[nid] = sig
 
             cached = self._cache.get(nid)
-            if cached and cached["signature"] == sig:
+            if cached and cached["input_signature"] == input_sig and not force_refresh_external:
                 cached_count += 1
                 outputs_store[nid] = cached["outputs"]
+                # Effective downstream signature includes provenance version digest
+                eff_sig = cached["effective_signature"]
+                signatures[nid] = eff_sig
+                prov = cached.get("provenance")
+                if prov:
+                    provenance_ledger.append({"node_id": nid, "title": inst.TITLE, **prov})
                 results[nid] = {
                     "node_id": nid,
                     "node_type": inst.NODE_TYPE,
@@ -155,31 +206,41 @@ class DAGExecutionEngine:
                     "status": "CACHED",
                     "cache_hit": True,
                     "duration_ms": 0.0,
-                    "signature": sig,
+                    "signature": eff_sig,
                     "summary": cached["summary"],
                     "kpi": cached["kpi"],
                     "ui": cached["ui"],
+                    "provenance": prov,
                     "outputs": self._format_outputs(inst, cached["outputs"]),
                 }
             else:
                 t0 = time.perf_counter()
                 try:
-                    raw = inst.execute(resolved_inputs, params)
+                    raw = inst.execute(resolved_inputs, params, context)
                 except Exception as exc:
                     raise RuntimeError(f"[{inst.TITLE}] execution failed: {exc}") from exc
                 elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                 executed_count += 1
 
                 clean_out = {p["name"]: raw.get(p["name"]) for p in inst.OUTPUTS}
+                prov = raw.get("_provenance")
+                # Fold provenance (source, observed/fetched timestamps, version, content_sha256) into downstream signature
+                eff_sig = compute_digest({"input_sig": input_sig, "provenance": prov})
+                signatures[nid] = eff_sig
+
                 entry = {
-                    "signature": sig,
+                    "input_signature": input_sig,
+                    "effective_signature": eff_sig,
                     "outputs": clean_out,
                     "summary": raw.get("_summary", "OK"),
                     "kpi": raw.get("_kpi", []),
                     "ui": raw.get("_ui"),
+                    "provenance": prov,
                 }
                 self._cache[nid] = entry
                 outputs_store[nid] = clean_out
+                if prov:
+                    provenance_ledger.append({"node_id": nid, "title": inst.TITLE, **prov})
                 results[nid] = {
                     "node_id": nid,
                     "node_type": inst.NODE_TYPE,
@@ -187,20 +248,37 @@ class DAGExecutionEngine:
                     "status": "EXECUTED",
                     "cache_hit": False,
                     "duration_ms": elapsed_ms,
-                    "signature": sig,
+                    "signature": eff_sig,
                     "summary": entry["summary"],
                     "kpi": entry["kpi"],
                     "ui": entry["ui"],
+                    "provenance": prov,
                     "outputs": self._format_outputs(inst, clean_out),
                 }
 
         total_ms = round((time.perf_counter() - started) * 1000.0, 2)
-        audit_hash = compute_digest({"order": topo_order, "signatures": signatures})
+        audit_hash = compute_digest(
+            {
+                "order": topo_order,
+                "signatures": signatures,
+                "reference_utc": context["reference_utc"],
+                "provenance_ledger": provenance_ledger,
+            }
+        )
         hit_rate = round((cached_count / max(len(topo_order), 1)) * 100, 1)
+
+        # Attach provenance_ledger to OFPBuilder results for audit display/export
+        for r in results.values():
+            if r["node_type"] == "OFPBuilder" and isinstance(r.get("ui"), dict):
+                r["ui"]["provenance_ledger"] = provenance_ledger
+                r["ui"]["reference_utc"] = context["reference_utc"]
+                r["ui"]["audit_hash"] = audit_hash
 
         return {
             "ok": True,
             "execution_order": topo_order,
+            "reference_utc": context["reference_utc"],
+            "provenance_ledger": provenance_ledger,
             "telemetry": {
                 "total_nodes": len(topo_order),
                 "executed_count": executed_count,

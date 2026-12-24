@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from aeroflow.engine.types import DispatchNode
 
@@ -16,7 +16,7 @@ class ScenarioDiffNode(DispatchNode):
     DESCRIPTION = "接收两条并行推演支路输出的放行文件，定量对比航程燃油、机载总油、空中时间、业载余量与预估燃油成本差异。"
     SPEC_NOTES = [
         "合规优先：若仅一条支路满足 GO/CAUTION，直接推荐合规支路。",
-        "经济性权衡：两支路均合规时，结合航油单价输出精确燃料成本差（ΔCost）与时间成本差。",
+        "经济性权衡：两支路均合规时，结合航油单价输出精确燃料成本差（ΔCost）。",
     ]
     WIDGET = "scenario_diff"
 
@@ -31,7 +31,12 @@ class ScenarioDiffNode(DispatchNode):
         {"name": "fuel_price_per_kg", "label": "航油单价", "type": "number", "default": 6.5, "min": 2.0, "max": 20.0, "step": 0.5, "unit": "CNY/kg"},
     ]
 
-    def execute(self, inputs: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
+    def execute(
+        self,
+        inputs: Dict[str, Any],
+        params: Dict[str, Any],
+        context: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         a = inputs["plan_a"]
         b = inputs["plan_b"]
         label_a = str(params.get("label_a") or "Plan A")
@@ -51,7 +56,7 @@ class ScenarioDiffNode(DispatchNode):
         elif b_ok and not a_ok:
             rec = f"Recommend {label_b}: {label_a} rejected by release gate (NO-GO)."
         elif not a_ok and not b_ok:
-            rec = "Both scenarios rejected (NO-GO). Revise altitude, payload, or alternate."
+            rec = "Both scenarios rejected (NO-GO). Revise altitude, payload, or alternates."
         elif d_trip > 0:
             rec = f"Recommend {label_a}: saves {abs(d_trip)} kg trip fuel (~{abs(d_cost)} CNY)."
         elif d_trip < 0:

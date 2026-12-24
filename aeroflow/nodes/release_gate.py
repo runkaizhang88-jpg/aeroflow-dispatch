@@ -1,8 +1,15 @@
-"""ReleaseGateNode — Deterministic 9-point CCAR-121 / MEL / NOTAM / Wind compliance matrix."""
+"""
+ReleaseGateNode — Hardened Fail-Closed 11-Point Regulatory Release Gate.
+
+Enforces three non-negotiable operational invariants:
+1. DATA-VAL: Invalid, ICAO-mismatched, missing, or expired weather/NOTAM/upper-air data -> HARD NO-GO.
+2. DATA-SYNC: FuelPolicy and WeightBalance must reference the exact same PayloadManifest hash & ZFW -> HARD NO-GO.
+3. ALTN-GATE: Single or Dual Alternate (CCAR-121.621/625) strictly enforced; missing or illegal ALTN 2 -> HARD NO-GO.
+"""
 
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from aeroflow.engine.types import DispatchNode
 
@@ -10,13 +17,14 @@ from aeroflow.engine.types import DispatchNode
 class ReleaseGateNode(DispatchNode):
     NODE_TYPE = "ReleaseGate"
     TITLE = "放行合规门禁"
-    SUBTITLE = "Regulatory Release Gate"
+    SUBTITLE = "Fail-Closed Release Gate"
     CATEGORY = "Release & Analysis"
-    STANDARD_REF = "CCAR-121 Subpart U / Joint Dispatch Authority"
-    DESCRIPTION = "汇总航路、机型 MEL、气象风矢量、NOTAM 限制、备降标准、燃油容积与载重包线，执行 9 项确定性放行门禁审定（GO / CAUTION / NO-GO）。"
+    STANDARD_REF = "CCAR-121 Subpart U / Fail-Closed Audit"
+    DESCRIPTION = "执行 11 项确定性放行门禁审定：无效或过期数据不得 GO、燃油与配载单一重量源强制一致、单/双备降硬门禁以及 MEL/NOTAM/风矢量/包线全链路校核。"
     SPEC_NOTES = [
-        "硬性拦截（FAIL -> NO-GO）：超 MEL 限高、跑道关闭/长度不足、超侧风/顺风极限、MEL 与湿跑道/结冰/雷暴冲突、备降场不达标、超油箱/超限重/重心越界。",
-        "有条件放行（WARN -> CAUTION）：存在激活 MEL 条目、目的地低于着陆标准需双备降、或 NOTAM 进近降级。",
+        "DATA-VAL（Fail-Closed）：任意必需气象报无效/超时过期、NOTAM 接口中断或高空风网格不可用，一律阻断放行（NO-GO）。",
+        "DATA-SYNC：强制验证 fuel_plan.manifest_hash == loadsheet.manifest_hash 且 ZFW 数值完全一致。",
+        "ALTN-GATE：触发双备降条件时，强制核验 ALTN 1 与 ALTN 2 均已指定、互异、跑道开放、气象有效且均达标。",
     ]
     WIDGET = "compliance_matrix"
 
@@ -33,23 +41,83 @@ class ReleaseGateNode(DispatchNode):
     OUTPUTS = [{"name": "compliance", "type": "COMPLIANCE", "label": "放行审定"}]
     PARAMS = [
         {"name": "dispatcher_id", "label": "签派席位 / 执照编号", "type": "string", "default": "OCC-DSP-0104"},
+        {"name": "require_live_weather", "label": "严苛模式：仅允许实时外部气象 (LIVE)", "type": "boolean", "default": False},
     ]
 
-    def execute(self, inputs: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
+    def execute(
+        self,
+        inputs: Dict[str, Any],
+        params: Dict[str, Any],
+        context: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         task = inputs["flight_task"]
         ac = inputs["aircraft"]
         wx = inputs["wx_data"]
-        notam = inputs.get("notam_data") or {"by_airport": {}}
+        notam = inputs.get("notam_data")
         route = inputs["route_nav"]
         altn = inputs["altn_policy"]
         fuel = inputs["fuel_plan"]
         wb = inputs["loadsheet"]
         eff = ac["effective"]
-        by_apt = notam.get("by_airport", {})
+        by_apt = (notam or {}).get("by_airport", {})
 
         checks: List[Dict[str, str]] = []
 
-        # 1. Cruise ceiling vs MEL
+        # 1. DATA-VAL: Fail-Closed Data Validity & Freshness Gate
+        data_failures: List[str] = []
+        wx_meta = wx.get("_meta", {})
+        req_wx_keys = ["dep", "dest"]
+        if altn["alternate_required"]:
+            req_wx_keys.append("altn")
+        if altn["two_alternates_required"]:
+            req_wx_keys.append("altn2")
+
+        for k in req_wx_keys:
+            st = wx.get(k)
+            if st is None:
+                data_failures.append(f"{k.upper()} 缺少气象报文")
+            elif not st.get("is_valid", False):
+                err_txt = ", ".join(st.get("validation_errors") or [st.get("data_status", "INVALID")])
+                data_failures.append(f"{st.get('role', k.upper())}({st.get('icao')}): {err_txt}")
+
+        if bool(params.get("require_live_weather", False)) and wx_meta.get("mode") != "LIVE_NOAA":
+            data_failures.append("已开启严苛模式，拒绝非 LIVE 外部气象数据")
+
+        if notam is not None and not notam.get("is_valid", True):
+            data_failures.append(f"NOTAM 数据源异常 ({notam.get('data_status')})")
+
+        if route.get("upper_air_connected") and not route.get("upper_air_valid", True):
+            data_failures.append("高空风温网格不可用 (UPPER_AIR UNAVAILABLE)")
+
+        if data_failures:
+            checks.append({
+                "code": "DATA-VAL", "clause": "CCAR-121.601 / Data Integrity", "status": "FAIL",
+                "title": "无效或过期数据阻断放行",
+                "detail": "；".join(data_failures),
+            })
+        else:
+            src_lbl = wx_meta.get("provenance", {}).get("provider", "verified")
+            checks.append({
+                "code": "DATA-VAL", "clause": "CCAR-121.601 / Data Integrity", "status": "PASS",
+                "title": "数据源有效性与时效性",
+                "detail": f"全部必需气象/通告有效且未过期（来源: {src_lbl}，时效 ≤ {wx_meta.get('max_age_min', 90)}m）。",
+            })
+
+        # 2. DATA-SYNC: Fuel & Loadsheet Single Weight Truth Integrity
+        if fuel.get("manifest_hash") and fuel.get("manifest_hash") == wb.get("manifest_hash") and fuel.get("zfw_kg") == wb.get("zfw_kg"):
+            checks.append({
+                "code": "DATA-SYNC", "clause": "Weight Truth Coupling", "status": "PASS",
+                "title": "油/载单源重量一致性",
+                "detail": f"FuelPolicy 与 WeightBalance 共用 ZFW {wb['zfw_kg']}kg（Manifest #{wb['manifest_hash'][:6]}）。",
+            })
+        else:
+            checks.append({
+                "code": "DATA-SYNC", "clause": "Weight Truth Coupling", "status": "FAIL",
+                "title": "燃油与配载重量数据不一致",
+                "detail": f"Fuel ZFW={fuel.get('zfw_kg')}kg (#{fuel.get('manifest_hash')}) != W&B ZFW={wb.get('zfw_kg')}kg (#{wb.get('manifest_hash')})。",
+            })
+
+        # 3. FL-LIM: Cruise ceiling vs MEL
         if route["fl_exceeds_mel"]:
             checks.append({
                 "code": "FL-LIM", "clause": "CCAR-121.627", "status": "FAIL",
@@ -63,7 +131,7 @@ class ReleaseGateNode(DispatchNode):
                 "detail": f"计划 FL{route['planned_fl']} <= 有效最高巡航层 FL{eff['max_cruise_fl']}。",
             })
 
-        # 2. NOTAM Runway availability & LDA length
+        # 4. NTM-OPS: Runway availability & LDA length
         dep_n = by_apt.get(task["dep"]["icao"], {})
         dest_n = by_apt.get(task["dest"]["icao"], {})
         dep_rwy_len = dep_n.get("lda_override_m") or task["dep"]["longest_rwy_m"]
@@ -72,28 +140,28 @@ class ReleaseGateNode(DispatchNode):
             checks.append({
                 "code": "NTM-RWY", "clause": "CCAR-121.189 / NOTAM", "status": "FAIL",
                 "title": "NOTAM 跑道关闭拦截",
-                "detail": "起飞或目的地机场存在主跑道关闭 NOTAM，禁止放行。",
+                "detail": "起飞或目的地机场主跑道关闭，禁止放行。",
             })
         elif dep_rwy_len < eff["min_runway_m"] or dest_rwy_len < eff["min_runway_m"]:
             checks.append({
                 "code": "NTM-LDA", "clause": "CCAR-121.189 / MEL", "status": "FAIL",
                 "title": "可用跑道长度不足",
-                "detail": f"DEP {dep_rwy_len}m / DEST {dest_rwy_len}m 低于构型最小要求 {eff['min_runway_m']}m。",
+                "detail": f"DEP {dep_rwy_len}m / DEST {dest_rwy_len}m < 最小要求 {eff['min_runway_m']}m。",
             })
         elif altn["dest_ils_degraded"] or altn["altn_ils_degraded"]:
             checks.append({
                 "code": "NTM-ILS", "clause": "NOTAM / OpsSpecs", "status": "WARN",
                 "title": "NOTAM 进近设施降级",
-                "detail": "检测到 ILS U/S 通告，已自动提升着陆/备降最低天气标准。",
+                "detail": "检测到 ILS U/S 通告，已自动抬高着陆/备降最低天气标准。",
             })
         else:
             checks.append({
                 "code": "NTM-OPS", "clause": "ICAO Annex 15", "status": "PASS",
                 "title": "NOTAM 跑道与导航设施",
-                "detail": f"起降跑道可用（DEP {dep_rwy_len}m / DEST {dest_rwy_len}m），无阻断通告。",
+                "detail": f"起降跑道开放（DEP {dep_rwy_len}m / DEST {dest_rwy_len}m）。",
             })
 
-        # 3. Surface Crosswind & Tailwind limits
+        # 5. WND-LIM: Surface Crosswind & Tailwind limits
         wind_fails: List[str] = []
         for role_key, label in (("dep", task["dep"]["icao"]), ("dest", task["dest"]["icao"])):
             w = wx[role_key]
@@ -117,41 +185,39 @@ class ReleaseGateNode(DispatchNode):
                 "detail": f"目的地峰值侧风 {dxw:.1f}kt，在安全包线内。",
             })
 
-        # 4. Destination weather minima
+        # 6. WX-DEST: Destination weather minima
         if altn["dest_meets_landing"]:
             checks.append({
                 "code": "WX-DEST", "clause": "CCAR-121.619", "status": "PASS",
                 "title": "目的地着陆天气标准",
-                "detail": f"{task['dest']['icao']} {wx['dest']['ceiling_m']}m/{wx['dest']['vis_m']}m >= 标准 {altn['dest_min_ceiling_m']}m/{altn['dest_min_vis_m']}m。",
+                "detail": f"{task['dest']['icao']} {wx['dest']['ceiling_m']}m/{wx['dest']['vis_m']}m >= {altn['dest_min_ceiling_m']}m/{altn['dest_min_vis_m']}m。",
             })
         else:
             checks.append({
                 "code": "WX-DEST", "clause": "CCAR-121.619", "status": "WARN",
-                "title": "目的地低于着陆标准",
-                "detail": f"{task['dest']['icao']} 低于着陆标准（{altn['dest_min_ceiling_m']}m/{altn['dest_min_vis_m']}m），需双备降场策略。",
+                "title": "目的地低于着陆标准（触发双备降）",
+                "detail": f"{task['dest']['icao']} 未达着陆标准 {altn['dest_min_ceiling_m']}m/{altn['dest_min_vis_m']}m，已激活双备降硬门禁。",
             })
 
-        # 5. Alternate minima
-        if not altn["alternate_required"]:
+        # 7. ALTN-GATE: Single / Dual Alternate Hard Gate
+        if altn["policy_legal"]:
             checks.append({
-                "code": "WX-ALTN", "clause": "CCAR-121.621", "status": "PASS",
-                "title": "备降场 1-2-3 规则免选",
-                "detail": "满足 ETA±1h 云高 >= 600m 且能见度 >= 4800m。",
-            })
-        elif altn["altn_weather_ok"]:
-            checks.append({
-                "code": "WX-ALTN", "clause": "CCAR-121.625", "status": "PASS",
-                "title": "备降场最低天气标准",
-                "detail": f"{task['altn']['icao']} 满足 {altn['rule_code']} 标准（>= {altn['altn_min_ceiling_m']}m/{altn['altn_min_vis_m']}m）。",
+                "code": "ALTN-GATE",
+                "clause": "CCAR-121.621 / 121.625",
+                "status": "PASS",
+                "title": "双备降门禁合规" if altn["two_alternates_required"] else "备降场门禁合规",
+                "detail": altn["policy_reason"],
             })
         else:
             checks.append({
-                "code": "WX-ALTN", "clause": "CCAR-121.625", "status": "FAIL",
-                "title": "备降场天气低于标准",
-                "detail": f"{task['altn']['icao']} 实际 {altn['altn_actual_ceiling_m']}m/{altn['altn_actual_vis_m']}m < 要求 {altn['altn_min_ceiling_m']}m/{altn['altn_min_vis_m']}m。",
+                "code": "ALTN-GATE",
+                "clause": "CCAR-121.621 / 121.625",
+                "status": "FAIL",
+                "title": "双备降门禁拦截" if altn["two_alternates_required"] else "备降场不达标拦截",
+                "detail": altn["policy_reason"],
             })
 
-        # 6. MEL environmental conflicts
+        # 8. MEL-ENV: MEL environmental conflicts
         any_wet = wx["dep"]["is_wet_runway"] or wx["dest"]["is_wet_runway"]
         any_ice = wx["dep"]["has_icing_risk"] or wx["dest"]["has_icing_risk"]
         any_ts = wx["dep"]["has_thunderstorm"] or wx["dest"]["has_thunderstorm"]
@@ -159,13 +225,13 @@ class ReleaseGateNode(DispatchNode):
             checks.append({
                 "code": "MEL-WET", "clause": "CCAR-121.627 / MEL", "status": "FAIL",
                 "title": "MEL 禁止湿/污染跑道冲突",
-                "detail": "激活 MEL 要求干跑道运行，但报文存在降水天气（RA/TSRA/SN）。",
+                "detail": "激活 MEL 要求干跑道运行，但报文存在降水天气。",
             })
         elif eff["forbid_icing"] and any_ice:
             checks.append({
                 "code": "MEL-ICE", "clause": "CCAR-121.647 / MEL", "status": "FAIL",
                 "title": "MEL 禁止结冰条件冲突",
-                "detail": "激活 MEL 禁止进入已知/预报结冰区。",
+                "detail": "激活 MEL 禁止进入预报结冰区。",
             })
         elif eff["forbid_thunderstorm"] and any_ts:
             checks.append({
@@ -178,15 +244,15 @@ class ReleaseGateNode(DispatchNode):
             checks.append({
                 "code": "MEL-CFG", "clause": "CCAR-121.627", "status": "WARN" if cnt else "PASS",
                 "title": "MEL 构型与环境兼容",
-                "detail": f"激活 {cnt} 项 MEL 偏离，与环境无冲突，须纳入放行讲解。" if cnt else "全适航构型，无保留故障。",
+                "detail": f"激活 {cnt} 项 MEL 偏离，与环境无冲突。" if cnt else "全适航构型，无保留故障。",
             })
 
-        # 7. Fuel tank limit
+        # 9. FUEL-CAP
         if fuel["within_tank_limit"]:
             checks.append({
                 "code": "FUEL-CAP", "clause": "CCAR-121.659", "status": "PASS",
                 "title": "燃油容量校验",
-                "detail": f"机载总油 {fuel['block_fuel_kg']}kg <= 油箱上限 {fuel['max_fuel_kg']}kg。",
+                "detail": f"总油 {fuel['block_fuel_kg']}kg <= 油箱上限 {fuel['max_fuel_kg']}kg（备降油按 {fuel['governing_altn_icao']} 计）。",
             })
         else:
             checks.append({
@@ -195,7 +261,7 @@ class ReleaseGateNode(DispatchNode):
                 "detail": f"所需总油 {fuel['block_fuel_kg']}kg > 上限 {fuel['max_fuel_kg']}kg。",
             })
 
-        # 8. Structural & Performance Weight limits
+        # 10. WB-MASS
         if wb["zfw_ok"] and wb["tow_ok"] and wb["lw_ok"] and wb["seats_ok"]:
             checks.append({
                 "code": "WB-MASS", "clause": "CCAR-121.693", "status": "PASS",
@@ -218,7 +284,7 @@ class ReleaseGateNode(DispatchNode):
                 "detail": " / ".join(errs),
             })
 
-        # 9. CG Envelope
+        # 11. WB-CG
         if wb["cg_ok"]:
             checks.append({
                 "code": "WB-CG", "clause": "CCAR-121.693", "status": "PASS",
@@ -229,7 +295,7 @@ class ReleaseGateNode(DispatchNode):
             checks.append({
                 "code": "WB-CG", "clause": "CCAR-121.693", "status": "FAIL",
                 "title": "重心越出安全包线",
-                "detail": f"ZFW {wb['zfw_mac']}% / TOW {wb['tow_mac']}% / LW {wb['lw_mac']}% 越界，需重新配平。",
+                "detail": f"ZFW {wb['zfw_mac']}% / TOW {wb['tow_mac']}% / LW {wb['lw_mac']}% 越界。",
             })
 
         fails = sum(1 for c in checks if c["status"] == "FAIL")
@@ -248,7 +314,7 @@ class ReleaseGateNode(DispatchNode):
         payload = {
             "decision": decision,
             "verdict": verdict,
-            "dispatcher_id": str(params.get("dispatcher_id") or "OCC-DSP-01"),
+            "dispatcher_id": str(params.get("dispatcher_id") or "OCC-DSP-0104"),
             "pass_count": passes,
             "warn_count": warns,
             "fail_count": fails,

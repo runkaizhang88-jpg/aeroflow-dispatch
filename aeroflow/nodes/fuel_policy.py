@@ -1,8 +1,8 @@
-"""FuelPolicyNode — Iterative weight-adjusted CCAR-121 / ICAO Annex 6 fuel planner."""
+"""FuelPolicyNode — Iterative CCAR-121 / ICAO Annex 6 fuel solver coupled to canonical PayloadManifest."""
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from aeroflow.engine.types import DispatchNode
 from aeroflow.physics.performance import solve_iterative_fuel_plan
@@ -14,16 +14,16 @@ class FuelPolicyNode(DispatchNode):
     SUBTITLE = "Iterative Fuel Solver"
     CATEGORY = "Performance & Fuel"
     STANDARD_REF = "CCAR-121.659 / AC-121-FS-136 / ICAO Annex 6"
-    DESCRIPTION = "采用不动点迭代求解机重-耗油耦合方程，按 CCAR-121 涡轮飞机规章完整计算滑行、航程、不可预期（10% 或 5%）、备降、30 分钟最后储备及额外燃油。"
+    DESCRIPTION = "直接消费 PayloadManifest 提供的唯一无油重量（ZFW）进行机重-耗油不动点迭代；双备降生效时自动按最远控制备降场计油。"
     SPEC_NOTES = [
-        "质量-耗油耦合迭代：备降油/额外油增加巡航中段全重，每增加 1000 kg 全重对应约 2.0%–2.2% 巡航油耗增益，循环迭代至 ΔTrip < 1 kg 收敛。",
-        "不可预期油：标准 10% 或局方批准优化政策 5%（均受 5 分钟 1500 ft 等待油量下限约束）。",
-        "最后储备油（Final Reserve）：1500 ft 标准条件下等待速度飞行 30 分钟。",
+        "单一重量来源：已移除独立预估业载参数，严格读取 PayloadManifest.zfw_kg 与 manifest_hash。",
+        "最远备降计油：当双备降门禁生效时，自动选用 ALTN 1 / ALTN 2 中航程更远者计算法定备降燃油。",
     ]
     WIDGET = "fuel_bar"
 
     INPUTS = [
         {"name": "aircraft", "type": "AIRCRAFT", "label": "航空器构型"},
+        {"name": "payload_manifest", "type": "PAYLOAD_MANIFEST", "label": "业载舱单"},
         {"name": "route_nav", "type": "ROUTE_NAV", "label": "航路领航"},
         {"name": "altn_policy", "type": "ALTN_POLICY", "label": "备降政策"},
     ]
@@ -39,30 +39,49 @@ class FuelPolicyNode(DispatchNode):
                 {"value": "5pct", "label": "AC-121-FS-136 优化 · 5% Trip"},
             ],
         },
-        {"name": "est_payload_kg", "label": "预估业载（用于机重耦合迭代）", "type": "number", "default": 13600, "min": 0, "max": 22000, "step": 200, "unit": "kg"},
         {"name": "extra_fuel_kg", "label": "机长/签派额外燃油 (Extra)", "type": "number", "default": 400, "min": 0, "max": 8000, "step": 100, "unit": "kg"},
         {"name": "taxi_extra_min", "label": "预期地面拥堵增滑时间", "type": "number", "default": 5, "min": 0, "max": 45, "step": 5, "unit": "min"},
     ]
 
-    def execute(self, inputs: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
+    def execute(
+        self,
+        inputs: Dict[str, Any],
+        params: Dict[str, Any],
+        context: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         ac = inputs["aircraft"]
+        manifest = inputs["payload_manifest"]
         route = inputs["route_nav"]
         altn = inputs["altn_policy"]
 
         policy = str(params.get("contingency_policy", "5pct"))
         cont_pct = 0.05 if policy == "5pct" else 0.10
-        est_zfw = float(ac["limits"]["oew_kg"]) + float(params.get("est_payload_kg") or 13600)
+
+        # Select governing (furthest required) alternate EET for legal fuel calculation
+        gov_slot = altn.get("governing_altn_slot", "ALTN1")
+        gov_icao = altn.get("governing_altn_icao", route["altn"]["icao"])
+        if gov_slot == "ALTN2" and route.get("altn2_eet_min") is not None:
+            altn_eet_for_fuel = route["altn2_eet_min"]
+        else:
+            altn_eet_for_fuel = route["altn_eet_min"]
+
+        route_for_solver = {**route, "altn_eet_min": altn_eet_for_fuel}
 
         plan = solve_iterative_fuel_plan(
             aircraft=ac,
-            route=route,
+            route=route_for_solver,
             alternate_required=bool(altn["alternate_required"]),
-            est_zfw_kg=est_zfw,
+            est_zfw_kg=float(manifest["zfw_kg"]),
             contingency_pct=cont_pct,
             extra_fuel_kg=float(params.get("extra_fuel_kg") or 0),
             taxi_extra_min=float(params.get("taxi_extra_min") or 0),
         )
         plan["policy_code"] = "5% OPT (AC-121-FS-136)" if policy == "5pct" else "10% STD (CCAR-121)"
+        plan["zfw_kg"] = manifest["zfw_kg"]
+        plan["payload_kg"] = manifest["payload_kg"]
+        plan["manifest_hash"] = manifest["manifest_hash"]
+        plan["governing_altn_icao"] = gov_icao
+        plan["governing_altn_eet_min"] = altn_eet_for_fuel if altn["alternate_required"] else 0
 
         segments = [
             {"key": "trip", "label": "TRIP", "kg": plan["trip_kg"], "color": "#38bdf8"},
@@ -79,8 +98,8 @@ class FuelPolicyNode(DispatchNode):
             "_kpi": [
                 {"k": "BLOCK", "v": f"{plan['block_fuel_kg']} kg"},
                 {"k": "TRIP", "v": f"{plan['trip_kg']} kg"},
-                {"k": "ENDUR", "v": f"{eh:02d}:{em:02d}"},
-                {"k": "CONV", "v": f"{plan['convergence_iterations']} iter"},
+                {"k": "ALTN FUEL", "v": f"{plan['alternate_kg']} ({gov_icao})"},
+                {"k": "ZFW SYNC", "v": f"{manifest['zfw_kg']} kg"},
             ],
             "_ui": {
                 "block_fuel_kg": plan["block_fuel_kg"],
@@ -92,5 +111,5 @@ class FuelPolicyNode(DispatchNode):
                 "weight_burn_factor": plan["weight_burn_factor"],
                 "segments": segments,
             },
-            "_summary": f"BLOCK {plan['block_fuel_kg']} kg · TRIP {plan['trip_kg']} kg · ENDUR {eh:02d}:{em:02d} ({plan['convergence_iterations']} iters)",
+            "_summary": f"BLOCK {plan['block_fuel_kg']}kg · TRIP {plan['trip_kg']}kg · ALTN->{gov_icao} · ZFW {manifest['zfw_kg']}kg",
         }

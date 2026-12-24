@@ -133,8 +133,8 @@ html, body {
   padding: 5px 8px;
   font-family: var(--sans);
   font-size: 11.5px;
-  width: 240px;
-  max-width: 240px;
+  width: 212px;
+  max-width: 212px;
   text-overflow: ellipsis;
   outline: none;
   cursor: pointer;
@@ -1353,6 +1353,146 @@ html, body {
   white-space: pre;
   overflow-x: auto;
   user-select: text;
+}
+
+/* Status Chips, Source Banners & Provenance Audit Ledger */
+.tag-chip.ok { background: var(--go-soft); color: var(--go); }
+.tag-chip.live { background: rgba(14, 165, 233, 0.16); color: var(--accent-hi); }
+
+.wx-source-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 5px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--line-1);
+  font-family: var(--mono);
+  font-size: 9.5px;
+  color: var(--ink-3);
+}
+
+.meta-ribbon {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 7px 11px;
+  background: var(--bg-2);
+  border: 1px solid var(--line-1);
+  border-radius: var(--r-sm);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--ink-2);
+}
+
+.meta-ribbon strong {
+  color: var(--ink-1);
+}
+
+.prov-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.strip-val {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 175px;
+  text-align: right;
+}
+
+.table-scroll {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.prov-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--mono);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  background: var(--bg-input);
+  border: 1px solid var(--line-1);
+}
+
+.prov-table th, .prov-table td {
+  padding: 5px 6px;
+  border-bottom: 1px solid var(--line-1);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.prov-table th {
+  background: var(--bg-2);
+  color: var(--ink-3);
+  font-size: 9px;
+  letter-spacing: 0.04em;
+}
+
+.prov-detail-cell {
+  white-space: normal !important;
+  max-width: 195px;
+  color: var(--ink-2);
+}
+
+.prov-attrib {
+  font-size: 10.5px;
+  color: var(--ink-3);
+  line-height: 1.5;
+  padding: 8px 10px;
+  background: var(--bg-2);
+  border: 1px solid var(--line-1);
+  border-radius: var(--r-sm);
+}
+
+/* API Key Auth Modal */
+.auth-box {
+  width: 400px;
+  max-width: 92vw;
+  background: var(--bg-1);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-lg);
+  box-shadow: var(--elev-float);
+  padding: 18px 20px;
+}
+
+.auth-head h3 {
+  margin: 0 0 6px;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.auth-head p {
+  margin: 0 0 14px;
+  font-size: 12px;
+  color: var(--ink-2);
+  line-height: 1.5;
+}
+
+.auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.auth-error {
+  padding: 6px 8px;
+  border-radius: var(--r-sm);
+  background: var(--fail-soft);
+  color: #fca5a5;
+  font-size: 11px;
+}
+
+.auth-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 4px;
 }
 
 /* Toasts */

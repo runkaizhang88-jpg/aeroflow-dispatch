@@ -9,8 +9,8 @@ from typing import Any, Dict, List
 def compute_layered_layout(
     nodes: List[Dict[str, Any]],
     edges: List[Dict[str, Any]],
-    col_spacing: int = 360,
-    row_spacing: int = 250,
+    col_spacing: int = 390,
+    row_spacing: int = 380,
     origin_x: int = 48,
     origin_y: int = 48,
 ) -> Dict[str, Dict[str, int]]:

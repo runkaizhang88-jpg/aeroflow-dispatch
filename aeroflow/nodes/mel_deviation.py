@@ -1,11 +1,12 @@
-"""MELDeviationNode — Stackable ATA MEL/CDL configuration penalty modifier."""
+"""MELDeviationNode — Stackable ATA MEL/CDL configuration penalty modifier with catalog versioning."""
 
 from __future__ import annotations
 
 import copy
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
-from aeroflow.data_store import load_mel_items
+from aeroflow.adapters.base import build_provenance, iso_utc, utc_now
+from aeroflow.data_store import load_mel_with_meta
 from aeroflow.engine.types import DispatchNode
 
 
@@ -15,10 +16,9 @@ class MELDeviationNode(DispatchNode):
     SUBTITLE = "Dispatch Deviation Modifier"
     CATEGORY = "Modifiers"
     STANDARD_REF = "CCAR-121.627 / MMEL & MEL"
-    DESCRIPTION = "可串联挂载的航空器构型修正器。按 ATA 章节将 MEL 保留故障的限高、油耗倍率、限重惩罚与气象禁飞约束叠加至下游放行链路。"
+    DESCRIPTION = "可串联挂载的航空器构型修正器，将 ATA MEL 限高、油耗倍率、限重与气象禁飞约束叠加至下游放行链路。"
     SPEC_NOTES = [
-        "串联组合：支持将多个 MEL 节点串联形成构型修正链，限高/限重取最严约束，油耗系数累乘。",
-        "快速旁路（Bypass）：关闭启用开关即可零连线改动对比故障生效前后的增量重算差异。",
+        "支持多节点串联形成构型修正链；MEL 目录文件哈希自动纳入缓存签名。",
     ]
     WIDGET = "mel_status"
     IS_MODIFIER = True
@@ -26,8 +26,11 @@ class MELDeviationNode(DispatchNode):
     INPUTS = [{"name": "aircraft", "type": "AIRCRAFT", "label": "输入构型"}]
     OUTPUTS = [{"name": "aircraft", "type": "AIRCRAFT", "label": "修正后构型"}]
 
+    def cache_key_extras(self, params: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any]:
+        return {"mel_version": context.get("dataset_versions", {}).get("mel", "")}
+
     def get_params(self) -> List[Dict[str, Any]]:
-        catalog = load_mel_items()
+        catalog, _ = load_mel_with_meta()
         opts = [{"value": mid, "label": info["title"]} for mid, info in catalog.items()]
         return [
             {"name": "enabled", "label": "启用偏离修正", "type": "boolean", "default": True},
@@ -35,18 +38,34 @@ class MELDeviationNode(DispatchNode):
             {"name": "extra_burn_pct", "label": "附加油耗修正 (%)", "type": "number", "default": 0, "min": 0, "max": 30, "step": 1, "unit": "%"},
         ]
 
-    def execute(self, inputs: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
+    def execute(
+        self,
+        inputs: Dict[str, Any],
+        params: Dict[str, Any],
+        context: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         ac = copy.deepcopy(inputs["aircraft"])
         enabled = bool(params.get("enabled", True))
         mel_id = str(params.get("mel_id", "NONE"))
         extra_pct = float(params.get("extra_burn_pct") or 0)
 
-        catalog = load_mel_items()
+        catalog, meta = load_mel_with_meta()
         item = catalog.get(mel_id, catalog["NONE"])
+        now_iso = (context or {}).get("reference_utc") or iso_utc(utc_now())
 
         if not enabled or mel_id == "NONE":
+            prov = build_provenance(
+                provider=meta["provider"],
+                mode="BYPASS",
+                status="OK",
+                fetched_at_utc=now_iso,
+                dataset_version=meta["dataset_version"],
+                content_sha256=meta["content_sha256"],
+                detail=f"MEL {mel_id} bypassed",
+            )
             return {
                 "aircraft": ac,
+                "_provenance": prov,
                 "_kpi": [{"k": "STATE", "v": "BYPASS"}, {"k": "ITEM", "v": mel_id}],
                 "_ui": {"active": False, "mel_id": mel_id, "ata": item["ata"], "tags": ["BYPASS"]},
                 "_summary": f"BYPASS · {mel_id}",
@@ -104,8 +123,19 @@ class MELDeviationNode(DispatchNode):
             }
         )
 
+        prov = build_provenance(
+            provider=meta["provider"],
+            mode="ACTIVE_DEVIATION",
+            status="OK",
+            fetched_at_utc=now_iso,
+            dataset_version=meta["dataset_version"],
+            content_sha256=meta["content_sha256"],
+            detail=f"{item['id']} active ({', '.join(tags)})",
+        )
+
         return {
             "aircraft": ac,
+            "_provenance": prov,
             "_kpi": [{"k": "MEL", "v": item["id"]}, {"k": "CAT", "v": item["category"]}],
             "_ui": {
                 "active": True,

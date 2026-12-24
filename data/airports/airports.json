@@ -1,212 +1,2006 @@
 {
-  "ZBAA": {
-    "icao": "ZBAA",
-    "iata": "PEK",
-    "name": "Beijing Capital Intl",
-    "city": "Beijing",
-    "lat": 40.0799,
-    "lon": 116.6031,
-    "elev_ft": 116,
-    "primary_rwy": "36R",
-    "rwy_hdg_deg": 359,
-    "longest_rwy_m": 3800,
-    "precision_runways": 3,
-    "landing_min_ceiling_m": 60,
-    "landing_min_vis_m": 800
+  "_meta": {
+    "provider": "ourairports.com",
+    "mode": "SYNCED_PUBLIC_DATASET",
+    "synced_at_utc": "2026-12-24T17:29:02Z",
+    "dataset_version": "OURAIRPORTS-2026-12-24-0dfc2488",
+    "content_sha256": "0dfc2488922ad349",
+    "airport_count": 47,
+    "sources": [
+      "https://davidmegginson.github.io/ourairports-data/airports.csv",
+      "https://davidmegginson.github.io/ourairports-data/runways.csv"
+    ]
   },
-  "ZBAD": {
-    "icao": "ZBAD",
-    "iata": "PKX",
-    "name": "Beijing Daxing Intl",
-    "city": "Beijing",
-    "lat": 39.5098,
-    "lon": 116.4105,
-    "elev_ft": 98,
-    "primary_rwy": "35R",
-    "rwy_hdg_deg": 351,
-    "longest_rwy_m": 3800,
-    "precision_runways": 4,
-    "landing_min_ceiling_m": 60,
-    "landing_min_vis_m": 800
-  },
-  "ZSSS": {
-    "icao": "ZSSS",
-    "iata": "SHA",
-    "name": "Shanghai Hongqiao Intl",
-    "city": "Shanghai",
-    "lat": 31.1979,
-    "lon": 121.3363,
-    "elev_ft": 10,
-    "primary_rwy": "36L",
-    "rwy_hdg_deg": 358,
-    "longest_rwy_m": 3400,
-    "precision_runways": 2,
-    "landing_min_ceiling_m": 60,
-    "landing_min_vis_m": 800
-  },
-  "ZSPD": {
-    "icao": "ZSPD",
-    "iata": "PVG",
-    "name": "Shanghai Pudong Intl",
-    "city": "Shanghai",
-    "lat": 31.1434,
-    "lon": 121.8052,
-    "elev_ft": 13,
-    "primary_rwy": "35L",
-    "rwy_hdg_deg": 347,
-    "longest_rwy_m": 4000,
-    "precision_runways": 4,
-    "landing_min_ceiling_m": 60,
-    "landing_min_vis_m": 800
-  },
-  "ZSHC": {
-    "icao": "ZSHC",
-    "iata": "HGH",
-    "name": "Hangzhou Xiaoshan Intl",
-    "city": "Hangzhou",
-    "lat": 30.2295,
-    "lon": 120.4344,
-    "elev_ft": 23,
-    "primary_rwy": "06",
-    "rwy_hdg_deg": 63,
-    "longest_rwy_m": 3600,
-    "precision_runways": 2,
-    "landing_min_ceiling_m": 60,
-    "landing_min_vis_m": 800
-  },
-  "ZSNJ": {
-    "icao": "ZSNJ",
-    "iata": "NKG",
-    "name": "Nanjing Lukou Intl",
-    "city": "Nanjing",
-    "lat": 31.7420,
-    "lon": 118.8620,
-    "elev_ft": 49,
-    "primary_rwy": "06",
-    "rwy_hdg_deg": 62,
-    "longest_rwy_m": 3600,
-    "precision_runways": 2,
-    "landing_min_ceiling_m": 60,
-    "landing_min_vis_m": 800
-  },
-  "ZGGG": {
-    "icao": "ZGGG",
-    "iata": "CAN",
-    "name": "Guangzhou Baiyun Intl",
-    "city": "Guangzhou",
-    "lat": 23.3924,
-    "lon": 113.2988,
-    "elev_ft": 50,
-    "primary_rwy": "02R",
-    "rwy_hdg_deg": 19,
-    "longest_rwy_m": 3800,
-    "precision_runways": 3,
-    "landing_min_ceiling_m": 60,
-    "landing_min_vis_m": 800
-  },
-  "ZGSZ": {
-    "icao": "ZGSZ",
-    "iata": "SZX",
-    "name": "Shenzhen Bao'an Intl",
-    "city": "Shenzhen",
-    "lat": 22.6393,
-    "lon": 113.8107,
-    "elev_ft": 13,
-    "primary_rwy": "34",
-    "rwy_hdg_deg": 337,
-    "longest_rwy_m": 3800,
-    "precision_runways": 2,
-    "landing_min_ceiling_m": 60,
-    "landing_min_vis_m": 800
-  },
-  "ZUUU": {
-    "icao": "ZUUU",
-    "iata": "CTU",
-    "name": "Chengdu Shuangliu Intl",
-    "city": "Chengdu",
-    "lat": 30.5785,
-    "lon": 103.9471,
-    "elev_ft": 1625,
-    "primary_rwy": "02L",
-    "rwy_hdg_deg": 22,
-    "longest_rwy_m": 3600,
-    "precision_runways": 2,
-    "landing_min_ceiling_m": 60,
-    "landing_min_vis_m": 800
-  },
-  "ZUCK": {
-    "icao": "ZUCK",
-    "iata": "CKG",
-    "name": "Chongqing Jiangbei Intl",
-    "city": "Chongqing",
-    "lat": 29.7192,
-    "lon": 106.6417,
-    "elev_ft": 1365,
-    "primary_rwy": "02L",
-    "rwy_hdg_deg": 23,
-    "longest_rwy_m": 3800,
-    "precision_runways": 3,
-    "landing_min_ceiling_m": 60,
-    "landing_min_vis_m": 800
-  },
-  "ZPPP": {
-    "icao": "ZPPP",
-    "iata": "KMG",
-    "name": "Kunming Changshui Intl",
-    "city": "Kunming",
-    "lat": 25.1019,
-    "lon": 102.9292,
-    "elev_ft": 6903,
-    "primary_rwy": "03",
-    "rwy_hdg_deg": 32,
-    "longest_rwy_m": 4500,
-    "precision_runways": 2,
-    "landing_min_ceiling_m": 60,
-    "landing_min_vis_m": 800
-  },
-  "ZLXY": {
-    "icao": "ZLXY",
-    "iata": "XIY",
-    "name": "Xi'an Xianyang Intl",
-    "city": "Xi'an",
-    "lat": 34.4471,
-    "lon": 108.7516,
-    "elev_ft": 1572,
-    "primary_rwy": "05L",
-    "rwy_hdg_deg": 51,
-    "longest_rwy_m": 3800,
-    "precision_runways": 2,
-    "landing_min_ceiling_m": 60,
-    "landing_min_vis_m": 800
-  },
-  "VHHH": {
-    "icao": "VHHH",
-    "iata": "HKG",
-    "name": "Hong Kong Intl",
-    "city": "Hong Kong",
-    "lat": 22.3080,
-    "lon": 113.9185,
-    "elev_ft": 28,
-    "primary_rwy": "07R",
-    "rwy_hdg_deg": 74,
-    "longest_rwy_m": 3800,
-    "precision_runways": 3,
-    "landing_min_ceiling_m": 60,
-    "landing_min_vis_m": 800
-  },
-  "RJTT": {
-    "icao": "RJTT",
-    "iata": "HND",
-    "name": "Tokyo Haneda Intl",
-    "city": "Tokyo",
-    "lat": 35.5494,
-    "lon": 139.7798,
-    "elev_ft": 35,
-    "primary_rwy": "34R",
-    "rwy_hdg_deg": 337,
-    "longest_rwy_m": 3360,
-    "precision_runways": 3,
-    "landing_min_ceiling_m": 60,
-    "landing_min_vis_m": 800
+  "airports": {
+    "CYYZ": {
+      "icao": "CYYZ",
+      "iata": "YYZ",
+      "name": "Toronto Pearson International Airport",
+      "city": "Toronto",
+      "country": "CA",
+      "lat": 43.6759,
+      "lon": -79.6294,
+      "elev_ft": 569,
+      "primary_rwy": "05",
+      "rwy_hdg_deg": 47,
+      "longest_rwy_m": 3389,
+      "runways": [
+        {
+          "ident": "05/23",
+          "le_ident": "05",
+          "he_ident": "23",
+          "length_m": 3389,
+          "le_hdg_deg": 47,
+          "surface": "ASP/CONC"
+        },
+        {
+          "ident": "15L/33R",
+          "le_ident": "15L",
+          "he_ident": "33R",
+          "length_m": 3368,
+          "le_hdg_deg": 137,
+          "surface": "ASP"
+        },
+        {
+          "ident": "06L/24R",
+          "le_ident": "06L",
+          "he_ident": "24R",
+          "length_m": 2956,
+          "le_hdg_deg": 47,
+          "surface": "ASP"
+        },
+        {
+          "ident": "15R/33L",
+          "le_ident": "15R",
+          "he_ident": "33L",
+          "length_m": 2770,
+          "le_hdg_deg": 137,
+          "surface": "ASP"
+        },
+        {
+          "ident": "06R/24L",
+          "le_ident": "06R",
+          "he_ident": "24L",
+          "length_m": 2743,
+          "le_hdg_deg": 47,
+          "surface": "ASP"
+        }
+      ],
+      "precision_runways": 4,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "EDDF": {
+      "icao": "EDDF",
+      "iata": "FRA",
+      "name": "Frankfurt Main Airport",
+      "city": "Frankfurt am Main",
+      "country": "DE",
+      "lat": 50.0267,
+      "lon": 8.5584,
+      "elev_ft": 364,
+      "primary_rwy": "07C",
+      "rwy_hdg_deg": 70,
+      "longest_rwy_m": 4000,
+      "runways": [
+        {
+          "ident": "07C/25C",
+          "le_ident": "07C",
+          "he_ident": "25C",
+          "length_m": 4000,
+          "le_hdg_deg": 70,
+          "surface": "ASP"
+        },
+        {
+          "ident": "07R/25L",
+          "le_ident": "07R",
+          "he_ident": "25L",
+          "length_m": 4000,
+          "le_hdg_deg": 70,
+          "surface": "CON"
+        },
+        {
+          "ident": "18/36",
+          "le_ident": "18",
+          "he_ident": "36",
+          "length_m": 4000,
+          "le_hdg_deg": 180,
+          "surface": "CON"
+        },
+        {
+          "ident": "07L/25R",
+          "le_ident": "07L",
+          "he_ident": "25R",
+          "length_m": 2800,
+          "le_hdg_deg": 70,
+          "surface": "CON"
+        }
+      ],
+      "precision_runways": 4,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "EGLL": {
+      "icao": "EGLL",
+      "iata": "LHR",
+      "name": "London Heathrow Airport",
+      "city": "London",
+      "country": "GB",
+      "lat": 51.4707,
+      "lon": -0.4599,
+      "elev_ft": 83,
+      "primary_rwy": "09L",
+      "rwy_hdg_deg": 90,
+      "longest_rwy_m": 3901,
+      "runways": [
+        {
+          "ident": "09L/27R",
+          "le_ident": "09L",
+          "he_ident": "27R",
+          "length_m": 3901,
+          "le_hdg_deg": 90,
+          "surface": "ASP"
+        },
+        {
+          "ident": "09R/27L",
+          "le_ident": "09R",
+          "he_ident": "27L",
+          "length_m": 3658,
+          "le_hdg_deg": 90,
+          "surface": "ASP"
+        }
+      ],
+      "precision_runways": 2,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "EHAM": {
+      "icao": "EHAM",
+      "iata": "AMS",
+      "name": "Amsterdam Airport Schiphol",
+      "city": "Amsterdam",
+      "country": "NL",
+      "lat": 52.3086,
+      "lon": 4.7639,
+      "elev_ft": -11,
+      "primary_rwy": "18R",
+      "rwy_hdg_deg": 183,
+      "longest_rwy_m": 3800,
+      "runways": [
+        {
+          "ident": "18R/36L",
+          "le_ident": "18R",
+          "he_ident": "36L",
+          "length_m": 3800,
+          "le_hdg_deg": 183,
+          "surface": "ASP"
+        },
+        {
+          "ident": "09/27",
+          "le_ident": "09",
+          "he_ident": "27",
+          "length_m": 3453,
+          "le_hdg_deg": 87,
+          "surface": "ASP"
+        },
+        {
+          "ident": "06/24",
+          "le_ident": "06",
+          "he_ident": "24",
+          "length_m": 3439,
+          "le_hdg_deg": 58,
+          "surface": "ASP"
+        },
+        {
+          "ident": "18L/36R",
+          "le_ident": "18L",
+          "he_ident": "36R",
+          "length_m": 3400,
+          "le_hdg_deg": 183,
+          "surface": "ASP"
+        },
+        {
+          "ident": "18C/36C",
+          "le_ident": "18C",
+          "he_ident": "36C",
+          "length_m": 3300,
+          "le_hdg_deg": 183,
+          "surface": "ASP"
+        },
+        {
+          "ident": "04/22",
+          "le_ident": "04",
+          "he_ident": "22",
+          "length_m": 2020,
+          "le_hdg_deg": 41,
+          "surface": "ASP"
+        }
+      ],
+      "precision_runways": 4,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "KATL": {
+      "icao": "KATL",
+      "iata": "ATL",
+      "name": "Hartsfield Jackson Atlanta International Airport",
+      "city": "Atlanta",
+      "country": "US",
+      "lat": 33.6367,
+      "lon": -84.4281,
+      "elev_ft": 1026,
+      "primary_rwy": "09L",
+      "rwy_hdg_deg": 90,
+      "longest_rwy_m": 3776,
+      "runways": [
+        {
+          "ident": "09L/27R",
+          "le_ident": "09L",
+          "he_ident": "27R",
+          "length_m": 3776,
+          "le_hdg_deg": 90,
+          "surface": "CON"
+        },
+        {
+          "ident": "08R/26L",
+          "le_ident": "08R",
+          "he_ident": "26L",
+          "length_m": 3048,
+          "le_hdg_deg": 90,
+          "surface": "CON"
+        },
+        {
+          "ident": "08L/26R",
+          "le_ident": "08L",
+          "he_ident": "26R",
+          "length_m": 2743,
+          "le_hdg_deg": 90,
+          "surface": "CON"
+        },
+        {
+          "ident": "09R/27L",
+          "le_ident": "09R",
+          "he_ident": "27L",
+          "length_m": 2743,
+          "le_hdg_deg": 90,
+          "surface": "CON"
+        },
+        {
+          "ident": "10/28",
+          "le_ident": "10",
+          "he_ident": "28",
+          "length_m": 2743,
+          "le_hdg_deg": 90,
+          "surface": "CON"
+        }
+      ],
+      "precision_runways": 4,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "KJFK": {
+      "icao": "KJFK",
+      "iata": "JFK",
+      "name": "John F. Kennedy International Airport",
+      "city": "New York",
+      "country": "US",
+      "lat": 40.6394,
+      "lon": -73.7793,
+      "elev_ft": 13,
+      "primary_rwy": "13R",
+      "rwy_hdg_deg": 121,
+      "longest_rwy_m": 4423,
+      "runways": [
+        {
+          "ident": "13R/31L",
+          "le_ident": "13R",
+          "he_ident": "31L",
+          "length_m": 4423,
+          "le_hdg_deg": 121,
+          "surface": "PEM"
+        },
+        {
+          "ident": "04L/22R",
+          "le_ident": "04L",
+          "he_ident": "22R",
+          "length_m": 3682,
+          "le_hdg_deg": 31,
+          "surface": "PEM"
+        },
+        {
+          "ident": "13L/31R",
+          "le_ident": "13L",
+          "he_ident": "31R",
+          "length_m": 3048,
+          "le_hdg_deg": 121,
+          "surface": "PEM"
+        },
+        {
+          "ident": "04R/22L",
+          "le_ident": "04R",
+          "he_ident": "22L",
+          "length_m": 2560,
+          "le_hdg_deg": 31,
+          "surface": "ASP"
+        }
+      ],
+      "precision_runways": 4,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "KLAX": {
+      "icao": "KLAX",
+      "iata": "LAX",
+      "name": "Los Angeles International Airport",
+      "city": "Los Angeles",
+      "country": "US",
+      "lat": 33.9425,
+      "lon": -118.408,
+      "elev_ft": 125,
+      "primary_rwy": "7L",
+      "rwy_hdg_deg": 83,
+      "longest_rwy_m": 3930,
+      "runways": [
+        {
+          "ident": "7L/25R",
+          "le_ident": "7L",
+          "he_ident": "25R",
+          "length_m": 3930,
+          "le_hdg_deg": 83,
+          "surface": "CON"
+        },
+        {
+          "ident": "7R/25L",
+          "le_ident": "7R",
+          "he_ident": "25L",
+          "length_m": 3382,
+          "le_hdg_deg": 83,
+          "surface": "CON"
+        },
+        {
+          "ident": "6R/24L",
+          "le_ident": "6R",
+          "he_ident": "24L",
+          "length_m": 3310,
+          "le_hdg_deg": 83,
+          "surface": "CON"
+        },
+        {
+          "ident": "6L/24R",
+          "le_ident": "6L",
+          "he_ident": "24R",
+          "length_m": 2721,
+          "le_hdg_deg": 83,
+          "surface": "CON"
+        }
+      ],
+      "precision_runways": 4,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "KORD": {
+      "icao": "KORD",
+      "iata": "ORD",
+      "name": "Chicago O'Hare International Airport",
+      "city": "Chicago",
+      "country": "US",
+      "lat": 41.9786,
+      "lon": -87.9048,
+      "elev_ft": 680,
+      "primary_rwy": "10L",
+      "rwy_hdg_deg": 90,
+      "longest_rwy_m": 3962,
+      "runways": [
+        {
+          "ident": "10L/28R",
+          "le_ident": "10L",
+          "he_ident": "28R",
+          "length_m": 3962,
+          "le_hdg_deg": 90,
+          "surface": "CON"
+        },
+        {
+          "ident": "09R/27L",
+          "le_ident": "09R",
+          "he_ident": "27L",
+          "length_m": 3432,
+          "le_hdg_deg": 90,
+          "surface": "ASP"
+        },
+        {
+          "ident": "09C/27C",
+          "le_ident": "09C",
+          "he_ident": "27C",
+          "length_m": 3427,
+          "le_hdg_deg": 90,
+          "surface": "CONCRETE"
+        },
+        {
+          "ident": "10C/28C",
+          "le_ident": "10C",
+          "he_ident": "28C",
+          "length_m": 3292,
+          "le_hdg_deg": 90,
+          "surface": "CON"
+        },
+        {
+          "ident": "04R/22L",
+          "le_ident": "04R",
+          "he_ident": "22L",
+          "length_m": 2461,
+          "le_hdg_deg": 42,
+          "surface": "ASP"
+        },
+        {
+          "ident": "04L/22R",
+          "le_ident": "04L",
+          "he_ident": "22R",
+          "length_m": 2286,
+          "le_hdg_deg": 39,
+          "surface": "ASP"
+        },
+        {
+          "ident": "09L/27R",
+          "le_ident": "09L",
+          "he_ident": "27R",
+          "length_m": 2286,
+          "le_hdg_deg": 90,
+          "surface": "ASP"
+        },
+        {
+          "ident": "10R/28L",
+          "le_ident": "10R",
+          "he_ident": "28L",
+          "length_m": 2286,
+          "le_hdg_deg": 90,
+          "surface": "CONCRETE"
+        }
+      ],
+      "precision_runways": 4,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "KSFO": {
+      "icao": "KSFO",
+      "iata": "SFO",
+      "name": "San Francisco International Airport",
+      "city": "San Francisco",
+      "country": "US",
+      "lat": 37.6198,
+      "lon": -122.3748,
+      "elev_ft": 13,
+      "primary_rwy": "10L",
+      "rwy_hdg_deg": 118,
+      "longest_rwy_m": 3618,
+      "runways": [
+        {
+          "ident": "10L/28R",
+          "le_ident": "10L",
+          "he_ident": "28R",
+          "length_m": 3618,
+          "le_hdg_deg": 118,
+          "surface": "ASP"
+        },
+        {
+          "ident": "10R/28L",
+          "le_ident": "10R",
+          "he_ident": "28L",
+          "length_m": 3469,
+          "le_hdg_deg": 118,
+          "surface": "ASP"
+        },
+        {
+          "ident": "1R/19L",
+          "le_ident": "1R",
+          "he_ident": "19L",
+          "length_m": 2640,
+          "le_hdg_deg": 28,
+          "surface": "ASP"
+        },
+        {
+          "ident": "1L/19R",
+          "le_ident": "1L",
+          "he_ident": "19R",
+          "length_m": 2332,
+          "le_hdg_deg": 28,
+          "surface": "ASP"
+        }
+      ],
+      "precision_runways": 4,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "LFPG": {
+      "icao": "LFPG",
+      "iata": "CDG",
+      "name": "Charles de Gaulle International Airport",
+      "city": "Paris (Roissy-en-France, Val-d'Oise)",
+      "country": "FR",
+      "lat": 49.009,
+      "lon": 2.5541,
+      "elev_ft": 392,
+      "primary_rwy": "08L",
+      "rwy_hdg_deg": 85,
+      "longest_rwy_m": 4215,
+      "runways": [
+        {
+          "ident": "08L/26R",
+          "le_ident": "08L",
+          "he_ident": "26R",
+          "length_m": 4215,
+          "le_hdg_deg": 85,
+          "surface": "ASP"
+        },
+        {
+          "ident": "09R/27L",
+          "le_ident": "09R",
+          "he_ident": "27L",
+          "length_m": 4200,
+          "le_hdg_deg": 86,
+          "surface": "ASP"
+        },
+        {
+          "ident": "08R/26L",
+          "le_ident": "08R",
+          "he_ident": "26L",
+          "length_m": 2700,
+          "le_hdg_deg": 85,
+          "surface": "CON"
+        },
+        {
+          "ident": "09L/27R",
+          "le_ident": "09L",
+          "he_ident": "27R",
+          "length_m": 2700,
+          "le_hdg_deg": 85,
+          "surface": "ASP"
+        }
+      ],
+      "precision_runways": 4,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "LSZH": {
+      "icao": "LSZH",
+      "iata": "ZRH",
+      "name": "Zürich Airport",
+      "city": "Zurich",
+      "country": "CH",
+      "lat": 47.4581,
+      "lon": 8.5481,
+      "elev_ft": 1417,
+      "primary_rwy": "16",
+      "rwy_hdg_deg": 155,
+      "longest_rwy_m": 3700,
+      "runways": [
+        {
+          "ident": "16/34",
+          "le_ident": "16",
+          "he_ident": "34",
+          "length_m": 3700,
+          "le_hdg_deg": 155,
+          "surface": "CON"
+        },
+        {
+          "ident": "14/32",
+          "le_ident": "14",
+          "he_ident": "32",
+          "length_m": 3300,
+          "le_hdg_deg": 137,
+          "surface": "CON"
+        },
+        {
+          "ident": "10/28",
+          "le_ident": "10",
+          "he_ident": "28",
+          "length_m": 2500,
+          "le_hdg_deg": 96,
+          "surface": "CON"
+        }
+      ],
+      "precision_runways": 3,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "OMDB": {
+      "icao": "OMDB",
+      "iata": "DXB",
+      "name": "Dubai International Airport",
+      "city": "Dubai",
+      "country": "AE",
+      "lat": 25.2498,
+      "lon": 55.371,
+      "elev_ft": 62,
+      "primary_rwy": "12R",
+      "rwy_hdg_deg": 121,
+      "longest_rwy_m": 4447,
+      "runways": [
+        {
+          "ident": "12R/30L",
+          "le_ident": "12R",
+          "he_ident": "30L",
+          "length_m": 4447,
+          "le_hdg_deg": 121,
+          "surface": "ASP"
+        },
+        {
+          "ident": "12L/30R",
+          "le_ident": "12L",
+          "he_ident": "30R",
+          "length_m": 4351,
+          "le_hdg_deg": 121,
+          "surface": "ASP"
+        }
+      ],
+      "precision_runways": 2,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "OTHH": {
+      "icao": "OTHH",
+      "iata": "DOH",
+      "name": "Hamad International Airport",
+      "city": "Doha",
+      "country": "QA",
+      "lat": 25.2731,
+      "lon": 51.6081,
+      "elev_ft": 13,
+      "primary_rwy": "16L",
+      "rwy_hdg_deg": 156,
+      "longest_rwy_m": 4850,
+      "runways": [
+        {
+          "ident": "16L/34R",
+          "le_ident": "16L",
+          "he_ident": "34R",
+          "length_m": 4850,
+          "le_hdg_deg": 156,
+          "surface": "ASPHALT"
+        },
+        {
+          "ident": "16R/34L",
+          "le_ident": "16R",
+          "he_ident": "34L",
+          "length_m": 4250,
+          "le_hdg_deg": 156,
+          "surface": "ASPHALT"
+        }
+      ],
+      "precision_runways": 2,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "RCTP": {
+      "icao": "RCTP",
+      "iata": "TPE",
+      "name": "Taiwan Taoyuan International Airport",
+      "city": "Taoyuan",
+      "country": "TW",
+      "lat": 25.0777,
+      "lon": 121.233,
+      "elev_ft": 106,
+      "primary_rwy": "05L",
+      "rwy_hdg_deg": 49,
+      "longest_rwy_m": 3660,
+      "runways": [
+        {
+          "ident": "05L/23R",
+          "le_ident": "05L",
+          "he_ident": "23R",
+          "length_m": 3660,
+          "le_hdg_deg": 49,
+          "surface": "CON"
+        },
+        {
+          "ident": "05R/23L",
+          "le_ident": "05R",
+          "he_ident": "23L",
+          "length_m": 3350,
+          "le_hdg_deg": 49,
+          "surface": "CON"
+        }
+      ],
+      "precision_runways": 2,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "RJAA": {
+      "icao": "RJAA",
+      "iata": "NRT",
+      "name": "Narita International Airport",
+      "city": "Narita",
+      "country": "JP",
+      "lat": 35.7686,
+      "lon": 140.3887,
+      "elev_ft": 141,
+      "primary_rwy": "16R",
+      "rwy_hdg_deg": 150,
+      "longest_rwy_m": 4000,
+      "runways": [
+        {
+          "ident": "16R/34L",
+          "le_ident": "16R",
+          "he_ident": "34L",
+          "length_m": 4000,
+          "le_hdg_deg": 150,
+          "surface": "ASP"
+        },
+        {
+          "ident": "16L/34R",
+          "le_ident": "16L",
+          "he_ident": "34R",
+          "length_m": 2500,
+          "le_hdg_deg": 150,
+          "surface": "ASP"
+        }
+      ],
+      "precision_runways": 2,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "RJBB": {
+      "icao": "RJBB",
+      "iata": "KIX",
+      "name": "Kansai International Airport",
+      "city": "Osaka",
+      "country": "JP",
+      "lat": 34.4273,
+      "lon": 135.244,
+      "elev_ft": 26,
+      "primary_rwy": "06L",
+      "rwy_hdg_deg": 51,
+      "longest_rwy_m": 4000,
+      "runways": [
+        {
+          "ident": "06L/24R",
+          "le_ident": "06L",
+          "he_ident": "24R",
+          "length_m": 4000,
+          "le_hdg_deg": 51,
+          "surface": "ASP"
+        },
+        {
+          "ident": "06R/24L",
+          "le_ident": "06R",
+          "he_ident": "24L",
+          "length_m": 3500,
+          "le_hdg_deg": 51,
+          "surface": "ASP"
+        }
+      ],
+      "precision_runways": 2,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "RJTT": {
+      "icao": "RJTT",
+      "iata": "HND",
+      "name": "Tokyo Haneda International Airport",
+      "city": "Tokyo",
+      "country": "JP",
+      "lat": 35.5497,
+      "lon": 139.787,
+      "elev_ft": 35,
+      "primary_rwy": "16L",
+      "rwy_hdg_deg": 150,
+      "longest_rwy_m": 3360,
+      "runways": [
+        {
+          "ident": "16L/34R",
+          "le_ident": "16L",
+          "he_ident": "34R",
+          "length_m": 3360,
+          "le_hdg_deg": 150,
+          "surface": "ASP"
+        },
+        {
+          "ident": "16R/34L",
+          "le_ident": "16R",
+          "he_ident": "34L",
+          "length_m": 3000,
+          "le_hdg_deg": 150,
+          "surface": "ASP"
+        },
+        {
+          "ident": "04/22",
+          "le_ident": "04",
+          "he_ident": "22",
+          "length_m": 2500,
+          "le_hdg_deg": 35,
+          "surface": "ASP"
+        },
+        {
+          "ident": "05/23",
+          "le_ident": "05",
+          "he_ident": "23",
+          "length_m": 2500,
+          "le_hdg_deg": 43,
+          "surface": "ASP"
+        }
+      ],
+      "precision_runways": 4,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "RKSI": {
+      "icao": "RKSI",
+      "iata": "ICN",
+      "name": "Incheon International Airport",
+      "city": "Seoul",
+      "country": "KR",
+      "lat": 37.4691,
+      "lon": 126.451,
+      "elev_ft": 23,
+      "primary_rwy": "16L",
+      "rwy_hdg_deg": 145,
+      "longest_rwy_m": 4000,
+      "runways": [
+        {
+          "ident": "16L/34R",
+          "le_ident": "16L",
+          "he_ident": "34R",
+          "length_m": 4000,
+          "le_hdg_deg": 145,
+          "surface": "ASPH"
+        },
+        {
+          "ident": "15L/33R",
+          "le_ident": "15L",
+          "he_ident": "33R",
+          "length_m": 3750,
+          "le_hdg_deg": 145,
+          "surface": "ASPH"
+        },
+        {
+          "ident": "15R/33L",
+          "le_ident": "15R",
+          "he_ident": "33L",
+          "length_m": 3750,
+          "le_hdg_deg": 145,
+          "surface": "ASPH"
+        },
+        {
+          "ident": "16R/34L",
+          "le_ident": "16R",
+          "he_ident": "34L",
+          "length_m": 3750,
+          "le_hdg_deg": 145,
+          "surface": "ASPH"
+        }
+      ],
+      "precision_runways": 4,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "VHHH": {
+      "icao": "VHHH",
+      "iata": "HKG",
+      "name": "Hong Kong International Airport",
+      "city": "Hong Kong",
+      "country": "HK",
+      "lat": 22.3118,
+      "lon": 113.9149,
+      "elev_ft": 28,
+      "primary_rwy": "07C",
+      "rwy_hdg_deg": 71,
+      "longest_rwy_m": 3800,
+      "runways": [
+        {
+          "ident": "07C/25C",
+          "le_ident": "07C",
+          "he_ident": "25C",
+          "length_m": 3800,
+          "le_hdg_deg": 71,
+          "surface": "ASP"
+        },
+        {
+          "ident": "07L/25R",
+          "le_ident": "07L",
+          "he_ident": "25R",
+          "length_m": 3800,
+          "le_hdg_deg": 74,
+          "surface": "ASPH"
+        },
+        {
+          "ident": "07R/25L",
+          "le_ident": "07R",
+          "he_ident": "25L",
+          "length_m": 3800,
+          "le_hdg_deg": 71,
+          "surface": "ASP"
+        }
+      ],
+      "precision_runways": 3,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "VTBS": {
+      "icao": "VTBS",
+      "iata": "BKK",
+      "name": "Suvarnabhumi Airport",
+      "city": "Bangkok",
+      "country": "TH",
+      "lat": 13.6811,
+      "lon": 100.747,
+      "elev_ft": 5,
+      "primary_rwy": "01",
+      "rwy_hdg_deg": 14,
+      "longest_rwy_m": 4000,
+      "runways": [
+        {
+          "ident": "01/19",
+          "le_ident": "01",
+          "he_ident": "19",
+          "length_m": 4000,
+          "le_hdg_deg": 14,
+          "surface": "ASP"
+        },
+        {
+          "ident": "02L/20R",
+          "le_ident": "02L",
+          "he_ident": "20R",
+          "length_m": 4000,
+          "le_hdg_deg": 14,
+          "surface": "ASP"
+        },
+        {
+          "ident": "02R/20L",
+          "le_ident": "02R",
+          "he_ident": "20L",
+          "length_m": 3700,
+          "le_hdg_deg": 14,
+          "surface": "ASP"
+        }
+      ],
+      "precision_runways": 3,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "WMKK": {
+      "icao": "WMKK",
+      "iata": "KUL",
+      "name": "Kuala Lumpur International Airport",
+      "city": "Sepang",
+      "country": "MY",
+      "lat": 2.7456,
+      "lon": 101.71,
+      "elev_ft": 69,
+      "primary_rwy": "14L",
+      "rwy_hdg_deg": 146,
+      "longest_rwy_m": 4124,
+      "runways": [
+        {
+          "ident": "14L/32R",
+          "le_ident": "14L",
+          "he_ident": "32R",
+          "length_m": 4124,
+          "le_hdg_deg": 146,
+          "surface": "PEM"
+        },
+        {
+          "ident": "14R/32L",
+          "le_ident": "14R",
+          "he_ident": "32L",
+          "length_m": 4050,
+          "le_hdg_deg": 146,
+          "surface": "PEM"
+        },
+        {
+          "ident": "15/33",
+          "le_ident": "15",
+          "he_ident": "33",
+          "length_m": 3960,
+          "le_hdg_deg": 146,
+          "surface": "PEM"
+        }
+      ],
+      "precision_runways": 3,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "WSSS": {
+      "icao": "WSSS",
+      "iata": "SIN",
+      "name": "Singapore Changi Airport",
+      "city": "Singapore",
+      "country": "SG",
+      "lat": 1.3502,
+      "lon": 103.994,
+      "elev_ft": 22,
+      "primary_rwy": "02C",
+      "rwy_hdg_deg": 23,
+      "longest_rwy_m": 4000,
+      "runways": [
+        {
+          "ident": "02C/20C",
+          "le_ident": "02C",
+          "he_ident": "20C",
+          "length_m": 4000,
+          "le_hdg_deg": 23,
+          "surface": "PEM"
+        },
+        {
+          "ident": "02L/20R",
+          "le_ident": "02L",
+          "he_ident": "20R",
+          "length_m": 4000,
+          "le_hdg_deg": 23,
+          "surface": "PEM"
+        },
+        {
+          "ident": "02R/20L",
+          "le_ident": "02R",
+          "he_ident": "20L",
+          "length_m": 4000,
+          "le_hdg_deg": 23,
+          "surface": "ASP"
+        }
+      ],
+      "precision_runways": 3,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "YSSY": {
+      "icao": "YSSY",
+      "iata": "SYD",
+      "name": "Sydney Kingsford Smith International Airport",
+      "city": "Sydney (Mascot)",
+      "country": "AU",
+      "lat": -33.9461,
+      "lon": 151.177,
+      "elev_ft": 21,
+      "primary_rwy": "16R",
+      "rwy_hdg_deg": 168,
+      "longest_rwy_m": 3962,
+      "runways": [
+        {
+          "ident": "16R/34L",
+          "le_ident": "16R",
+          "he_ident": "34L",
+          "length_m": 3962,
+          "le_hdg_deg": 168,
+          "surface": "ASP"
+        },
+        {
+          "ident": "07/25",
+          "le_ident": "07",
+          "he_ident": "25",
+          "length_m": 2530,
+          "le_hdg_deg": 74,
+          "surface": "ASP"
+        },
+        {
+          "ident": "16L/34R",
+          "le_ident": "16L",
+          "he_ident": "34R",
+          "length_m": 2438,
+          "le_hdg_deg": 168,
+          "surface": "ASP"
+        }
+      ],
+      "precision_runways": 3,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "ZBAA": {
+      "icao": "ZBAA",
+      "iata": "PEK",
+      "name": "Beijing Capital International Airport",
+      "city": "Beijing",
+      "country": "CN",
+      "lat": 40.0773,
+      "lon": 116.5967,
+      "elev_ft": 116,
+      "primary_rwy": "01",
+      "rwy_hdg_deg": 353,
+      "longest_rwy_m": 3800,
+      "runways": [
+        {
+          "ident": "01/19",
+          "le_ident": "01",
+          "he_ident": "19",
+          "length_m": 3800,
+          "le_hdg_deg": 353,
+          "surface": "CON"
+        },
+        {
+          "ident": "18L/36R",
+          "le_ident": "18L",
+          "he_ident": "36R",
+          "length_m": 3800,
+          "le_hdg_deg": 173,
+          "surface": "ASP"
+        },
+        {
+          "ident": "18R/36L",
+          "le_ident": "18R",
+          "he_ident": "36L",
+          "length_m": 3200,
+          "le_hdg_deg": 173,
+          "surface": "PEM"
+        }
+      ],
+      "precision_runways": 3,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "ZBAD": {
+      "icao": "ZBAD",
+      "iata": "PKX",
+      "name": "Beijing Daxing International Airport",
+      "city": "Beijing",
+      "country": "CN",
+      "lat": 39.5013,
+      "lon": 116.414,
+      "elev_ft": 98,
+      "primary_rwy": "11L",
+      "rwy_hdg_deg": 103,
+      "longest_rwy_m": 3800,
+      "runways": [
+        {
+          "ident": "11L/29R",
+          "le_ident": "11L",
+          "he_ident": "29R",
+          "length_m": 3800,
+          "le_hdg_deg": 103,
+          "surface": "CON"
+        },
+        {
+          "ident": "17L/35R",
+          "le_ident": "17L",
+          "he_ident": "35R",
+          "length_m": 3800,
+          "le_hdg_deg": 173,
+          "surface": "CON"
+        },
+        {
+          "ident": "17R/35L",
+          "le_ident": "17R",
+          "he_ident": "35L",
+          "length_m": 3800,
+          "le_hdg_deg": 173,
+          "surface": "CON"
+        },
+        {
+          "ident": "01L/19R",
+          "le_ident": "01L",
+          "he_ident": "19R",
+          "length_m": 3400,
+          "le_hdg_deg": 353,
+          "surface": "CON"
+        }
+      ],
+      "precision_runways": 4,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "ZGGG": {
+      "icao": "ZGGG",
+      "iata": "CAN",
+      "name": "Guangzhou Baiyun International Airport",
+      "city": "Guangzhou (Huadu)",
+      "country": "CN",
+      "lat": 23.3924,
+      "lon": 113.299,
+      "elev_ft": 50,
+      "primary_rwy": "02L",
+      "rwy_hdg_deg": 14,
+      "longest_rwy_m": 3800,
+      "runways": [
+        {
+          "ident": "02L/20R",
+          "le_ident": "02L",
+          "he_ident": "20R",
+          "length_m": 3800,
+          "le_hdg_deg": 14,
+          "surface": "ASP"
+        },
+        {
+          "ident": "02R/20L",
+          "le_ident": "02R",
+          "he_ident": "20L",
+          "length_m": 3800,
+          "le_hdg_deg": 14,
+          "surface": "CON"
+        },
+        {
+          "ident": "01R/19L",
+          "le_ident": "01R",
+          "he_ident": "19L",
+          "length_m": 3600,
+          "le_hdg_deg": 14,
+          "surface": "CON"
+        },
+        {
+          "ident": "03/21",
+          "le_ident": "03",
+          "he_ident": "21",
+          "length_m": 3600,
+          "le_hdg_deg": 14,
+          "surface": "CON"
+        },
+        {
+          "ident": "01L/19R",
+          "le_ident": "01L",
+          "he_ident": "19R",
+          "length_m": 3400,
+          "le_hdg_deg": 0,
+          "surface": "CONC"
+        }
+      ],
+      "precision_runways": 4,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "ZGSZ": {
+      "icao": "ZGSZ",
+      "iata": "SZX",
+      "name": "Shenzhen Bao'an International Airport",
+      "city": "Shenzhen",
+      "country": "CN",
+      "lat": 22.6395,
+      "lon": 113.8033,
+      "elev_ft": 13,
+      "primary_rwy": "16L",
+      "rwy_hdg_deg": 155,
+      "longest_rwy_m": 3800,
+      "runways": [
+        {
+          "ident": "16L/34R",
+          "le_ident": "16L",
+          "he_ident": "34R",
+          "length_m": 3800,
+          "le_hdg_deg": 155,
+          "surface": "CON"
+        },
+        {
+          "ident": "16R/34L",
+          "le_ident": "16R",
+          "he_ident": "34L",
+          "length_m": 3600,
+          "le_hdg_deg": 153,
+          "surface": "CON"
+        },
+        {
+          "ident": "15/33",
+          "le_ident": "15",
+          "he_ident": "33",
+          "length_m": 3400,
+          "le_hdg_deg": 155,
+          "surface": "CON"
+        }
+      ],
+      "precision_runways": 3,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "ZHCC": {
+      "icao": "ZHCC",
+      "iata": "CGO",
+      "name": "Zhengzhou Xinzheng International Airport",
+      "city": "Zhengzhou",
+      "country": "CN",
+      "lat": 34.5265,
+      "lon": 113.8492,
+      "elev_ft": 495,
+      "primary_rwy": "12L",
+      "rwy_hdg_deg": 116,
+      "longest_rwy_m": 3600,
+      "runways": [
+        {
+          "ident": "12L/30R",
+          "le_ident": "12L",
+          "he_ident": "30R",
+          "length_m": 3600,
+          "le_hdg_deg": 116,
+          "surface": "ASP"
+        },
+        {
+          "ident": "12R/30L",
+          "le_ident": "12R",
+          "he_ident": "30L",
+          "length_m": 3400,
+          "le_hdg_deg": 112,
+          "surface": "ASP"
+        }
+      ],
+      "precision_runways": 2,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "ZHHH": {
+      "icao": "ZHHH",
+      "iata": "WUH",
+      "name": "Wuhan Tianhe International Airport",
+      "city": "Wuhan (Huangpi)",
+      "country": "CN",
+      "lat": 30.7748,
+      "lon": 114.2137,
+      "elev_ft": 113,
+      "primary_rwy": "05L",
+      "rwy_hdg_deg": 46,
+      "longest_rwy_m": 3600,
+      "runways": [
+        {
+          "ident": "05L/23R",
+          "le_ident": "05L",
+          "he_ident": "23R",
+          "length_m": 3600,
+          "le_hdg_deg": 46,
+          "surface": "CON"
+        },
+        {
+          "ident": "04/22",
+          "le_ident": "04",
+          "he_ident": "22",
+          "length_m": 3400,
+          "le_hdg_deg": 42,
+          "surface": "ASP"
+        },
+        {
+          "ident": "05R/23L",
+          "le_ident": "05R",
+          "he_ident": "23L",
+          "length_m": 3200,
+          "le_hdg_deg": 0,
+          "surface": "CONC"
+        }
+      ],
+      "precision_runways": 3,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "ZJHK": {
+      "icao": "ZJHK",
+      "iata": "HAK",
+      "name": "Haikou Meilan International Airport",
+      "city": "Haikou (Meilan)",
+      "country": "CN",
+      "lat": 19.9349,
+      "lon": 110.459,
+      "elev_ft": 75,
+      "primary_rwy": "09",
+      "rwy_hdg_deg": 90,
+      "longest_rwy_m": 3600,
+      "runways": [
+        {
+          "ident": "09/27",
+          "le_ident": "09",
+          "he_ident": "27",
+          "length_m": 3600,
+          "le_hdg_deg": 90,
+          "surface": "CON"
+        },
+        {
+          "ident": "10/28",
+          "le_ident": "10",
+          "he_ident": "28",
+          "length_m": 3600,
+          "le_hdg_deg": 0,
+          "surface": "CON"
+        }
+      ],
+      "precision_runways": 2,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "ZJSY": {
+      "icao": "ZJSY",
+      "iata": "SYX",
+      "name": "Sanya Phoenix International Airport",
+      "city": "Sanya (Tianya)",
+      "country": "CN",
+      "lat": 18.3029,
+      "lon": 109.412,
+      "elev_ft": 92,
+      "primary_rwy": "08",
+      "rwy_hdg_deg": 82,
+      "longest_rwy_m": 3400,
+      "runways": [
+        {
+          "ident": "08/26",
+          "le_ident": "08",
+          "he_ident": "26",
+          "length_m": 3400,
+          "le_hdg_deg": 82,
+          "surface": "CON"
+        }
+      ],
+      "precision_runways": 1,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "ZLIC": {
+      "icao": "ZLIC",
+      "iata": "INC",
+      "name": "Yinchuan Hedong International Airport",
+      "city": "Yinchuan",
+      "country": "CN",
+      "lat": 38.3228,
+      "lon": 106.3932,
+      "elev_ft": 3743,
+      "primary_rwy": "03",
+      "rwy_hdg_deg": 30,
+      "longest_rwy_m": 3600,
+      "runways": [
+        {
+          "ident": "03/21",
+          "le_ident": "03",
+          "he_ident": "21",
+          "length_m": 3600,
+          "le_hdg_deg": 0,
+          "surface": "CON"
+        }
+      ],
+      "precision_runways": 1,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "ZLXY": {
+      "icao": "ZLXY",
+      "iata": "XIY",
+      "name": "Xi'an Xianyang International Airport",
+      "city": "Xi'an",
+      "country": "CN",
+      "lat": 34.4422,
+      "lon": 108.7624,
+      "elev_ft": 1572,
+      "primary_rwy": "05L",
+      "rwy_hdg_deg": 49,
+      "longest_rwy_m": 3800,
+      "runways": [
+        {
+          "ident": "05L/23R",
+          "le_ident": "05L",
+          "he_ident": "23R",
+          "length_m": 3800,
+          "le_hdg_deg": 49,
+          "surface": "ASP"
+        },
+        {
+          "ident": "05R/23L",
+          "le_ident": "05R",
+          "he_ident": "23L",
+          "length_m": 3800,
+          "le_hdg_deg": 0,
+          "surface": "PEM"
+        },
+        {
+          "ident": "06L/24R",
+          "le_ident": "06L",
+          "he_ident": "24R",
+          "length_m": 3800,
+          "le_hdg_deg": 49,
+          "surface": "CON"
+        },
+        {
+          "ident": "06R/24L",
+          "le_ident": "06R",
+          "he_ident": "24L",
+          "length_m": 3000,
+          "le_hdg_deg": 0,
+          "surface": "CON"
+        }
+      ],
+      "precision_runways": 4,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "ZPPP": {
+      "icao": "ZPPP",
+      "iata": "KMG",
+      "name": "Kunming Changshui International Airport",
+      "city": "Kunming",
+      "country": "CN",
+      "lat": 25.1103,
+      "lon": 102.9367,
+      "elev_ft": 6903,
+      "primary_rwy": "04",
+      "rwy_hdg_deg": 39,
+      "longest_rwy_m": 4500,
+      "runways": [
+        {
+          "ident": "04/22",
+          "le_ident": "04",
+          "he_ident": "22",
+          "length_m": 4500,
+          "le_hdg_deg": 39,
+          "surface": "ASP"
+        },
+        {
+          "ident": "03/21",
+          "le_ident": "03",
+          "he_ident": "21",
+          "length_m": 4000,
+          "le_hdg_deg": 39,
+          "surface": "CON"
+        }
+      ],
+      "precision_runways": 2,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "ZSAM": {
+      "icao": "ZSAM",
+      "iata": "XMN",
+      "name": "Xiamen Gaoqi International Airport",
+      "city": "Xiamen",
+      "country": "CN",
+      "lat": 24.5439,
+      "lon": 118.1275,
+      "elev_ft": 59,
+      "primary_rwy": "05",
+      "rwy_hdg_deg": 53,
+      "longest_rwy_m": 3400,
+      "runways": [
+        {
+          "ident": "05/23",
+          "le_ident": "05",
+          "he_ident": "23",
+          "length_m": 3400,
+          "le_hdg_deg": 53,
+          "surface": "ASP"
+        }
+      ],
+      "precision_runways": 1,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "ZSFZ": {
+      "icao": "ZSFZ",
+      "iata": "FOC",
+      "name": "Fuzhou Changle International Airport",
+      "city": "Fuzhou (Changle)",
+      "country": "CN",
+      "lat": 25.9293,
+      "lon": 119.6725,
+      "elev_ft": 46,
+      "primary_rwy": "03",
+      "rwy_hdg_deg": 27,
+      "longest_rwy_m": 3600,
+      "runways": [
+        {
+          "ident": "03/21",
+          "le_ident": "03",
+          "he_ident": "21",
+          "length_m": 3600,
+          "le_hdg_deg": 27,
+          "surface": "CONC"
+        },
+        {
+          "ident": "04/22",
+          "le_ident": "04",
+          "he_ident": "22",
+          "length_m": 3600,
+          "le_hdg_deg": 27,
+          "surface": "CONC"
+        }
+      ],
+      "precision_runways": 2,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "ZSHC": {
+      "icao": "ZSHC",
+      "iata": "HGH",
+      "name": "Hangzhou Xiaoshan International Airport",
+      "city": "Hangzhou",
+      "country": "CN",
+      "lat": 30.2361,
+      "lon": 120.4289,
+      "elev_ft": 23,
+      "primary_rwy": "07",
+      "rwy_hdg_deg": 63,
+      "longest_rwy_m": 3600,
+      "runways": [
+        {
+          "ident": "07/25",
+          "le_ident": "07",
+          "he_ident": "25",
+          "length_m": 3600,
+          "le_hdg_deg": 63,
+          "surface": "CON"
+        },
+        {
+          "ident": "06/24",
+          "le_ident": "06",
+          "he_ident": "24",
+          "length_m": 3400,
+          "le_hdg_deg": 63,
+          "surface": "CON"
+        }
+      ],
+      "precision_runways": 2,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "ZSNJ": {
+      "icao": "ZSNJ",
+      "iata": "NKG",
+      "name": "Nanjing Lukou International Airport",
+      "city": "Nanjing",
+      "country": "CN",
+      "lat": 31.735,
+      "lon": 118.8659,
+      "elev_ft": 49,
+      "primary_rwy": "06",
+      "rwy_hdg_deg": 58,
+      "longest_rwy_m": 3600,
+      "runways": [
+        {
+          "ident": "06/24",
+          "le_ident": "06",
+          "he_ident": "24",
+          "length_m": 3600,
+          "le_hdg_deg": 58,
+          "surface": "CON"
+        },
+        {
+          "ident": "07/25",
+          "le_ident": "07",
+          "he_ident": "25",
+          "length_m": 3600,
+          "le_hdg_deg": 58,
+          "surface": "CON"
+        }
+      ],
+      "precision_runways": 2,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "ZSPD": {
+      "icao": "ZSPD",
+      "iata": "PVG",
+      "name": "Shanghai Pudong International Airport",
+      "city": "Shanghai (Pudong)",
+      "country": "CN",
+      "lat": 31.1434,
+      "lon": 121.805,
+      "elev_ft": 13,
+      "primary_rwy": "17L",
+      "rwy_hdg_deg": 162,
+      "longest_rwy_m": 4000,
+      "runways": [
+        {
+          "ident": "17L/35R",
+          "le_ident": "17L",
+          "he_ident": "35R",
+          "length_m": 4000,
+          "le_hdg_deg": 162,
+          "surface": "CON"
+        },
+        {
+          "ident": "16L/34R",
+          "le_ident": "16L",
+          "he_ident": "34R",
+          "length_m": 3800,
+          "le_hdg_deg": 162,
+          "surface": "CON"
+        },
+        {
+          "ident": "16R/34L",
+          "le_ident": "16R",
+          "he_ident": "34L",
+          "length_m": 3800,
+          "le_hdg_deg": 162,
+          "surface": "CON"
+        },
+        {
+          "ident": "15/33",
+          "le_ident": "15",
+          "he_ident": "33",
+          "length_m": 3400,
+          "le_hdg_deg": 0,
+          "surface": "CON"
+        },
+        {
+          "ident": "17R/35L",
+          "le_ident": "17R",
+          "he_ident": "35L",
+          "length_m": 3400,
+          "le_hdg_deg": 162,
+          "surface": "CON"
+        }
+      ],
+      "precision_runways": 4,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "ZSQD": {
+      "icao": "ZSQD",
+      "iata": "TAO",
+      "name": "Qingdao Jiaodong International Airport",
+      "city": "Qingdao (Jiaozhou)",
+      "country": "CN",
+      "lat": 36.362,
+      "lon": 120.0882,
+      "elev_ft": 30,
+      "primary_rwy": "16",
+      "rwy_hdg_deg": 160,
+      "longest_rwy_m": 3600,
+      "runways": [
+        {
+          "ident": "16/34",
+          "le_ident": "16",
+          "he_ident": "34",
+          "length_m": 3600,
+          "le_hdg_deg": 0,
+          "surface": "CON"
+        },
+        {
+          "ident": "17/35",
+          "le_ident": "17",
+          "he_ident": "35",
+          "length_m": 3600,
+          "le_hdg_deg": 0,
+          "surface": "CON"
+        }
+      ],
+      "precision_runways": 2,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "ZSSS": {
+      "icao": "ZSSS",
+      "iata": "SHA",
+      "name": "Shanghai Hongqiao International Airport",
+      "city": "Shanghai (Minhang)",
+      "country": "CN",
+      "lat": 31.1981,
+      "lon": 121.3343,
+      "elev_ft": 10,
+      "primary_rwy": "18L",
+      "rwy_hdg_deg": 176,
+      "longest_rwy_m": 3400,
+      "runways": [
+        {
+          "ident": "18L/36R",
+          "le_ident": "18L",
+          "he_ident": "36R",
+          "length_m": 3400,
+          "le_hdg_deg": 176,
+          "surface": "ASP"
+        },
+        {
+          "ident": "18R/36L",
+          "le_ident": "18R",
+          "he_ident": "36L",
+          "length_m": 3300,
+          "le_hdg_deg": 176,
+          "surface": "CON"
+        }
+      ],
+      "precision_runways": 2,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "ZUCK": {
+      "icao": "ZUCK",
+      "iata": "CKG",
+      "name": "Chongqing Jiangbei International Airport",
+      "city": "Chongqing",
+      "country": "CN",
+      "lat": 29.7123,
+      "lon": 106.6519,
+      "elev_ft": 1365,
+      "primary_rwy": "03L",
+      "rwy_hdg_deg": 30,
+      "longest_rwy_m": 3800,
+      "runways": [
+        {
+          "ident": "03L/21R",
+          "le_ident": "03L",
+          "he_ident": "21R",
+          "length_m": 3800,
+          "le_hdg_deg": 0,
+          "surface": "CON"
+        },
+        {
+          "ident": "02R/20L",
+          "le_ident": "02R",
+          "he_ident": "20L",
+          "length_m": 3600,
+          "le_hdg_deg": 19,
+          "surface": "CON"
+        },
+        {
+          "ident": "03R/21L",
+          "le_ident": "03R",
+          "he_ident": "21L",
+          "length_m": 3400,
+          "le_hdg_deg": 17,
+          "surface": "CONC"
+        },
+        {
+          "ident": "02L/20R",
+          "le_ident": "02L",
+          "he_ident": "20R",
+          "length_m": 3200,
+          "le_hdg_deg": 17,
+          "surface": "CON"
+        }
+      ],
+      "precision_runways": 4,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "ZULS": {
+      "icao": "ZULS",
+      "iata": "LXA",
+      "name": "Lhasa Gonggar International Airport",
+      "city": "Shannan (Gonggar)",
+      "country": "CN",
+      "lat": 29.298,
+      "lon": 90.912,
+      "elev_ft": 11713,
+      "primary_rwy": "09",
+      "rwy_hdg_deg": 90,
+      "longest_rwy_m": 4000,
+      "runways": [
+        {
+          "ident": "09/27",
+          "le_ident": "09",
+          "he_ident": "27",
+          "length_m": 4000,
+          "le_hdg_deg": 0,
+          "surface": "CONCRETE"
+        },
+        {
+          "ident": "10L/28R",
+          "le_ident": "10L",
+          "he_ident": "28R",
+          "length_m": 4000,
+          "le_hdg_deg": 0,
+          "surface": "CON"
+        },
+        {
+          "ident": "10R/28L",
+          "le_ident": "10R",
+          "he_ident": "28L",
+          "length_m": 4000,
+          "le_hdg_deg": 89,
+          "surface": "ASPH"
+        }
+      ],
+      "precision_runways": 3,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "ZUUU": {
+      "icao": "ZUUU",
+      "iata": "CTU",
+      "name": "Chengdu Shuangliu International Airport",
+      "city": "Chengdu (Shuangliu)",
+      "country": "CN",
+      "lat": 30.5583,
+      "lon": 103.946,
+      "elev_ft": 1625,
+      "primary_rwy": "02L",
+      "rwy_hdg_deg": 24,
+      "longest_rwy_m": 3600,
+      "runways": [
+        {
+          "ident": "02L/20R",
+          "le_ident": "02L",
+          "he_ident": "20R",
+          "length_m": 3600,
+          "le_hdg_deg": 24,
+          "surface": "ASP"
+        },
+        {
+          "ident": "02R/20L",
+          "le_ident": "02R",
+          "he_ident": "20L",
+          "length_m": 3600,
+          "le_hdg_deg": 24,
+          "surface": "CON"
+        }
+      ],
+      "precision_runways": 2,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "ZWWW": {
+      "icao": "ZWWW",
+      "iata": "URC",
+      "name": "Ürümqi Tianshan International Airport",
+      "city": "Ürümqi",
+      "country": "CN",
+      "lat": 43.9136,
+      "lon": 87.4794,
+      "elev_ft": 2125,
+      "primary_rwy": "07",
+      "rwy_hdg_deg": 74,
+      "longest_rwy_m": 3600,
+      "runways": [
+        {
+          "ident": "07/25",
+          "le_ident": "07",
+          "he_ident": "25",
+          "length_m": 3600,
+          "le_hdg_deg": 74,
+          "surface": "ASP"
+        },
+        {
+          "ident": "08R/26L",
+          "le_ident": "08R",
+          "he_ident": "26L",
+          "length_m": 3600,
+          "le_hdg_deg": 0,
+          "surface": "PEM"
+        },
+        {
+          "ident": "08L/26R",
+          "le_ident": "08L",
+          "he_ident": "26R",
+          "length_m": 3200,
+          "le_hdg_deg": 0,
+          "surface": "PEM"
+        }
+      ],
+      "precision_runways": 3,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "ZYHB": {
+      "icao": "ZYHB",
+      "iata": "HRB",
+      "name": "Harbin Taiping International Airport",
+      "city": "Harbin",
+      "country": "CN",
+      "lat": 45.6234,
+      "lon": 126.25,
+      "elev_ft": 457,
+      "primary_rwy": "05R",
+      "rwy_hdg_deg": 50,
+      "longest_rwy_m": 3600,
+      "runways": [
+        {
+          "ident": "05R/23L",
+          "le_ident": "05R",
+          "he_ident": "23L",
+          "length_m": 3600,
+          "le_hdg_deg": 0,
+          "surface": "CONC"
+        },
+        {
+          "ident": "05L/23R",
+          "le_ident": "05L",
+          "he_ident": "23R",
+          "length_m": 3200,
+          "le_hdg_deg": 39,
+          "surface": "ASP"
+        }
+      ],
+      "precision_runways": 2,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    },
+    "ZYTX": {
+      "icao": "ZYTX",
+      "iata": "SHE",
+      "name": "Shenyang Taoxian International Airport",
+      "city": "Shenyang",
+      "country": "CN",
+      "lat": 41.6398,
+      "lon": 123.4837,
+      "elev_ft": 198,
+      "primary_rwy": "06",
+      "rwy_hdg_deg": 49,
+      "longest_rwy_m": 3200,
+      "runways": [
+        {
+          "ident": "06/24",
+          "le_ident": "06",
+          "he_ident": "24",
+          "length_m": 3200,
+          "le_hdg_deg": 49,
+          "surface": "CON"
+        }
+      ],
+      "precision_runways": 1,
+      "landing_min_ceiling_m": 60,
+      "landing_min_vis_m": 800
+    }
   }
 }

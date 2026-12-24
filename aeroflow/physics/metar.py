@@ -1,11 +1,23 @@
-"""ICAO METAR/TAF parser and runway surface wind vector decomposition."""
+"""
+Strict fail-closed ICAO METAR/TAF parser, timestamp/freshness validator,
+and runway surface wind vector decomposition.
+
+Safety invariant:
+Malformed, empty, ICAO-mismatched, missing-timestamp, or expired weather data MUST NOT
+silently default to CAVOK/VMC. It returns explicit validation errors and conservative
+fail-closed minima (vis_m=0, ceiling_m=0) so the ReleaseGate enforces NO-GO.
+"""
 
 from __future__ import annotations
 
+import calendar
+import hashlib
 import math
 import re
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
+from aeroflow.adapters.base import build_provenance, iso_utc, parse_iso_utc, utc_now
 
 WX_CODES: Dict[str, Dict[str, Any]] = {
     "+TSRA": {"desc": "Heavy Thunderstorm & Rain", "wet": True, "ts": True, "icing": False},
@@ -17,15 +29,23 @@ WX_CODES: Dict[str, Dict[str, Any]] = {
     "RA": {"desc": "Moderate Rain", "wet": True, "ts": False, "icing": False},
     "-RA": {"desc": "Light Rain", "wet": True, "ts": False, "icing": False},
     "SHRA": {"desc": "Rain Showers", "wet": True, "ts": False, "icing": False},
+    "-SHRA": {"desc": "Light Rain Showers", "wet": True, "ts": False, "icing": False},
+    "+SHRA": {"desc": "Heavy Rain Showers", "wet": True, "ts": False, "icing": False},
+    "DZ": {"desc": "Drizzle", "wet": True, "ts": False, "icing": False},
+    "-DZ": {"desc": "Light Drizzle", "wet": True, "ts": False, "icing": False},
     "FZRA": {"desc": "Freezing Rain", "wet": True, "ts": False, "icing": True},
     "FZDZ": {"desc": "Freezing Drizzle", "wet": True, "ts": False, "icing": True},
     "+SN": {"desc": "Heavy Snow", "wet": True, "ts": False, "icing": True},
     "SN": {"desc": "Snow", "wet": True, "ts": False, "icing": True},
     "-SN": {"desc": "Light Snow", "wet": True, "ts": False, "icing": True},
+    "SHSN": {"desc": "Snow Showers", "wet": True, "ts": False, "icing": True},
     "FG": {"desc": "Fog", "wet": False, "ts": False, "icing": False},
+    "FZFG": {"desc": "Freezing Fog", "wet": False, "ts": False, "icing": True},
     "BR": {"desc": "Mist", "wet": False, "ts": False, "icing": False},
     "HZ": {"desc": "Haze", "wet": False, "ts": False, "icing": False},
 }
+
+SM_TO_M = 1609.34
 
 
 def compute_runway_wind_components(
@@ -34,10 +54,7 @@ def compute_runway_wind_components(
     wind_speed_kt: int,
     gust_kt: Optional[int] = None,
 ) -> Dict[str, float]:
-    """
-    Decompose surface wind into runway headwind/tailwind and crosswind components.
-    Uses peak gust speed for crosswind conservatism; steady speed for headwind/tailwind.
-    """
+    """Decompose surface wind into runway headwind/tailwind and crosswind components."""
     if wind_dir_deg is None or wind_speed_kt <= 0:
         return {
             "headwind_kt": 0.0,
@@ -58,20 +75,126 @@ def compute_runway_wind_components(
     }
 
 
-def parse_metar(raw_text: str, role: str, runway_hdg_deg: Optional[float] = None) -> Dict[str, Any]:
-    text = " ".join(raw_text.strip().upper().split())
-    tokens = text.split(" ")
+def resolve_metar_timestamp(ddhhmmz: str, reference_utc: datetime) -> Optional[datetime]:
+    """Resolve ICAO DDHHMMZ observation timestamp relative to reference_utc (handles month rollover)."""
+    m = re.fullmatch(r"(\d{2})(\d{2})(\d{2})Z", ddhhmmz)
+    if not m:
+        return None
+    day, hour, minute = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if not (1 <= day <= 31 and 0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
 
+    ref = reference_utc.astimezone(timezone.utc)
+    candidates: List[datetime] = []
+    for month_offset in (-1, 0, 1):
+        year = ref.year
+        month = ref.month + month_offset
+        if month < 1:
+            month = 12
+            year -= 1
+        elif month > 12:
+            month = 1
+            year += 1
+        max_day = calendar.monthrange(year, month)[1]
+        if day <= max_day:
+            candidates.append(datetime(year, month, day, hour, minute, tzinfo=timezone.utc))
+
+    if not candidates:
+        return None
+    return min(candidates, key=lambda dt: abs((dt - ref).total_seconds()))
+
+
+def _parse_visibility_m(tokens: List[str], full_text: str) -> Optional[int]:
+    if "CAVOK" in tokens:
+        return 9999
+    # Metric 4-digit visibility token (excluding QNH/time/runway-range)
+    for idx, tok in enumerate(tokens):
+        if re.fullmatch(r"\d{4}", tok):
+            val = int(tok)
+            if 0 <= val <= 9999:
+                return val
+        if re.fullmatch(r"\d{4}[NSEW]{1,2}", tok):
+            return int(tok[:4])
+    # Statute miles (US/Canada METARs like 10SM, P6SM, 3SM, 1 1/2SM, 1/2SM)
+    sm_mixed = re.search(r"\b(\d+)\s+(\d+)/(\d+)SM\b", full_text)
+    if sm_mixed:
+        miles = int(sm_mixed.group(1)) + int(sm_mixed.group(2)) / max(int(sm_mixed.group(3)), 1)
+        return min(9999, round(miles * SM_TO_M))
+    sm_frac = re.search(r"\b(\d+)/(\d+)SM\b", full_text)
+    if sm_frac:
+        miles = int(sm_frac.group(1)) / max(int(sm_frac.group(2)), 1)
+        return min(9999, round(miles * SM_TO_M))
+    sm_int = re.search(r"\bP?(\d+)SM\b", full_text)
+    if sm_int:
+        return min(9999, round(int(sm_int.group(1)) * SM_TO_M))
+    return None
+
+
+def parse_metar(
+    raw_text: str,
+    role: str,
+    runway_hdg_deg: Optional[float] = None,
+    expected_icao: Optional[str] = None,
+    reference_utc: Optional[datetime] = None,
+    max_age_min: int = 90,
+    explicit_observed_utc: Optional[str] = None,
+    provenance_meta: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Parse and strictly validate an ICAO METAR/SPECI report.
+
+    Returns fail-closed status ('VALID' | 'EXPIRED' | 'INVALID') alongside full provenance.
+    """
+    ref = (reference_utc or utc_now()).astimezone(timezone.utc)
+    text = " ".join((raw_text or "").strip().upper().split())
+    tokens = text.split(" ") if text else []
+    errors: List[str] = []
+
+    if not text:
+        errors.append("EMPTY_REPORT")
+
+    # 1. Station ICAO
     icao = "UNKN"
+    skip_words = {"METAR", "SPECI", "TAF", "AMD", "COR", "AUTO", "NIL"}
     for tok in tokens:
-        if tok in ("METAR", "SPECI", "TAF", "AMD", "COR", "AUTO"):
+        if tok in skip_words:
             continue
         if re.fullmatch(r"[A-Z]{4}", tok):
             icao = tok
             break
 
+    if icao == "UNKN":
+        errors.append("MISSING_ICAO")
+    elif expected_icao and icao != expected_icao.upper():
+        errors.append(f"ICAO_MISMATCH (got {icao}, expected {expected_icao.upper()})")
+
+    # 2. Observation timestamp & freshness check
+    obs_dt = parse_iso_utc(explicit_observed_utc) if explicit_observed_utc else None
+    ts_token = None
+    for tok in tokens:
+        if re.fullmatch(r"\d{6}Z", tok):
+            ts_token = tok
+            if obs_dt is None:
+                obs_dt = resolve_metar_timestamp(tok, ref)
+            break
+
+    age_min: Optional[float] = None
+    is_expired = False
+    is_future = False
+    if obs_dt is None:
+        errors.append("MISSING_OR_INVALID_TIMESTAMP")
+    else:
+        age_min = round((ref - obs_dt).total_seconds() / 60.0, 1)
+        if age_min > max_age_min:
+            is_expired = True
+            errors.append(f"STALE_WEATHER ({age_min:.0f}m > {max_age_min}m limit)")
+        elif age_min < -15.0:
+            is_future = True
+            errors.append(f"FUTURE_TIMESTAMP ({age_min:.0f}m ahead of reference UTC)")
+
+    # 3. Surface wind (required for valid METAR)
     wind_dir_deg: Optional[int] = None
-    wind_dir_str = "CALM"
+    wind_dir_str = "MISSING"
     wind_kt = 0
     gust_kt: Optional[int] = None
     wm = re.search(r"\b(\d{3}|VRB)(\d{2,3})(?:G(\d{2,3}))?(KT|MPS)\b", text)
@@ -84,15 +207,19 @@ def parse_metar(raw_text: str, role: str, runway_hdg_deg: Optional[float] = None
         wind_kt = round(int(wspd) * scale)
         if wgust:
             gust_kt = round(int(wgust) * scale)
+    else:
+        errors.append("MISSING_WIND_GROUP")
 
+    # 4. Visibility & CAVOK (required — NO silent fallback to 9999m!)
     cavok = "CAVOK" in tokens
-    vis_m = 9999
-    if not cavok:
-        for tok in tokens:
-            if re.fullmatch(r"\d{4}", tok):
-                vis_m = int(tok)
-                break
+    parsed_vis = _parse_visibility_m(tokens, text)
+    if parsed_vis is None:
+        errors.append("MISSING_VISIBILITY")
+        vis_m = 0  # Fail-closed conservative value
+    else:
+        vis_m = parsed_vis
 
+    # 5. Clouds / Ceiling
     ceiling_ft: Optional[int] = None
     clouds: List[str] = []
     if cavok:
@@ -105,9 +232,28 @@ def parse_metar(raw_text: str, role: str, runway_hdg_deg: Optional[float] = None
             if cov in ("BKN", "OVC", "VV"):
                 if ceiling_ft is None or h_ft < ceiling_ft:
                     ceiling_ft = h_ft
+        for clr_tok in ("NSC", "NCD", "SKC", "CLR"):
+            if clr_tok in tokens:
+                clouds.append(clr_tok)
 
-    ceiling_m = round(ceiling_ft * 0.3048) if ceiling_ft is not None else 3000
+    # Determine status before applying fail-closed floors
+    structural_errors = [e for e in errors if not e.startswith("STALE_WEATHER")]
+    is_valid_format = len(structural_errors) == 0 and not is_future
+    if not is_valid_format:
+        data_status = "INVALID"
+    elif is_expired:
+        data_status = "EXPIRED"
+    else:
+        data_status = "VALID"
 
+    # Fail-closed defense-in-depth: expired or invalid observations NEVER expose CAVOK/VMC minima
+    if data_status != "VALID":
+        vis_m = 0
+        ceiling_m = 0
+    else:
+        ceiling_m = round(ceiling_ft * 0.3048) if ceiling_ft is not None else 3000
+
+    # 6. Temperature / Dewpoint & QNH
     temp_c = 15
     dew_c = 8
     td = re.search(r"\b(M?\d{2})/(M?\d{2})\b", text)
@@ -118,9 +264,13 @@ def parse_metar(raw_text: str, role: str, runway_hdg_deg: Optional[float] = None
 
     qnh_hpa = 1013
     qm = re.search(r"\bQ(\d{4})\b", text)
+    am = re.search(r"\bA(\d{4})\b", text)
     if qm:
         qnh_hpa = int(qm.group(1))
+    elif am:
+        qnh_hpa = round((int(am.group(1)) / 100.0) * 33.8639)
 
+    # 7. Weather phenomena
     phenomena: List[str] = []
     is_wet = False
     has_ts = False
@@ -141,13 +291,36 @@ def parse_metar(raw_text: str, role: str, runway_hdg_deg: Optional[float] = None
         else {"headwind_kt": 0.0, "tailwind_kt": 0.0, "crosswind_kt": 0.0, "peak_crosswind_kt": 0.0}
     )
 
+    expires_iso = iso_utc(obs_dt + timedelta(minutes=max_age_min)) if obs_dt else None
+    raw_sha = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16] if text else "EMPTY"
+    prov_base = provenance_meta or {}
+    provenance = build_provenance(
+        provider=str(prov_base.get("provider", "manual_metar")),
+        mode=str(prov_base.get("mode", "MANUAL")),
+        status=data_status,
+        fetched_at_utc=prov_base.get("fetched_at_utc") or iso_utc(ref),
+        observed_at_utc=iso_utc(obs_dt),
+        expires_at_utc=expires_iso,
+        dataset_version=str(prov_base.get("dataset_version") or f"METAR-{ts_token or 'NOTS'}-{raw_sha[:6]}"),
+        content_sha256=raw_sha,
+        detail="; ".join(errors) if errors else "Validated ICAO observation",
+    )
+
     return {
         "role": role,
         "icao": icao,
+        "expected_icao": expected_icao,
         "raw": text,
+        "data_status": data_status,
+        "is_valid": data_status == "VALID",
+        "is_expired": is_expired,
+        "validation_errors": errors,
+        "observed_at_utc": iso_utc(obs_dt),
+        "age_min": age_min,
+        "max_age_min": max_age_min,
         "cavok": cavok,
         "vis_m": vis_m,
-        "ceiling_ft": ceiling_ft if ceiling_ft is not None else 9999,
+        "ceiling_ft": ceiling_ft if (ceiling_ft is not None and is_valid_format) else (0 if not is_valid_format else 9999),
         "ceiling_m": ceiling_m,
         "wind_dir": wind_dir_str,
         "wind_dir_deg": wind_dir_deg,
@@ -157,9 +330,10 @@ def parse_metar(raw_text: str, role: str, runway_hdg_deg: Optional[float] = None
         "temp_c": temp_c,
         "dew_c": dew_c,
         "qnh_hpa": qnh_hpa,
-        "clouds": clouds or ["NSC"],
+        "clouds": clouds or (["INVALID"] if not is_valid_format else ["NSC"]),
         "phenomena": phenomena,
         "is_wet_runway": is_wet,
         "has_thunderstorm": has_ts,
         "has_icing_risk": has_icing,
+        "provenance": provenance,
     }

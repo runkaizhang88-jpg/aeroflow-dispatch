@@ -1,10 +1,10 @@
-"""OFPBuilderNode — Compiles airline-grade ARINC/Lido-style Operational Flight Plan & NAVLOG."""
+"""OFPBuilderNode — Compiles ARINC-style OFP, multi-leg EFOB NAVLOG, and provenance audit ledger."""
 
 from __future__ import annotations
 
 import copy
 from datetime import datetime, timezone
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from aeroflow.engine.types import DispatchNode
 
@@ -12,13 +12,12 @@ from aeroflow.engine.types import DispatchNode
 class OFPBuilderNode(DispatchNode):
     NODE_TYPE = "OFPBuilder"
     TITLE = "OFP 放行单编译"
-    SUBTITLE = "OFP & NAVLOG Compiler"
+    SUBTITLE = "OFP & Audit Compiler"
     CATEGORY = "Release & Analysis"
     STANDARD_REF = "CCAR-121.697 / ARINC 633 OFP Format"
-    DESCRIPTION = "编译标准运行飞行计划（OFP）、逐航点燃油监控表（NAVLOG/EFOB）与可复现工作流审计包，支持全屏专业审阅与一键导出。"
+    DESCRIPTION = "编译标准运行飞行计划（OFP）、逐航点燃油监控表（NAVLOG/EFOB）与全链路数据来源/时间/版本审计账本。"
     SPEC_NOTES = [
-        "自动按航段比例分配爬升/巡航/下降燃油，生成每一航点的剩余机载油量（EFOB）及最低安全油量对照。",
-        "内嵌工作流 JSON 与确定性 SHA-256 审计指纹，满足放行文件归档与 100% 现场复盘要求。",
+        "完整记录主/第二备降场、控制备降油目标场、唯一舱单哈希及外部数据源版本摘要。",
     ]
     WIDGET = "ofp_preview"
 
@@ -36,7 +35,12 @@ class OFPBuilderNode(DispatchNode):
         {"name": "remarks", "label": "签派运行备注", "type": "string", "default": "STANDARD IFR DISPATCH RELEASE"},
     ]
 
-    def execute(self, inputs: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
+    def execute(
+        self,
+        inputs: Dict[str, Any],
+        params: Dict[str, Any],
+        context: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         task = inputs["flight_task"]
         ac = inputs["aircraft"]
         route = inputs["route_nav"]
@@ -44,12 +48,12 @@ class OFPBuilderNode(DispatchNode):
         wb = inputs["loadsheet"]
         comp = inputs["compliance"]
 
-        utc_now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%MZ")
+        utc_now = (context or {}).get("reference_utc") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         eh, em = divmod(route["eet_min"], 60)
         end_h, end_m = divmod(fuel["endurance_min"], 60)
         mel_str = ", ".join(m["id"] for m in ac["active_mels"]) if ac["active_mels"] else "NIL"
+        altn2_icao = task["altn2"]["icao"] if task.get("altn2") else "NIL"
 
-        # Enrich NAVLOG legs with per-leg fuel burn and EFOB (kg)
         navlog_enriched: List[Dict[str, Any]] = []
         efob = float(fuel["takeoff_fuel_kg"])
         total_trip = float(fuel["trip_kg"])
@@ -91,15 +95,16 @@ class OFPBuilderNode(DispatchNode):
             "====================================================================================",
             f"  AEROFLOW OPERATIONAL FLIGHT PLAN & DISPATCH RELEASE   [{comp['decision']}]",
             "====================================================================================",
-            f"  FLT: {task['flight_no']:<10}  ACFT: {ac['code']} ({ac['registration']})  CI: {task['cost_index']:<3}  GEN: {utc_now}",
-            f"  DEP: {task['dep']['icao']}/{task['dep']['primary_rwy']}   DEST: {task['dest']['icao']}/{task['dest']['primary_rwy']}   ALTN: {task['altn']['icao']}   MEL: {mel_str}",
+            f"  FLT: {task['flight_no']:<10}  ACFT: {ac['code']} ({ac['registration']})  CI: {task['cost_index']:<3}  REF: {utc_now}",
+            f"  DEP: {task['dep']['icao']}/{task['dep']['primary_rwy']}   DEST: {task['dest']['icao']}/{task['dest']['primary_rwy']}   ALTN1: {task['altn']['icao']}   ALTN2: {altn2_icao}",
+            f"  MEL: {mel_str:<28}  WIND SRC: {route['wind_source']}   MANIFEST: #{wb['manifest_hash'][:8]}",
             f"  ROUTE: {route['airway_spec']}   DIST: {route['route_dist_nm']} NM (GC {route['gc_dist_nm']} NM)   EET: {eh:02d}:{em:02d}",
             f"  CRZ: FL{route['effective_fl']} (PLAN FL{route['planned_fl']})  M{route['cruise_mach']:.2f}  OAT {route['cruise_oat_c']:+.0f}C  AVG WIND {route['wind_comp_kt']:+.0f}KT  GS {route['cruise_gs_kt']}KT",
             "------------------------------------------------------------------------------------",
             "  FUEL SUMMARY (KG)                         WEIGHT & BALANCE SUMMARY (KG / %MAC)",
             f"  TRIP FUEL      : {fuel['trip_kg']:>6}  ({eh:02d}:{em:02d})         OEW   : {wb['oew_kg']:>6}   PAX  : {wb['total_pax']:>3}/{wb['max_seats']}",
             f"  CONTINGENCY    : {fuel['contingency_kg']:>6}  ({fuel['policy_code'][:6]})      PLD   : {wb['payload_kg']:>6}   CARGO: {wb['cargo_total_kg']:>5}",
-            f"  ALTERNATE      : {fuel['alternate_kg']:>6}  ({route['altn_eet_min']:>2}m)           ZFW   : {wb['zfw_kg']:>6} / {wb['mzfw_kg']} ({wb['zfw_mac']:>5.2f}%)",
+            f"  ALTERNATE      : {fuel['alternate_kg']:>6}  ({fuel['governing_altn_icao']:<4} {fuel['governing_altn_eet_min']:>2}m)     ZFW   : {wb['zfw_kg']:>6} / {wb['mzfw_kg']} ({wb['zfw_mac']:>5.2f}%)",
             f"  FINAL RESERVE  : {fuel['final_reserve_kg']:>6}  (30m)           TOW   : {wb['tow_kg']:>6} / {wb['effective_mtow_kg']} ({wb['tow_mac']:>5.2f}%)",
             f"  MIN DISPATCH   : {fuel['min_takeoff_fuel_kg']:>6}                  LW    : {wb['lw_kg']:>6} / {wb['effective_mlw_kg']} ({wb['lw_mac']:>5.2f}%)",
             f"  EXTRA FUEL     : {fuel['extra_kg']:>6}                  TRIM  : {wb['stab_trim_units']:>4.1f}U   UNDERLOAD: {wb['underload_kg']:>+6}",
@@ -123,8 +128,12 @@ class OFPBuilderNode(DispatchNode):
             "dep_icao": task["dep"]["icao"],
             "dest_icao": task["dest"]["icao"],
             "altn_icao": task["altn"]["icao"],
+            "altn2_icao": task["altn2"]["icao"] if task.get("altn2") else None,
+            "governing_altn_icao": fuel["governing_altn_icao"],
             "aircraft_code": ac["code"],
             "registration": ac["registration"],
+            "manifest_hash": wb["manifest_hash"],
+            "wind_source": route["wind_source"],
             "cost_index": task["cost_index"],
             "cruise_mach": route["cruise_mach"],
             "effective_fl": route["effective_fl"],

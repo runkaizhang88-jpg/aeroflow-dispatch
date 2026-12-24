@@ -23,7 +23,7 @@
             </svg>
           </span>
           <h1 class="brand-name">AeroFlow</h1>
-          <span class="brand-ver">v1.0</span>
+          <span class="brand-ver" id="brand-ver">v1.1</span>
         </div>
 
         <span class="sep-v"></span>
@@ -37,6 +37,7 @@
           <span>执行</span>
         </button>
         <button id="btn-force-run" class="btn btn-secondary" title="清空缓存并全量重算">全量</button>
+        <button id="btn-refresh-live" class="btn btn-secondary" title="强制刷新 NOAA METAR/TAF 与 GFS 高空风温外部实况并重算">刷新实况</button>
         <label class="toggle-inline" title="参数变更时自动触发增量重算">
           <input type="checkbox" id="chk-auto-run" />
           <span>自动</span>
@@ -44,11 +45,11 @@
 
         <span class="sep-v"></span>
 
-        <button id="btn-open-ofp" class="btn btn-secondary" title="打开全屏 OFP 与多航段 NAVLOG 审阅视图">
+        <button id="btn-open-ofp" class="btn btn-secondary" title="打开全屏 OFP、多航段 NAVLOG 与数据审计视图">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>
           </svg>
-          <span>OFP / NAVLOG</span>
+          <span>OFP / 审计</span>
         </button>
       </div>
 
@@ -137,14 +138,14 @@
     <!-- Command Palette Modal (Ctrl+K / Double-Click Canvas) -->
     <div id="palette-backdrop" class="modal-backdrop" hidden>
       <div class="palette-box" role="dialog" aria-label="快速添加节点">
-        <input id="palette-input" class="palette-input" type="text" placeholder="输入节点名称或关键词（例如 MEL / NOTAM / Fuel / W&B）..." autocomplete="off" />
+        <input id="palette-input" class="palette-input" type="text" placeholder="输入节点名称或关键词（例如 MEL / NOTAM / GFS / Payload / W&B）..." autocomplete="off" />
         <div id="palette-list" class="palette-list"></div>
       </div>
     </div>
 
-    <!-- Full-Width Operational Flight Plan & Multi-Leg NAVLOG Drawer -->
+    <!-- Full-Width Operational Flight Plan, NAVLOG & Data Provenance Drawer -->
     <div id="ofp-backdrop" class="modal-backdrop" hidden>
-      <div class="ofp-modal" role="dialog" aria-label="OFP 放行单与领航日志">
+      <div class="ofp-modal" role="dialog" aria-label="OFP 放行单与审计视图">
         <div class="ofp-modal-head">
           <div class="ofp-modal-title-group">
             <span id="ofp-modal-badge" class="verdict-chip GO">GO</span>
@@ -153,7 +154,8 @@
           <div class="ofp-modal-actions">
             <div class="ofp-view-tabs">
               <button class="ofp-tab is-active" data-view="structured">结构化航段 & NAVLOG</button>
-              <button class="ofp-tab" data-view="raw">标准报文 OFP (ARINC)</button>
+              <button class="ofp-tab" data-view="provenance">来源与版本审计</button>
+              <button class="ofp-tab" data-view="raw">标准报文 OFP</button>
             </div>
             <button id="btn-copy-ofp" class="btn btn-secondary">复制 OFP</button>
             <button id="btn-export-ofp" class="btn btn-primary">导出审计包</button>
@@ -161,6 +163,24 @@
           </div>
         </div>
         <div id="ofp-modal-body" class="ofp-modal-body"></div>
+      </div>
+    </div>
+
+    <!-- API Key Authentication Modal (Active when AEROFLOW_API_KEY / production auth is enabled) -->
+    <div id="auth-backdrop" class="modal-backdrop" hidden>
+      <div class="auth-box" role="dialog" aria-label="服务接口鉴权认证">
+        <div class="auth-head">
+          <h3>API 访问鉴权认证</h3>
+          <p>当前签派引擎已启用 API Key 保护，请输入服务端配置的访问令牌（存储于当前会话 sessionStorage）。</p>
+        </div>
+        <form id="auth-form" class="auth-form">
+          <label class="prop-label" for="auth-key-input"><span>API Key / Bearer Token</span></label>
+          <input id="auth-key-input" class="field-input" type="password" placeholder="输入 AEROFLOW_API_KEY..." autocomplete="off" required />
+          <div id="auth-error" class="auth-error" hidden></div>
+          <div class="auth-actions">
+            <button type="submit" class="btn btn-primary">验证并连接</button>
+          </div>
+        </form>
       </div>
     </div>
   </div>

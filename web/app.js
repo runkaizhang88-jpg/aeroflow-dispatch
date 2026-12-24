@@ -14,6 +14,10 @@
     workflow: { name: "Untitled Dispatch", description: "", nodes: [], edges: [] },
     results: {},
     telemetry: null,
+    provenanceLedger: [],
+    referenceUtc: null,
+    health: null,
+    apiKey: sessionStorage.getItem("aeroflow_api_key") || "",
     selectedNodeId: null,
     inspectorTab: "params",
     inspectorOpen: true,
@@ -28,9 +32,11 @@
   };
 
   const dom = {
+    brandVer: document.getElementById("brand-ver"),
     workflowSelect: document.getElementById("workflow-select"),
     btnRun: document.getElementById("btn-run"),
     btnForceRun: document.getElementById("btn-force-run"),
+    btnRefreshLive: document.getElementById("btn-refresh-live"),
     chkAutoRun: document.getElementById("chk-auto-run"),
     btnOpenOfp: document.getElementById("btn-open-ofp"),
     telemetryPill: document.getElementById("telemetry-pill"),
@@ -72,6 +78,10 @@
     btnCopyOfp: document.getElementById("btn-copy-ofp"),
     btnExportOfp: document.getElementById("btn-export-ofp"),
     btnCloseOfp: document.getElementById("btn-close-ofp"),
+    authBackdrop: document.getElementById("auth-backdrop"),
+    authForm: document.getElementById("auth-form"),
+    authKeyInput: document.getElementById("auth-key-input"),
+    authError: document.getElementById("auth-error"),
   };
 
   /* -------------------- Utilities -------------------- */
@@ -96,12 +106,30 @@
     }, ttl);
   }
 
+  function showAuthModal(msg = "") {
+    if (msg) {
+      dom.authError.textContent = msg;
+      dom.authError.hidden = false;
+    } else {
+      dom.authError.hidden = true;
+    }
+    dom.authBackdrop.hidden = false;
+    dom.authKeyInput.focus();
+  }
+
   async function api(path, opts = {}) {
-    const resp = await fetch(path, {
-      headers: { "Content-Type": "application/json" },
-      ...opts,
-    });
+    const headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
+    if (state.apiKey) {
+      headers["Authorization"] = `Bearer ${state.apiKey}`;
+    }
+    const resp = await fetch(path, { ...opts, headers });
     const data = await resp.json().catch(() => ({}));
+    if (resp.status === 401) {
+      state.apiKey = "";
+      sessionStorage.removeItem("aeroflow_api_key");
+      showAuthModal(data.detail || "API Key 验证失败，请重新输入。");
+      throw new Error(data.detail || "Unauthorized (401)");
+    }
     if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
     return data;
   }
@@ -125,14 +153,28 @@
 
   /* -------------------- Bootstrap -------------------- */
 
+  async function bootstrapWorkspace() {
+    await loadSchemas(false);
+    await loadWorkflowList();
+    if (state.workflows.length > 0) {
+      await loadWorkflowById(state.workflows[0].id);
+    }
+  }
+
   async function init() {
     bindEvents();
     try {
-      await loadSchemas(false);
-      await loadWorkflowList();
-      if (state.workflows.length > 0) {
-        await loadWorkflowById(state.workflows[0].id);
+      const health = await fetch("/api/health").then((r) => r.json());
+      state.health = health;
+      if (health?.version && dom.brandVer) {
+        const parts = String(health.version).split(".");
+        dom.brandVer.textContent = `v${parts[0]}.${parts[1] || "0"}`;
       }
+      if (health?.auth_required && !state.apiKey) {
+        showAuthModal("");
+        return;
+      }
+      await bootstrapWorkspace();
     } catch (err) {
       toast(`Init failed: ${err.message}`, "error", 5000);
     }
@@ -167,7 +209,7 @@
   async function loadWorkflowById(id) {
     const wf = await api(`/api/workflows/${encodeURIComponent(id)}`);
     setWorkflow(wf);
-    await executeGraph(false);
+    await executeGraph(false, false);
     requestAnimationFrame(() => requestAnimationFrame(fitView));
   }
 
@@ -178,8 +220,13 @@
       nodes: JSON.parse(JSON.stringify(wf.nodes || [])),
       edges: JSON.parse(JSON.stringify(wf.edges || [])),
     };
+    if (wf.reference_utc) {
+      state.workflow.reference_utc = wf.reference_utc;
+    }
     state.results = {};
     state.telemetry = null;
+    state.provenanceLedger = [];
+    state.referenceUtc = null;
     state.selectedNodeId = state.workflow.nodes[0]?.id || null;
     dom.hudScenarioName.textContent = state.workflow.name;
     dom.hudReleaseDot.className = "hud-scenario-dot";
@@ -292,7 +339,8 @@
       card.classList.add("is-instrument");
     }
     if (state.selectedNodeId === node.id) card.classList.add("is-selected");
-    if (res?.ui?.decision === "NO-GO") card.classList.add("is-nogo");
+    const badData = ["INVALID", "EXPIRED", "UNAVAILABLE"].includes(res?.provenance?.status);
+    if (res?.ui?.decision === "NO-GO" || badData) card.classList.add("is-nogo");
 
     card.style.left = `${node.position.x}px`;
     card.style.top = `${node.position.y}px`;
@@ -311,7 +359,7 @@
     const execHtml = !res
       ? `<span class="exec-chip idle">IDLE</span>`
       : res.cache_hit
-      ? `<span class="exec-chip cached" title="Unchanged subgraph resolved from hash cache">CACHE</span>`
+      ? `<span class="exec-chip cached" title="Unchanged subgraph resolved from provenance-aware hash cache">CACHE</span>`
       : `<span class="exec-chip executed">${res.duration_ms}ms</span>`;
 
     head.innerHTML = `
@@ -459,9 +507,27 @@
     }
 
     if (widget === "wx_panel") {
-      const rows = ["dep", "dest", "altn"].map((k) => {
+      const meta = ui._meta || {};
+      const status = meta.overall_status || "VALID";
+      const srcLabel = meta.mode === "LIVE_NOAA" ? "LIVE · NOAA AWC" : "MANUAL METAR";
+      const statusCls = status === "VALID" ? "ok" : "danger";
+      const header = `
+        <div class="wx-source-bar">
+          <span>${esc(srcLabel)}</span>
+          <span class="tag-chip ${statusCls}">${esc(status)}</span>
+        </div>
+      `;
+      const rows = ["dep", "dest", "altn", "altn2"].map((k) => {
         const w = ui[k];
         if (!w) return "";
+        if (!w.is_valid) {
+          const reason = (w.validation_errors && w.validation_errors[0]) || w.data_status || "INVALID";
+          return `
+            <div class="strip-row">
+              <span><span class="strip-icao">${esc(w.icao)}</span> ${esc(w.role)}</span>
+              <span class="tag-chip danger" title="${esc(reason)}">${esc(w.data_status)}</span>
+            </div>`;
+        }
         const ceil = w.ceiling_m >= 3000 ? "UNL" : `${w.ceiling_m}m`;
         const flag = w.has_thunderstorm ? `<span class="tag-chip danger">TS</span>` : w.is_wet_runway ? `<span class="tag-chip">WET</span>` : "";
         return `
@@ -471,11 +537,45 @@
             ${flag}
           </div>`;
       });
-      el.innerHTML = rows.join("");
+      el.innerHTML = header + rows.join("");
+      return el;
+    }
+
+    if (widget === "upper_air_panel") {
+      if (!ui.is_valid) {
+        el.innerHTML = `
+          <div class="verdict-bar NO-GO" style="margin-bottom:0">
+            <span>UPPER AIR UNAVAILABLE</span>
+          </div>`;
+        return el;
+      }
+      const prov = ui.provenance || {};
+      const isLive = prov.mode === "LIVE" || prov.mode === "CACHED_LIVE";
+      const header = `
+        <div class="wx-source-bar">
+          <span>${isLive ? "LIVE · GFS PRESSURE" : "MANUAL PROFILE"}</span>
+          <span class="tag-chip ${isLive ? "live" : "muted"}">FL${esc(ui.cruise_fl)}</span>
+        </div>
+      `;
+      const rows = (ui.samples || []).slice(0, 4).map((s) => {
+        const dir = String(Math.round(s.wind_dir_deg)).padStart(3, "0");
+        const spd = Math.round(s.wind_speed_kt);
+        const comp = Math.round(s.wind_comp_kt);
+        return `
+          <div class="strip-row">
+            <span class="strip-icao">${esc(s.ident)}</span>
+            <span>${dir}°/${spd}kt (${comp >= 0 ? "+" : ""}${comp}kt)</span>
+            <span>${s.oat_c >= 0 ? "+" : ""}${s.oat_c}°C</span>
+          </div>`;
+      });
+      el.innerHTML = header + rows.join("");
       return el;
     }
 
     if (widget === "notam_panel") {
+      const feedWarn = ui.data_status && ui.data_status !== "VALID"
+        ? `<div class="verdict-bar NO-GO"><span>NOTAM FEED ${esc(ui.data_status)}</span></div>`
+        : "";
       const rows = (ui.alerts || []).slice(0, 3).map((a) => {
         const cls = a.severity === "CRITICAL" ? "danger" : a.severity === "HIGH" ? "" : "muted";
         return `
@@ -484,7 +584,7 @@
             <span class="tag-chip ${cls}">${esc(a.tag)}</span>
           </div>`;
       });
-      el.innerHTML = rows.join("") || `<div class="strip-row"><span>NO ACTIVE NOTAM</span></div>`;
+      el.innerHTML = feedWarn + (rows.join("") || `<div class="strip-row"><span>NO ACTIVE NOTAM</span></div>`);
       return el;
     }
 
@@ -530,7 +630,7 @@
           <span>${esc(ui.flight_no)} · ${esc(ui.dep_icao)}-${esc(ui.dest_icao)}</span>
           <span>${esc(ui.decision)}</span>
         </div>
-        <button type="button" class="ofp-card-btn">打开完整 OFP & NAVLOG</button>
+        <button type="button" class="ofp-card-btn">打开完整 OFP & 审计账本</button>
       `;
       el.querySelector(".ofp-card-btn").addEventListener("click", (e) => {
         e.stopPropagation();
@@ -565,7 +665,7 @@
   }
 
   function buildRouteSvg(ui) {
-    const pts = [ui.dep, ui.dest, ui.altn, ...(ui.fixes || [])];
+    const pts = [ui.dep, ui.dest, ui.altn, ...(ui.altn2 ? [ui.altn2] : []), ...(ui.fixes || [])];
     const lats = pts.map((p) => p.lat);
     const lons = pts.map((p) => p.lon);
     const minLat = Math.min(...lats) - 1.1;
@@ -581,6 +681,7 @@
     const pDep = pr(ui.dep.lat, ui.dep.lon);
     const pDest = pr(ui.dest.lat, ui.dest.lon);
     const pAltn = pr(ui.altn.lat, ui.altn.lon);
+    const pAltn2 = ui.altn2 ? pr(ui.altn2.lat, ui.altn2.lon) : null;
     const fixLine = (ui.fixes || []).map((f) => {
       const q = pr(f.lat, f.lon);
       return `${q.x.toFixed(1)},${q.y.toFixed(1)}`;
@@ -592,12 +693,20 @@
         return `<circle cx="${q.x.toFixed(1)}" cy="${q.y.toFixed(1)}" r="2.2" fill="#93c5fd" />`;
       })
       .join("");
+    const altn2Svg = pAltn2
+      ? `
+        <line x1="${pDest.x}" y1="${pDest.y}" x2="${pAltn2.x}" y2="${pAltn2.y}" stroke="#f59e0b" stroke-width="1.3" stroke-dasharray="3 3" opacity="0.85" />
+        <circle cx="${pAltn2.x}" cy="${pAltn2.y}" r="2.8" fill="#f59e0b" stroke="#090c11" stroke-width="1.1" />
+        <text x="${pAltn2.x}" y="${pAltn2.y - 7}" fill="#f59e0b" font-size="8" font-weight="600" font-family="JetBrains Mono" text-anchor="middle">${esc(ui.altn2.icao)}</text>
+      `
+      : "";
 
     return `
       <svg class="inst-svg" height="110" viewBox="0 0 ${W} ${H}">
         <rect width="${W}" height="${H}" rx="4" fill="#090c11" />
         <polyline points="${fixLine}" fill="none" stroke="#38bdf8" stroke-width="2" />
         <line x1="${pDest.x}" y1="${pDest.y}" x2="${pAltn.x}" y2="${pAltn.y}" stroke="#fb923c" stroke-width="1.5" stroke-dasharray="4 3" />
+        ${altn2Svg}
         ${enrDots}
         <circle cx="${pDep.x}" cy="${pDep.y}" r="4" fill="#10b981" stroke="#090c11" stroke-width="1.5" />
         <text x="${pDep.x}" y="${pDep.y - 7}" fill="#edf2f7" font-size="9.5" font-weight="700" font-family="JetBrains Mono" text-anchor="middle">${esc(ui.dep.icao)}</text>
@@ -765,18 +874,25 @@
   function scheduleAutoRun() {
     if (!dom.chkAutoRun.checked) return;
     clearTimeout(state.autoTimer);
-    state.autoTimer = setTimeout(() => executeGraph(false), 320);
+    state.autoTimer = setTimeout(() => executeGraph(false, false), 320);
   }
 
-  async function executeGraph(force = false) {
+  async function executeGraph(force = false, refreshExternal = false) {
     dom.btnRun.classList.add("is-busy");
+    if (dom.btnRefreshLive) dom.btnRefreshLive.classList.add("is-busy");
     try {
       const resp = await api("/api/execute", {
         method: "POST",
-        body: JSON.stringify({ workflow: state.workflow, force_recompute: force }),
+        body: JSON.stringify({
+          workflow: state.workflow,
+          force_recompute: force,
+          force_refresh_external: refreshExternal,
+        }),
       });
       state.results = resp.results || {};
       state.telemetry = resp.telemetry || null;
+      state.provenanceLedger = resp.provenance_ledger || [];
+      state.referenceUtc = resp.reference_utc || null;
 
       // Update top scenario status dot from first ReleaseGate/OFP result
       const gate = Object.values(state.results).find((r) => r.node_type === "ReleaseGate");
@@ -799,7 +915,9 @@
           <span>·</span>
           <span>#${esc(t.audit_hash.slice(0, 6))}</span>
         `;
-        if (t.cached_count > 0 && t.executed_count > 0) {
+        if (refreshExternal) {
+          toast(`外部实况已刷新并重算完成 (${t.total_ms}ms)`, "success");
+        } else if (t.cached_count > 0 && t.executed_count > 0) {
           toast(`Incremental run: ${t.cached_count} cached, ${t.executed_count} recomputed (${t.total_ms}ms)`, "success");
         }
       }
@@ -807,6 +925,7 @@
       toast(err.message, "error", 5000);
     } finally {
       dom.btnRun.classList.remove("is-busy");
+      if (dom.btnRefreshLive) dom.btnRefreshLive.classList.remove("is-busy");
     }
   }
 
@@ -853,6 +972,24 @@
         <div class="strip-row"><span>DIGEST</span><span>#${esc(res.signature)}</span></div>
       `;
       dom.inspectorContent.appendChild(metaCard);
+
+      if (res.provenance) {
+        const p = res.provenance;
+        const ok = ["OK", "VALID"].includes(p.status);
+        const provCard = document.createElement("div");
+        provCard.className = "insp-card";
+        provCard.innerHTML = `
+          <div class="insp-card-head">Data Provenance & Version</div>
+          <div class="strip-row"><span>PROVIDER</span><span class="strip-val" title="${esc(p.provider)}">${esc(p.provider)}</span></div>
+          <div class="strip-row"><span>MODE</span><span class="strip-val">${esc(p.mode)}</span></div>
+          <div class="strip-row"><span>STATUS</span><span class="tag-chip ${ok ? "ok" : "danger"}">${esc(p.status)}</span></div>
+          ${p.observed_at_utc ? `<div class="strip-row"><span>OBSERVED</span><span class="strip-val" title="${esc(p.observed_at_utc)}">${esc(p.observed_at_utc)}</span></div>` : ""}
+          ${p.fetched_at_utc ? `<div class="strip-row"><span>FETCHED</span><span class="strip-val" title="${esc(p.fetched_at_utc)}">${esc(p.fetched_at_utc)}</span></div>` : ""}
+          <div class="strip-row"><span>VERSION</span><span class="strip-val" title="${esc(p.dataset_version || "-")}">${esc(p.dataset_version || "-")}</span></div>
+          <div class="strip-row"><span>SHA256</span><span class="strip-val" title="${esc(p.content_sha256 || "-")}">${esc(p.content_sha256 || "-")}</span></div>
+        `;
+        dom.inspectorContent.appendChild(provCard);
+      }
 
       if (res.node_type === "ReleaseGate" && res.ui?.checks) {
         const listCard = document.createElement("div");
@@ -965,7 +1102,7 @@
     return wrap;
   }
 
-  /* -------------------- Full-Width OFP & NAVLOG Modal -------------------- */
+  /* -------------------- Full-Width OFP, NAVLOG & Provenance Modal -------------------- */
 
   function findOfpResult(preferredNodeId = null) {
     if (preferredNodeId && state.results[preferredNodeId]?.node_type === "OFPBuilder") {
@@ -985,13 +1122,92 @@
     dom.ofpBackdrop.hidden = false;
   }
 
+  function shortUtc(ts) {
+    if (!ts) return "-";
+    return String(ts).replace(/^\d{4}-/, "").replace(/:\d{2}Z$/, "Z");
+  }
+
   function renderOfpModalContent(ofp) {
     dom.ofpModalBadge.className = `verdict-chip ${ofp.decision}`;
     dom.ofpModalBadge.textContent = ofp.decision;
-    dom.ofpModalTitle.textContent = `${ofp.flight_no} · ${ofp.dep_icao} -> ${ofp.dest_icao} (ALTN ${ofp.altn_icao}) · ${ofp.aircraft_code}`;
+    const altnLabel = ofp.altn2_icao ? `${ofp.altn_icao}/${ofp.altn2_icao}` : ofp.altn_icao;
+    dom.ofpModalTitle.textContent = `${ofp.flight_no} · ${ofp.dep_icao} -> ${ofp.dest_icao} (ALTN ${altnLabel}) · ${ofp.aircraft_code}`;
 
     if (state.ofpViewMode === "raw") {
       dom.ofpModalBody.innerHTML = `<pre class="ofp-raw-pre">${esc(ofp.ofp_text)}</pre>`;
+      return;
+    }
+
+    if (state.ofpViewMode === "provenance") {
+      const ledger = ofp.provenance_ledger || state.provenanceLedger || [];
+      const refUtc = ofp.reference_utc || state.referenceUtc || "-";
+      const auditHash = ofp.audit_hash || state.telemetry?.audit_hash || "-";
+      const liveAllowed = state.health?.allow_live_fetch !== false;
+
+      const rows = ledger.map((item) => {
+        const ok = ["OK", "VALID"].includes(item.status);
+        const verFull = item.dataset_version || "-";
+        const verShort = verFull.length > 20 ? `${verFull.slice(0, 12)}…${verFull.slice(-6)}` : verFull;
+        return `
+          <tr>
+            <td><strong>${esc(item.title || item.node_id)}</strong></td>
+            <td>${esc(item.provider)}</td>
+            <td>${esc(item.mode)}</td>
+            <td><span class="tag-chip ${ok ? "ok" : "danger"}">${esc(item.status)}</span></td>
+            <td title="${esc(item.observed_at_utc || "-")}">${esc(shortUtc(item.observed_at_utc))}</td>
+            <td title="${esc(item.fetched_at_utc || "-")}">${esc(shortUtc(item.fetched_at_utc))}</td>
+            <td title="${esc(verFull)}">${esc(verShort)}</td>
+            <td title="${esc(item.content_sha256 || "-")}">${esc((item.content_sha256 || "-").slice(0, 8))}</td>
+            <td class="prov-detail-cell">${esc(item.detail || "-")}</td>
+          </tr>`;
+      }).join("");
+
+      dom.ofpModalBody.innerHTML = `
+        <div class="prov-toolbar">
+          <div class="meta-ribbon" style="flex:1">
+            <span>REF UTC: <strong>${esc(refUtc)}</strong></span>
+            <span>AUDIT HASH: <strong>#${esc(auditHash)}</strong></span>
+            <span>MANIFEST: <strong>#${esc((ofp.manifest_hash || "-").slice(0, 8))}</strong></span>
+            <span>WIND SRC: <strong>${esc(ofp.wind_source || "-")}</strong></span>
+          </div>
+          <button id="btn-sync-airports" type="button" class="btn btn-secondary" ${liveAllowed ? "" : "disabled"}>同步 OurAirports 机场库</button>
+        </div>
+        <div class="table-scroll">
+          <div class="insp-card-head">Full-Chain External & Dataset Provenance Ledger (Folded Into DAG Cache Signature)</div>
+          <table class="prov-table">
+            <thead>
+              <tr>
+                <th>NODE</th><th>PROVIDER</th><th>MODE</th><th>STATUS</th>
+                <th>OBSERVED</th><th>FETCHED</th><th>VERSION</th><th>SHA256</th><th>DETAIL</th>
+              </tr>
+            </thead>
+            <tbody>${rows || `<tr><td colspan="9" style="color:var(--ink-3)">暂无审计记录</td></tr>`}</tbody>
+          </table>
+        </div>
+        <div class="prov-attrib">
+          Data Attribution: METAR/TAF from NOAA/NWS Aviation Weather Center (Public Domain); Upper-Air GFS pressure-level winds &amp; OAT via Open-Meteo.com (CC BY 4.0); Aerodrome &amp; runway geometry from OurAirports (Public Domain). Reference engineering data only — not certified for operational air navigation or legal dispatch release.
+        </div>
+      `;
+
+      const syncBtn = document.getElementById("btn-sync-airports");
+      if (syncBtn && liveAllowed) {
+        syncBtn.addEventListener("click", async () => {
+          syncBtn.disabled = true;
+          syncBtn.textContent = "同步中...";
+          try {
+            const r = await api("/api/data/sync/airports", { method: "POST", body: JSON.stringify({}) });
+            toast(`OurAirports 同步完成 (${r.meta?.airport_count || 0} 机场 · ${r.meta?.dataset_version})`, "success", 3600);
+            await loadSchemas(true);
+            await executeGraph(true, false);
+            const updated = findOfpResult(state.activeOfpNodeId);
+            if (updated?.ui) renderOfpModalContent(updated.ui);
+          } catch (err) {
+            toast(err.message, "error", 4500);
+            syncBtn.disabled = false;
+            syncBtn.textContent = "同步 OurAirports 机场库";
+          }
+        });
+      }
       return;
     }
 
@@ -1028,6 +1244,13 @@
     `).join("");
 
     dom.ofpModalBody.innerHTML = `
+      <div class="meta-ribbon">
+        <span>REF UTC: <strong>${esc(ofp.reference_utc || ofp.generated_utc || "-")}</strong></span>
+        <span>FUEL ALTN: <strong>${esc(ofp.governing_altn_icao || ofp.altn_icao)}</strong></span>
+        <span>WIND SRC: <strong>${esc(ofp.wind_source || "-")}</strong></span>
+        <span>MANIFEST: <strong>#${esc((ofp.manifest_hash || "-").slice(0, 8))}</strong></span>
+        <span>AUDIT: <strong>#${esc((ofp.audit_hash || state.telemetry?.audit_hash || "-").slice(0, 8))}</strong></span>
+      </div>
       <div class="summary-strip">
         <div class="summary-box"><div class="kpi-k">CRUISE</div><div class="kpi-v">FL${ofp.effective_fl} / M${ofp.cruise_mach.toFixed(2)}</div></div>
         <div class="summary-box"><div class="kpi-k">EET</div><div class="kpi-v">${String(eh).padStart(2, "0")}:${String(em).padStart(2, "0")}</div></div>
@@ -1133,9 +1356,11 @@
   function exportAuditBundle() {
     const ofp = findOfpResult(state.activeOfpNodeId);
     const bundle = {
-      schema: "aeroflow-dispatch-audit/1.0",
+      schema: "aeroflow-dispatch-audit/1.1",
       exported_utc: new Date().toISOString(),
+      reference_utc: state.referenceUtc,
       audit_hash: state.telemetry?.audit_hash || "UNEXECUTED",
+      provenance_ledger: state.provenanceLedger,
       workflow: state.workflow,
       ofp_release: ofp?.ui || null,
     };
@@ -1158,7 +1383,7 @@
         const wf = parsed.workflow || parsed;
         if (!Array.isArray(wf.nodes) || !Array.isArray(wf.edges)) throw new Error("Invalid workflow JSON");
         setWorkflow(wf);
-        await executeGraph(true);
+        await executeGraph(true, false);
         requestAnimationFrame(() => requestAnimationFrame(fitView));
         toast("已从快照复现完整签派工作流", "success");
       } catch (err) {
@@ -1174,8 +1399,11 @@
     dom.workflowSelect.addEventListener("change", () => {
       if (dom.workflowSelect.value) loadWorkflowById(dom.workflowSelect.value).catch((e) => toast(e.message, "error"));
     });
-    dom.btnRun.addEventListener("click", () => executeGraph(false));
-    dom.btnForceRun.addEventListener("click", () => executeGraph(true));
+    dom.btnRun.addEventListener("click", () => executeGraph(false, false));
+    dom.btnForceRun.addEventListener("click", () => executeGraph(true, false));
+    if (dom.btnRefreshLive) {
+      dom.btnRefreshLive.addEventListener("click", () => executeGraph(false, true));
+    }
     dom.btnOpenOfp.addEventListener("click", () => openOfpModal());
     dom.btnAutoLayout.addEventListener("click", runAutoLayout);
     dom.btnExport.addEventListener("click", exportAuditBundle);
@@ -1197,6 +1425,26 @@
       requestAnimationFrame(renderEdges);
     });
     dom.moduleSearch.addEventListener("input", renderModuleRail);
+
+    // Auth modal submission
+    if (dom.authForm) {
+      dom.authForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const key = dom.authKeyInput.value.trim();
+        if (!key) return;
+        state.apiKey = key;
+        sessionStorage.setItem("aeroflow_api_key", key);
+        dom.authError.hidden = true;
+        try {
+          await bootstrapWorkspace();
+          dom.authBackdrop.hidden = true;
+          dom.authKeyInput.value = "";
+          toast("API 鉴权通过", "success");
+        } catch (err) {
+          // 401 handler already re-opens modal with message
+        }
+      });
+    }
 
     // Inspector tabs
     document.querySelectorAll(".insp-tab").forEach((btn) => {
