@@ -1,0 +1,62 @@
+{
+  "code": "C919-STD",
+  "name": "COMAC C919-100 STD (LEAP-1C)",
+  "wake_category": "M",
+  "seats": 164,
+  "limits": {
+    "oew_kg": 45700,
+    "mzfw_kg": 63500,
+    "mtow_kg": 75100,
+    "mlw_kg": 66600,
+    "max_fuel_kg": 19560,
+    "max_cruise_fl": 390,
+    "opt_cruise_fl": 350,
+    "min_runway_m": 2200,
+    "max_crosswind_dry_kt": 32,
+    "max_crosswind_wet_kt": 25,
+    "max_tailwind_kt": 10
+  },
+  "performance": {
+    "mach_lrc": 0.780,
+    "mach_high_speed": 0.805,
+    "cruise_fuel_burn_kg_hr": 2260,
+    "ref_cruise_mass_kg": 62500,
+    "burn_sensitivity_per_1000kg": 0.020,
+    "fl_burn_penalty_per_1000ft": 0.014,
+    "climb_fuel_kg": 1120,
+    "climb_dist_nm": 112,
+    "climb_time_min": 20,
+    "descent_fuel_kg": 280,
+    "descent_dist_nm": 92,
+    "descent_time_min": 18,
+    "holding_fuel_kg_hr": 1960,
+    "taxi_fuel_kg": 175
+  },
+  "weight_balance": {
+    "doi": 47.0,
+    "ref_arm_m": 18.10,
+    "lemac_m": 17.05,
+    "mac_m": 4.22,
+    "k_constant": 1000.0,
+    "c_constant": 50.0,
+    "pax_weight_kg": 75.0,
+    "stations": {
+      "fwd_cabin_arm_m": 10.9,
+      "mid_cabin_arm_m": 18.0,
+      "aft_cabin_arm_m": 25.1,
+      "fwd_cargo_arm_m": 12.4,
+      "aft_cargo_arm_m": 23.8,
+      "wing_fuel_arm_m": 17.85,
+      "center_fuel_arm_m": 17.35,
+      "wing_tank_cap_kg": 12600
+    },
+    "envelope_polygon": [
+      { "mac": 16.0, "weight_kg": 44000 },
+      { "mac": 16.0, "weight_kg": 58000 },
+      { "mac": 20.0, "weight_kg": 75100 },
+      { "mac": 36.5, "weight_kg": 75100 },
+      { "mac": 39.0, "weight_kg": 66600 },
+      { "mac": 39.0, "weight_kg": 44000 }
+    ]
+  }
+}

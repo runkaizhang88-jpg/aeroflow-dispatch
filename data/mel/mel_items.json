@@ -1,0 +1,82 @@
+{
+  "NONE": {
+    "id": "NONE",
+    "title": "NIL — Full Airworthy Configuration",
+    "ata": "00-00",
+    "category": "-",
+    "summary": "No active dispatch deviation.",
+    "penalties": {}
+  },
+  "MEL-21-51-01": {
+    "id": "MEL-21-51-01",
+    "title": "ATA 21-51-01 · Single Air Conditioning Pack Inop",
+    "ata": "ATA 21",
+    "category": "CAT C (10d)",
+    "summary": "Max cruise ceiling restricted to FL250; cruise fuel flow factor x1.08.",
+    "penalties": {
+      "max_cruise_fl": 250,
+      "cruise_burn_multiplier": 1.08,
+      "operational_note": "Operations limited to FL250 or below; verify enroute fuel and terrain clearance."
+    }
+  },
+  "MEL-49-11-01": {
+    "id": "MEL-49-11-01",
+    "title": "ATA 49-11-01 · APU Inoperative",
+    "ata": "ATA 49",
+    "category": "CAT C (10d)",
+    "summary": "Requires external ASU/GPU support at departure and destination; taxi fuel +80 kg.",
+    "penalties": {
+      "taxi_fuel_add_kg": 80,
+      "operational_note": "Confirm ground air start (ASU) and power (GPU) availability at DEP/DEST/ALTN."
+    }
+  },
+  "MEL-32-42-01": {
+    "id": "MEL-32-42-01",
+    "title": "ATA 32-42-01 · Anti-Skid System Inoperative",
+    "ata": "ATA 32",
+    "category": "CAT C (10d)",
+    "summary": "MTOW -3500 kg, MLW -3000 kg; wet or contaminated runway operations prohibited.",
+    "penalties": {
+      "mtow_penalty_kg": 3500,
+      "mlw_penalty_kg": 3000,
+      "forbid_wet_runway": true,
+      "operational_note": "Dry runway only. Prohibited when active precipitation or wet/contaminated surface is reported."
+    }
+  },
+  "MEL-30-41-01": {
+    "id": "MEL-30-41-01",
+    "title": "ATA 30-41-01 · Single Side Window Heat Inop",
+    "ata": "ATA 30",
+    "category": "CAT C (10d)",
+    "summary": "Max altitude FL290; fuel factor x1.03; known/forecast icing prohibited.",
+    "penalties": {
+      "max_cruise_fl": 290,
+      "cruise_burn_multiplier": 1.03,
+      "forbid_icing": true,
+      "operational_note": "Flight into known or forecast icing conditions prohibited; ceiling capped at FL290."
+    }
+  },
+  "MEL-27-51-02": {
+    "id": "MEL-27-51-02",
+    "title": "ATA 27-51-02 · Automatic Speedbrake Inoperative",
+    "ata": "ATA 27",
+    "category": "CAT C (10d)",
+    "summary": "MLW -1500 kg; minimum runway length increased to 2600 m.",
+    "penalties": {
+      "mlw_penalty_kg": 1500,
+      "min_runway_m": 2600,
+      "operational_note": "Manual speedbrake deployment required; verify landing field length >= 2600 m."
+    }
+  },
+  "MEL-34-43-01": {
+    "id": "MEL-34-43-01",
+    "title": "ATA 34-43-01 · Weather Radar System Inoperative",
+    "ata": "ATA 34",
+    "category": "CAT C (10d)",
+    "summary": "Operations into forecast thunderstorm / convective activity prohibited.",
+    "penalties": {
+      "forbid_thunderstorm": true,
+      "operational_note": "Dispatch prohibited if thunderstorm or hazardous convective weather is forecast along route/terminals."
+    }
+  }
+}

@@ -1,0 +1,62 @@
+{
+  "code": "B737-800",
+  "name": "Boeing 737-800 (CFM56-7B26)",
+  "wake_category": "M",
+  "seats": 168,
+  "limits": {
+    "oew_kg": 41413,
+    "mzfw_kg": 62730,
+    "mtow_kg": 79015,
+    "mlw_kg": 66360,
+    "max_fuel_kg": 20890,
+    "max_cruise_fl": 410,
+    "opt_cruise_fl": 350,
+    "min_runway_m": 2200,
+    "max_crosswind_dry_kt": 33,
+    "max_crosswind_wet_kt": 25,
+    "max_tailwind_kt": 10
+  },
+  "performance": {
+    "mach_lrc": 0.775,
+    "mach_high_speed": 0.802,
+    "cruise_fuel_burn_kg_hr": 2480,
+    "ref_cruise_mass_kg": 62000,
+    "burn_sensitivity_per_1000kg": 0.022,
+    "fl_burn_penalty_per_1000ft": 0.015,
+    "climb_fuel_kg": 1240,
+    "climb_dist_nm": 115,
+    "climb_time_min": 21,
+    "descent_fuel_kg": 310,
+    "descent_dist_nm": 95,
+    "descent_time_min": 19,
+    "holding_fuel_kg_hr": 2150,
+    "taxi_fuel_kg": 200
+  },
+  "weight_balance": {
+    "doi": 44.5,
+    "ref_arm_m": 16.92,
+    "lemac_m": 15.928,
+    "mac_m": 3.958,
+    "k_constant": 1000.0,
+    "c_constant": 50.0,
+    "pax_weight_kg": 75.0,
+    "stations": {
+      "fwd_cabin_arm_m": 9.8,
+      "mid_cabin_arm_m": 16.8,
+      "aft_cabin_arm_m": 24.0,
+      "fwd_cargo_arm_m": 11.2,
+      "aft_cargo_arm_m": 22.8,
+      "wing_fuel_arm_m": 16.65,
+      "center_fuel_arm_m": 16.15,
+      "wing_tank_cap_kg": 7830
+    },
+    "envelope_polygon": [
+      { "mac": 10.0, "weight_kg": 40000 },
+      { "mac": 10.0, "weight_kg": 56000 },
+      { "mac": 14.5, "weight_kg": 79015 },
+      { "mac": 31.0, "weight_kg": 79015 },
+      { "mac": 33.0, "weight_kg": 66360 },
+      { "mac": 33.0, "weight_kg": 40000 }
+    ]
+  }
+}

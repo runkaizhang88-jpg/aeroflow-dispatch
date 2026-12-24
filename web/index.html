@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AeroFlow Dispatch · Modular DAG Flight Planning Engine</title>
+  <meta name="description" content="Industrial node-based DAG flight dispatch and operational flight planning workstation compliant with CCAR-121 and ICAO Annex 6." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230ea5e9'/%3E%3Cpath d='M25 20v-2l-8-5V7.5a1.5 1.5 0 0 0-3 0V13l-8 5v2l8-2.5V23l-2 1.5V26l3.5-1 3.5 1v-1.5L17 23v-5.5l8 2.5z' fill='%230a0d12'/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Single-row Top Command Bar -->
+    <header class="topbar" role="banner">
+      <div class="topbar-group">
+        <div class="brand">
+          <span class="brand-icon" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+              <path d="M21 16v-2l-8-5V3.5a1.5 1.5 0 0 0-3 0V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5l8 2.5z"/>
+            </svg>
+          </span>
+          <h1 class="brand-name">AeroFlow</h1>
+          <span class="brand-ver">v1.0</span>
+        </div>
+
+        <span class="sep-v"></span>
+
+        <select id="workflow-select" class="select-scenario" aria-label="预设工作流场景"></select>
+      </div>
+
+      <div class="topbar-group">
+        <button id="btn-run" class="btn btn-primary" title="增量执行工作流 (Ctrl+Enter)">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+          <span>执行</span>
+        </button>
+        <button id="btn-force-run" class="btn btn-secondary" title="清空缓存并全量重算">全量</button>
+        <label class="toggle-inline" title="参数变更时自动触发增量重算">
+          <input type="checkbox" id="chk-auto-run" />
+          <span>自动</span>
+        </label>
+
+        <span class="sep-v"></span>
+
+        <button id="btn-open-ofp" class="btn btn-secondary" title="打开全屏 OFP 与多航段 NAVLOG 审阅视图">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>
+          </svg>
+          <span>OFP / NAVLOG</span>
+        </button>
+      </div>
+
+      <div class="topbar-group">
+        <div id="telemetry-pill" class="telemetry-pill" aria-live="polite">IDLE</div>
+
+        <span class="sep-v"></span>
+
+        <button id="btn-auto-layout" class="btn btn-ghost" title="按 DAG 拓扑层级自动整理画布排版">排版</button>
+        <button id="btn-import" class="btn btn-ghost" title="导入工作流或审计快照 (.json)">导入</button>
+        <button id="btn-export" class="btn btn-ghost" title="导出放行单与完整工作流审计包 (.json)">导出</button>
+        <button id="btn-reload" class="btn btn-ghost" title="热重载节点插件目录">重载</button>
+        <button id="btn-toggle-inspector" class="btn btn-ghost is-active" title="开关右侧属性与遥测面板">属性</button>
+        <input type="file" id="file-import-input" accept=".json" hidden />
+      </div>
+    </header>
+
+    <!-- Main 3-Pane Studio Workspace -->
+    <div class="workspace">
+      <!-- Left Node Library Rail -->
+      <aside class="rail-left" aria-label="节点模块库">
+        <div class="rail-head">
+          <div class="rail-title-row">
+            <span class="rail-title">MODULES</span>
+            <span id="module-count" class="mono-chip">0</span>
+          </div>
+          <input id="module-search" class="field-input search-field" type="search" placeholder="筛选节点 (Ctrl+K)..." autocomplete="off" />
+        </div>
+        <div id="module-list" class="module-list"></div>
+      </aside>
+
+      <!-- Center Isolated Canvas Shell -->
+      <div class="canvas-shell">
+        <main id="canvas-viewport" class="canvas-viewport" aria-label="签派 DAG 画布">
+          <div id="canvas-stage" class="canvas-stage">
+            <svg id="edges-layer" class="edges-layer">
+              <g id="edges-group"></g>
+              <path id="temp-wire" class="temp-wire" d="" />
+            </svg>
+            <div id="nodes-layer" class="nodes-layer"></div>
+          </div>
+        </main>
+
+        <!-- Minimalist Top-Left Active Scenario Strip -->
+        <div class="hud-scenario" id="hud-scenario">
+          <span class="hud-scenario-dot" id="hud-release-dot"></span>
+          <span class="hud-scenario-name" id="hud-scenario-name">Loading...</span>
+        </div>
+
+        <!-- Bottom-Left Viewport Toolbar -->
+        <div class="hud-controls" role="toolbar" aria-label="视图控制">
+          <button id="btn-zoom-out" class="hud-btn" title="缩小">−</button>
+          <span id="zoom-readout" class="hud-zoom">100%</span>
+          <button id="btn-zoom-in" class="hud-btn" title="放大">+</button>
+          <span class="hud-sep"></span>
+          <button id="btn-fit" class="hud-btn hud-btn-txt" title="适应画布 (F)">适应</button>
+          <button id="btn-clear-cache" class="hud-btn hud-btn-txt" title="清空后端节点缓存">清缓存</button>
+          <span class="hud-sep"></span>
+          <button id="btn-palette" class="hud-btn hud-btn-txt" title="快速搜索添加节点 (Ctrl+K)">+ 节点</button>
+        </div>
+
+        <!-- Bottom-Right Compact Socket Legend -->
+        <div id="socket-legend" class="hud-legend" aria-label="端口数据类型"></div>
+
+        <!-- Toast Notifications -->
+        <div id="toast-stack" class="toast-stack" aria-live="assertive"></div>
+      </div>
+
+      <!-- Right Tabbed Properties & Telemetry Inspector -->
+      <aside id="inspector" class="rail-right" aria-label="节点属性与遥测面板">
+        <div class="inspector-head">
+          <div class="inspector-node-meta">
+            <div id="insp-title" class="insp-title">未选中节点</div>
+            <div id="insp-sub" class="insp-sub">点击画布节点查看参数与遥测</div>
+          </div>
+          <div class="insp-tabs" role="tablist">
+            <button class="insp-tab is-active" data-tab="params" role="tab" aria-selected="true">参数</button>
+            <button class="insp-tab" data-tab="telemetry" role="tab" aria-selected="false">遥测</button>
+            <button class="insp-tab" data-tab="spec" role="tab" aria-selected="false">规范</button>
+          </div>
+        </div>
+        <div id="inspector-content" class="inspector-content"></div>
+      </aside>
+    </div>
+
+    <!-- Command Palette Modal (Ctrl+K / Double-Click Canvas) -->
+    <div id="palette-backdrop" class="modal-backdrop" hidden>
+      <div class="palette-box" role="dialog" aria-label="快速添加节点">
+        <input id="palette-input" class="palette-input" type="text" placeholder="输入节点名称或关键词（例如 MEL / NOTAM / Fuel / W&B）..." autocomplete="off" />
+        <div id="palette-list" class="palette-list"></div>
+      </div>
+    </div>
+
+    <!-- Full-Width Operational Flight Plan & Multi-Leg NAVLOG Drawer -->
+    <div id="ofp-backdrop" class="modal-backdrop" hidden>
+      <div class="ofp-modal" role="dialog" aria-label="OFP 放行单与领航日志">
+        <div class="ofp-modal-head">
+          <div class="ofp-modal-title-group">
+            <span id="ofp-modal-badge" class="verdict-chip GO">GO</span>
+            <h2 id="ofp-modal-title">Operational Flight Plan & NAVLOG</h2>
+          </div>
+          <div class="ofp-modal-actions">
+            <div class="ofp-view-tabs">
+              <button class="ofp-tab is-active" data-view="structured">结构化航段 & NAVLOG</button>
+              <button class="ofp-tab" data-view="raw">标准报文 OFP (ARINC)</button>
+            </div>
+            <button id="btn-copy-ofp" class="btn btn-secondary">复制 OFP</button>
+            <button id="btn-export-ofp" class="btn btn-primary">导出审计包</button>
+            <button id="btn-close-ofp" class="btn btn-ghost" aria-label="关闭">关闭</button>
+          </div>
+        </div>
+        <div id="ofp-modal-body" class="ofp-modal-body"></div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

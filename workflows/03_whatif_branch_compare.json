@@ -1,0 +1,197 @@
+{
+  "name": "多方案并行推演 · 全适航 FL350 vs 单组件 MEL FL250 (ZBAA -> ZUUU)",
+  "description": "基于 DAG 分支并行的 What-If 放行权衡分析，定量输出两套构型/高度层方案的燃油消耗、航时、业载余量与运行成本差异。",
+  "nodes": [
+    {
+      "id": "ac",
+      "type": "AircraftConfig",
+      "position": { "x": 40, "y": 310 },
+      "params": {
+        "aircraft_code": "B737-800",
+        "registration": "B-2091",
+        "oew_adjust_kg": 0
+      }
+    },
+    {
+      "id": "wx",
+      "type": "WeatherIngest",
+      "position": { "x": 40, "y": 570 },
+      "params": {
+        "dep_metar": "METAR ZBAA 240800Z 35008KT CAVOK 04/M07 Q1024 NOSIG",
+        "dest_metar": "METAR ZUUU 240800Z 03006KT 6000 SCT028 11/07 Q1016 NOSIG",
+        "altn_metar": "METAR ZUCK 240800Z 02005KT 8000 FEW030 12/06 Q1017 NOSIG"
+      }
+    },
+    {
+      "id": "a_sched",
+      "type": "FlightSchedule",
+      "position": { "x": 380, "y": 40 },
+      "params": {
+        "flight_no": "AFL501A",
+        "dep_icao": "ZBAA",
+        "dest_icao": "ZUUU",
+        "altn_icao": "ZUCK",
+        "cruise_fl": 350,
+        "cost_index": 35,
+        "isa_dev_c": 0,
+        "wind_comp_kt": -35,
+        "route_factor": 1.08
+      }
+    },
+    {
+      "id": "a_altn",
+      "type": "AlternatePolicy",
+      "position": { "x": 720, "y": 40 },
+      "params": { "company_always_altn": true, "high_minima_pic": false }
+    },
+    {
+      "id": "a_route",
+      "type": "RouteNavlog",
+      "position": { "x": 720, "y": 250 },
+      "params": { "airway_spec": "G212 B213" }
+    },
+    {
+      "id": "a_fuel",
+      "type": "FuelPolicy",
+      "position": { "x": 1100, "y": 40 },
+      "params": { "contingency_policy": "5pct", "est_payload_kg": 13050, "extra_fuel_kg": 400, "taxi_extra_min": 0 }
+    },
+    {
+      "id": "a_wb",
+      "type": "WeightBalance",
+      "position": { "x": 1480, "y": 40 },
+      "params": { "pax_fwd": 48, "pax_mid": 52, "pax_aft": 46, "cargo_fwd_kg": 1000, "cargo_aft_kg": 1100 }
+    },
+    {
+      "id": "a_gate",
+      "type": "ReleaseGate",
+      "position": { "x": 1860, "y": 40 },
+      "params": { "dispatcher_id": "OCC-DSP-0104" }
+    },
+    {
+      "id": "a_ofp",
+      "type": "OFPBuilder",
+      "position": { "x": 2240, "y": 40 },
+      "params": { "pic_name": "CAPT. A. CHEN", "remarks": "PLAN A: OPTIMAL FL350 CI35" }
+    },
+    {
+      "id": "b_mel",
+      "type": "MELDeviation",
+      "position": { "x": 380, "y": 450 },
+      "params": { "enabled": true, "mel_id": "MEL-21-51-01", "extra_burn_pct": 0 }
+    },
+    {
+      "id": "b_sched",
+      "type": "FlightSchedule",
+      "position": { "x": 380, "y": 720 },
+      "params": {
+        "flight_no": "AFL501B",
+        "dep_icao": "ZBAA",
+        "dest_icao": "ZUUU",
+        "altn_icao": "ZUCK",
+        "cruise_fl": 250,
+        "cost_index": 20,
+        "isa_dev_c": 0,
+        "wind_comp_kt": -20,
+        "route_factor": 1.08
+      }
+    },
+    {
+      "id": "b_altn",
+      "type": "AlternatePolicy",
+      "position": { "x": 720, "y": 640 },
+      "params": { "company_always_altn": true, "high_minima_pic": false }
+    },
+    {
+      "id": "b_route",
+      "type": "RouteNavlog",
+      "position": { "x": 720, "y": 850 },
+      "params": { "airway_spec": "G212 B213" }
+    },
+    {
+      "id": "b_fuel",
+      "type": "FuelPolicy",
+      "position": { "x": 1100, "y": 640 },
+      "params": { "contingency_policy": "5pct", "est_payload_kg": 13050, "extra_fuel_kg": 400, "taxi_extra_min": 0 }
+    },
+    {
+      "id": "b_wb",
+      "type": "WeightBalance",
+      "position": { "x": 1480, "y": 640 },
+      "params": { "pax_fwd": 48, "pax_mid": 52, "pax_aft": 46, "cargo_fwd_kg": 1000, "cargo_aft_kg": 1100 }
+    },
+    {
+      "id": "b_gate",
+      "type": "ReleaseGate",
+      "position": { "x": 1860, "y": 640 },
+      "params": { "dispatcher_id": "OCC-DSP-0104" }
+    },
+    {
+      "id": "b_ofp",
+      "type": "OFPBuilder",
+      "position": { "x": 2240, "y": 640 },
+      "params": { "pic_name": "CAPT. A. CHEN", "remarks": "PLAN B: MEL 21-51-01 FL250 CI20" }
+    },
+    {
+      "id": "diff",
+      "type": "ScenarioDiff",
+      "position": { "x": 2640, "y": 320 },
+      "params": {
+        "label_a": "FL350 CI35",
+        "label_b": "MEL FL250",
+        "fuel_price_per_kg": 6.5
+      }
+    }
+  ],
+  "edges": [
+    { "id": "ea1", "source": "a_sched", "source_port": "flight_task", "target": "a_altn", "target_port": "flight_task" },
+    { "id": "ea2", "source": "wx", "source_port": "wx_data", "target": "a_altn", "target_port": "wx_data" },
+    { "id": "ea3", "source": "a_sched", "source_port": "flight_task", "target": "a_route", "target_port": "flight_task" },
+    { "id": "ea4", "source": "ac", "source_port": "aircraft", "target": "a_route", "target_port": "aircraft" },
+    { "id": "ea5", "source": "ac", "source_port": "aircraft", "target": "a_fuel", "target_port": "aircraft" },
+    { "id": "ea6", "source": "a_route", "source_port": "route_nav", "target": "a_fuel", "target_port": "route_nav" },
+    { "id": "ea7", "source": "a_altn", "source_port": "altn_policy", "target": "a_fuel", "target_port": "altn_policy" },
+    { "id": "ea8", "source": "ac", "source_port": "aircraft", "target": "a_wb", "target_port": "aircraft" },
+    { "id": "ea9", "source": "a_fuel", "source_port": "fuel_plan", "target": "a_wb", "target_port": "fuel_plan" },
+    { "id": "ea10", "source": "a_sched", "source_port": "flight_task", "target": "a_gate", "target_port": "flight_task" },
+    { "id": "ea11", "source": "ac", "source_port": "aircraft", "target": "a_gate", "target_port": "aircraft" },
+    { "id": "ea12", "source": "wx", "source_port": "wx_data", "target": "a_gate", "target_port": "wx_data" },
+    { "id": "ea13", "source": "a_route", "source_port": "route_nav", "target": "a_gate", "target_port": "route_nav" },
+    { "id": "ea14", "source": "a_altn", "source_port": "altn_policy", "target": "a_gate", "target_port": "altn_policy" },
+    { "id": "ea15", "source": "a_fuel", "source_port": "fuel_plan", "target": "a_gate", "target_port": "fuel_plan" },
+    { "id": "ea16", "source": "a_wb", "source_port": "loadsheet", "target": "a_gate", "target_port": "loadsheet" },
+    { "id": "ea17", "source": "a_sched", "source_port": "flight_task", "target": "a_ofp", "target_port": "flight_task" },
+    { "id": "ea18", "source": "ac", "source_port": "aircraft", "target": "a_ofp", "target_port": "aircraft" },
+    { "id": "ea19", "source": "a_route", "source_port": "route_nav", "target": "a_ofp", "target_port": "route_nav" },
+    { "id": "ea20", "source": "a_fuel", "source_port": "fuel_plan", "target": "a_ofp", "target_port": "fuel_plan" },
+    { "id": "ea21", "source": "a_wb", "source_port": "loadsheet", "target": "a_ofp", "target_port": "loadsheet" },
+    { "id": "ea22", "source": "a_gate", "source_port": "compliance", "target": "a_ofp", "target_port": "compliance" },
+
+    { "id": "eb0", "source": "ac", "source_port": "aircraft", "target": "b_mel", "target_port": "aircraft" },
+    { "id": "eb1", "source": "b_sched", "source_port": "flight_task", "target": "b_altn", "target_port": "flight_task" },
+    { "id": "eb2", "source": "wx", "source_port": "wx_data", "target": "b_altn", "target_port": "wx_data" },
+    { "id": "eb3", "source": "b_sched", "source_port": "flight_task", "target": "b_route", "target_port": "flight_task" },
+    { "id": "eb4", "source": "b_mel", "source_port": "aircraft", "target": "b_route", "target_port": "aircraft" },
+    { "id": "eb5", "source": "b_mel", "source_port": "aircraft", "target": "b_fuel", "target_port": "aircraft" },
+    { "id": "eb6", "source": "b_route", "source_port": "route_nav", "target": "b_fuel", "target_port": "route_nav" },
+    { "id": "eb7", "source": "b_altn", "source_port": "altn_policy", "target": "b_fuel", "target_port": "altn_policy" },
+    { "id": "eb8", "source": "b_mel", "source_port": "aircraft", "target": "b_wb", "target_port": "aircraft" },
+    { "id": "eb9", "source": "b_fuel", "source_port": "fuel_plan", "target": "b_wb", "target_port": "fuel_plan" },
+    { "id": "eb10", "source": "b_sched", "source_port": "flight_task", "target": "b_gate", "target_port": "flight_task" },
+    { "id": "eb11", "source": "b_mel", "source_port": "aircraft", "target": "b_gate", "target_port": "aircraft" },
+    { "id": "eb12", "source": "wx", "source_port": "wx_data", "target": "b_gate", "target_port": "wx_data" },
+    { "id": "eb13", "source": "b_route", "source_port": "route_nav", "target": "b_gate", "target_port": "route_nav" },
+    { "id": "eb14", "source": "b_altn", "source_port": "altn_policy", "target": "b_gate", "target_port": "altn_policy" },
+    { "id": "eb15", "source": "b_fuel", "source_port": "fuel_plan", "target": "b_gate", "target_port": "fuel_plan" },
+    { "id": "eb16", "source": "b_wb", "source_port": "loadsheet", "target": "b_gate", "target_port": "loadsheet" },
+    { "id": "eb17", "source": "b_sched", "source_port": "flight_task", "target": "b_ofp", "target_port": "flight_task" },
+    { "id": "eb18", "source": "b_mel", "source_port": "aircraft", "target": "b_ofp", "target_port": "aircraft" },
+    { "id": "eb19", "source": "b_route", "source_port": "route_nav", "target": "b_ofp", "target_port": "route_nav" },
+    { "id": "eb20", "source": "b_fuel", "source_port": "fuel_plan", "target": "b_ofp", "target_port": "fuel_plan" },
+    { "id": "eb21", "source": "b_wb", "source_port": "loadsheet", "target": "b_ofp", "target_port": "loadsheet" },
+    { "id": "eb22", "source": "b_gate", "source_port": "compliance", "target": "b_ofp", "target_port": "compliance" },
+
+    { "id": "ed1", "source": "a_ofp", "source_port": "ofp_release", "target": "diff", "target_port": "plan_a" },
+    { "id": "ed2", "source": "b_ofp", "source_port": "ofp_release", "target": "diff", "target_port": "plan_b" }
+  ]
+}

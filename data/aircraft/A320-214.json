@@ -1,0 +1,62 @@
+{
+  "code": "A320-214",
+  "name": "Airbus A320-214 (CFM56-5B4)",
+  "wake_category": "M",
+  "seats": 164,
+  "limits": {
+    "oew_kg": 42400,
+    "mzfw_kg": 61000,
+    "mtow_kg": 77000,
+    "mlw_kg": 64500,
+    "max_fuel_kg": 18730,
+    "max_cruise_fl": 390,
+    "opt_cruise_fl": 330,
+    "min_runway_m": 2100,
+    "max_crosswind_dry_kt": 35,
+    "max_crosswind_wet_kt": 29,
+    "max_tailwind_kt": 10
+  },
+  "performance": {
+    "mach_lrc": 0.772,
+    "mach_high_speed": 0.798,
+    "cruise_fuel_burn_kg_hr": 2410,
+    "ref_cruise_mass_kg": 61000,
+    "burn_sensitivity_per_1000kg": 0.021,
+    "fl_burn_penalty_per_1000ft": 0.014,
+    "climb_fuel_kg": 1170,
+    "climb_dist_nm": 110,
+    "climb_time_min": 20,
+    "descent_fuel_kg": 295,
+    "descent_dist_nm": 90,
+    "descent_time_min": 18,
+    "holding_fuel_kg_hr": 2100,
+    "taxi_fuel_kg": 180
+  },
+  "weight_balance": {
+    "doi": 48.0,
+    "ref_arm_m": 17.85,
+    "lemac_m": 16.80,
+    "mac_m": 4.193,
+    "k_constant": 1000.0,
+    "c_constant": 50.0,
+    "pax_weight_kg": 75.0,
+    "stations": {
+      "fwd_cabin_arm_m": 10.6,
+      "mid_cabin_arm_m": 17.7,
+      "aft_cabin_arm_m": 24.9,
+      "fwd_cargo_arm_m": 12.1,
+      "aft_cargo_arm_m": 23.6,
+      "wing_fuel_arm_m": 17.6,
+      "center_fuel_arm_m": 17.1,
+      "wing_tank_cap_kg": 12400
+    },
+    "envelope_polygon": [
+      { "mac": 17.0, "weight_kg": 41000 },
+      { "mac": 17.0, "weight_kg": 58000 },
+      { "mac": 21.0, "weight_kg": 77000 },
+      { "mac": 37.5, "weight_kg": 77000 },
+      { "mac": 40.0, "weight_kg": 64500 },
+      { "mac": 40.0, "weight_kg": 41000 }
+    ]
+  }
+}
