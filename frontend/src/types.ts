@@ -283,9 +283,13 @@ export interface OFPReleaseUI {
   audit_hash?: string;
   code_manifest?: { kernel_sha256?: string; aeroflow_version?: string; python_version?: string };
   coupled_convergence?: {
+    solver_mode?: string;
+    branches_evaluated?: number;
+    global_optimum_branch?: string;
     iterations: number;
     converged: boolean;
     delta_tow_kg: number;
+    oscillation_detected?: boolean;
     selected_flap?: string | null;
     recommended_payload_reduction_kg?: number;
   } | null;
@@ -303,8 +307,11 @@ export interface OFPReleaseUI {
   altn2?: AirportGeoRef | null;
   aircraft_code: string;
   registration: string;
+  perf_model_source?: string;
+  acr_pcr?: { aircraft_acr: number; runway_pcr: number; pcr_code: string; pavement_ok: boolean } | null;
   manifest_hash: string;
   wind_source: string;
+  routing_algorithm?: string;
   routing_mode?: string;
   airway_spec?: string;
   sid?: { name: string; pbn: string } | null;
@@ -315,6 +322,7 @@ export interface OFPReleaseUI {
   assigned_meters?: number;
   flight_level_label?: string;
   overflight_fee_usd?: number;
+  atfm_delay_min?: number;
   firs_crossed?: string[];
   avoidance_applied?: boolean;
   airac?: { cycle: string; status: string; days_remaining?: number };
@@ -328,15 +336,22 @@ export interface OFPReleaseUI {
   restricted_for_map?: GeoPolygonFeature[];
   rwy_perf?: RunwayPerfUI | null;
   redispatch_enabled?: boolean;
+  redispatch_dp?: { optimal_dp_fix?: string | null; fuel_saved_kg?: number; candidates_evaluated?: number } | null;
   redispatch_saved_kg?: number;
   tankering?: { recommended: boolean; tanker_fuel_kg: number; net_savings_usd: number } | null;
   eet_min: number;
   route_dist_nm: number;
   block_fuel_kg: number;
   trip_fuel_kg: number;
+  fuel_density_kg_l?: number;
+  block_fuel_volume_l?: number;
+  max_tank_volume_l?: number;
+  volume_limited?: boolean;
   underload_kg: number;
   tow_mac: number;
   mid_cruise_mac?: number;
+  trim_tank_equipped?: boolean;
+  trim_tank_max_transfer_kg?: number;
   stab_trim_units: number;
   active_mels: string[];
   checks: ComplianceCheck[];
@@ -345,6 +360,7 @@ export interface OFPReleaseUI {
   icao_fpl?: string;
   aftn_message?: string;
   acars_uplink?: string;
+  arinc633_xml?: string;
   fpl_items?: Record<string, string>;
   provenance_ledger?: ProvenanceEntry[];
 }
@@ -359,8 +375,18 @@ export interface SignoffRecord {
   signature_sha256: string;
   signature_ed25519_b64?: string;
   key_fingerprint?: string;
+  cert_serial_hex?: string;
   tsa_token_sha256?: string;
+  tsa_mode?: string;
+  attestation_level?: string;
   pki_verified?: boolean;
+  pki_verification?: {
+    pki_verified: boolean;
+    x509_chain_ok?: boolean | null;
+    ocsp_status?: string;
+    crl_revoked?: boolean;
+    rfc3161_ok?: boolean | null;
+  };
   remarks: string;
 }
 
@@ -372,6 +398,7 @@ export interface OverrideRecord {
   license_no: string;
   justification: string;
   key_fingerprint?: string;
+  cert_serial_hex?: string;
   created_at_utc: string;
 }
 
@@ -395,6 +422,9 @@ export interface PersistedReleaseSummary {
   airline_id?: string;
   flight_no: string;
   version: number;
+  parent_release_id?: string | null;
+  amendment_seq?: number;
+  lifecycle_state?: string;
   dep_icao: string;
   dest_icao: string;
   decision: ReleaseDecision;
@@ -416,6 +446,7 @@ export interface PersistedReleaseFull extends PersistedReleaseSummary {
   ofp_release: OFPReleaseUI;
   provenance_ledger: ProvenanceEntry[];
   flight_following?: FlightFollowingReport[];
+  occ_events?: Array<{ event_id: string; source_system: string; event_type: string; created_at_utc: string }>;
 }
 
 export interface AuditEventRecord {

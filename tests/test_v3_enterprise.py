@@ -1036,10 +1036,12 @@ class TestV3EnterpriseSecurityPKIAndConcurrency(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "mig.db"
             s1 = DispatchStore(db_path)
-            self.assertEqual(len(s1.schema_versions()), 3)
+            self.assertGreaterEqual(len(s1.schema_versions()), 4)
+            self.assertIn("001_initial_schema", s1.schema_versions())
+            self.assertIn("004_x509_occ_and_amendments", s1.schema_versions())
             s2 = DispatchStore(db_path)
             self.assertEqual(s2.applied_migrations, [])
-            self.assertEqual(len(s2.schema_versions()), 3)
+            self.assertEqual(s2.schema_versions(), s1.schema_versions())
 
     def test_production_config_rejects_hot_reload_and_weak_credentials(self) -> None:
         with self.assertRaises(RuntimeError):

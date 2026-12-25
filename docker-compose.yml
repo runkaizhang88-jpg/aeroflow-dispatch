@@ -19,10 +19,17 @@ services:
       AEROFLOW_ALLOW_HOT_RELOAD: "false"
       AEROFLOW_CORS_ORIGINS: "${AEROFLOW_CORS_ORIGINS:-http://localhost:8765,http://127.0.0.1:8765}"
       AEROFLOW_API_KEY: "${AEROFLOW_API_KEY:-}"
+      AEROFLOW_USERS_FILE: "${AEROFLOW_USERS_FILE:-}"
       AEROFLOW_USERS_JSON: "${AEROFLOW_USERS_JSON:-}"
       AEROFLOW_SESSION_SECRET: "${AEROFLOW_SESSION_SECRET:-}"
       AEROFLOW_SESSION_TTL_SEC: "${AEROFLOW_SESSION_TTL_SEC:-3600}"
       AEROFLOW_OIDC_ISSUER: "${AEROFLOW_OIDC_ISSUER:-}"
+      AEROFLOW_OIDC_AUDIENCE: "${AEROFLOW_OIDC_AUDIENCE:-}"
+      AEROFLOW_OIDC_JWKS_JSON: "${AEROFLOW_OIDC_JWKS_JSON:-}"
+      AEROFLOW_HSM_PROVIDER: "${AEROFLOW_HSM_PROVIDER:-local_software_ca}"
+      AEROFLOW_KMS_KEY_ID: "${AEROFLOW_KMS_KEY_ID:-}"
+      AEROFLOW_RFC3161_TSA_URL: "${AEROFLOW_RFC3161_TSA_URL:-}"
+      AEROFLOW_WAFS_GRIB2_PATH: "${AEROFLOW_WAFS_GRIB2_PATH:-}"
       AEROFLOW_DATABASE_URL: "${AEROFLOW_DATABASE_URL:-}"
       AEROFLOW_REDIS_URL: "${AEROFLOW_REDIS_URL:-}"
       AEROFLOW_OPEN_METEO_URL: "${AEROFLOW_OPEN_METEO_URL:-}"
@@ -33,5 +40,38 @@ services:
     volumes:
       - aeroflow_data:/var/lib/aeroflow
 
+  postgres:
+    image: postgres:16-alpine
+    container_name: aeroflow-postgres
+    profiles: ["enterprise"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: "${POSTGRES_DB:-aeroflow}"
+      POSTGRES_USER: "${POSTGRES_USER:-aeroflow}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-change_me_in_production}"
+    volumes:
+      - aeroflow_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-aeroflow}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: aeroflow-redis
+    profiles: ["enterprise"]
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - aeroflow_redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
 volumes:
   aeroflow_data:
+  aeroflow_pgdata:
+  aeroflow_redis:

@@ -239,6 +239,18 @@
       body: JSON.stringify(payload)
     });
   }
+  async function applyDcsLmcApi(payload) {
+    return apiRequest("/api/occ/dcs/lmc", {
+      method: "POST",
+      body: JSON.stringify(payload)
+    });
+  }
+  async function ingestAcarsOooiApi(payload) {
+    return apiRequest("/api/occ/telemetry/oooi", {
+      method: "POST",
+      body: JSON.stringify(payload)
+    });
+  }
 
   // src/instruments.ts
   function renderInstrument(widget, ui, nodeId, callbacks) {
@@ -1543,7 +1555,7 @@
         <div class="geo-tooltip" hidden></div>
       </div>
       <div class="geo-legend">
-        <span><i class="swatch" style="background:#38bdf8"></i>ATS 4D MCT Route &amp; Wind Barbs</span>
+        <span><i class="swatch" style="background:#38bdf8"></i>ATS 4D A* Route &amp; Wind Barbs</span>
         <span><i class="swatch" style="background:#fb923c"></i>Alternate Vector &amp; 200NM Ring</span>
         <span><i class="swatch" style="background:#f59e0b"></i>ETP &amp; ETOPS Coverage Circle</span>
         <span><i class="swatch" style="background:#fbbf24"></i>4D NOAA SIGMET</span>
@@ -1728,14 +1740,17 @@
     const stepStr = ofp.step_climb?.step_climb_recommended ? `${flDisp}\u2192FL${ofp.step_climb.step_fl}` : `${flDisp} / M${ofp.cruise_mach.toFixed(2)}`;
     const saveTotal = Number(ofp.step_climb?.est_fuel_saved_kg || 0) + Number(ofp.redispatch_saved_kg || 0);
     const cc = ofp.coupled_convergence;
-    const ccText = cc ? `${cc.iterations} IT \xB7 \u0394${cc.delta_tow_kg}kg` : "";
+    const ccText = cc ? `${cc.iterations} IT \xB7 ${cc.branches_evaluated ?? 1}B \xB7 \u0394${cc.delta_tow_kg}kg` : "";
+    const dpFix = ofp.redispatch_dp?.optimal_dp_fix;
     dom.ofpModalBody.innerHTML = `
     <div class="meta-ribbon">
       <span>REF UTC: <strong>${esc(ofp.reference_utc || ofp.generated_utc || "-")}</strong></span>
-      <span>ROUTE: <strong>${esc(ofp.airway_spec || "DCT")}</strong></span>
+      <span>ROUTE (4D A*): <strong>${esc(ofp.airway_spec || "DCT")}</strong></span>
+      <span>MODEL: <strong>${esc(ofp.perf_model_source || "BADA4_TEM")}</strong></span>
       <span>AIRSPACE: <strong>${esc(ofp.airspace_system || "RVSM")}</strong></span>
       <span>FEE: <strong>$${Number(ofp.overflight_fee_usd || 0).toFixed(0)}</strong></span>
-      <span>AIRAC: <strong>${esc(ofp.airac?.cycle || "2613")}</strong></span>
+      ${ofp.block_fuel_volume_l ? `<span>FUEL VOL: <strong>${ofp.block_fuel_volume_l}L @${ofp.fuel_density_kg_l ?? 0.804}</strong></span>` : ""}
+      ${dpFix ? `<span>DP OPT: <strong>${esc(dpFix)}</strong></span>` : ""}
       ${ccText ? `<span>COUPLED: <strong>${esc(ccText)}</strong></span>` : ""}
       <span>AUDIT: <strong>#${esc((ofp.audit_hash || state.telemetry?.audit_hash || "-").slice(0, 8))}</strong></span>
     </div>
@@ -1749,7 +1764,7 @@
     </div>
     ${buildVerticalProfileSvg(ofp)}
     <div class="table-scroll">
-      <div class="insp-card-head">Navigation Log (ARINC 424 Path Terminators \xB7 WMM-2025 TT/MT \xB7 MORA &amp; EFOB)</div>
+      <div class="insp-card-head">Navigation Log (ARINC 424-20 Path Terminators \xB7 WMM-2025 TT/MT \xB7 MORA &amp; EFOB)</div>
       <table class="navlog-table">
         <thead>
           <tr><th>FIX</th><th>AWY</th><th>PT</th><th>FL</th><th>TT/MT</th><th>WIND</th><th>TAS</th><th>GS</th><th>MORA</th><th>DIST</th><th>REM</th><th>ETE</th><th>CUM</th><th>BURN</th><th>EFOB</th></tr>
@@ -1817,11 +1832,18 @@
         <pre class="ofp-raw-pre fpl-pre">${esc(ofp.acars_uplink || "N/A")}</pre>
       </div>
     </div>
+    <div class="fpl-card" style="margin-top:10px">
+      <div class="fpl-card-head">
+        <strong>ARINC 633-3 FlightPlan &amp; WeightAndBalance XML (Bidirectional OCC Schema)</strong>
+        <button type="button" class="btn btn-secondary btn-copy-block" data-copy="arinc633">\u590D\u5236 ARINC 633 XML</button>
+      </div>
+      <pre class="ofp-raw-pre fpl-pre" style="max-height:220px">${esc(ofp.arinc633_xml || "N/A")}</pre>
+    </div>
   `;
     dom.ofpModalBody.querySelectorAll(".btn-copy-block").forEach((btn) => {
       btn.addEventListener("click", () => {
         const k = btn.dataset.copy;
-        const txt = k === "fpl" ? ofp.icao_fpl : k === "aftn" ? ofp.aftn_message : ofp.acars_uplink;
+        const txt = k === "fpl" ? ofp.icao_fpl : k === "aftn" ? ofp.aftn_message : k === "arinc633" ? ofp.arinc633_xml : ofp.acars_uplink;
         if (txt) {
           navigator.clipboard?.writeText(txt).then(() => toast(`\u5DF2\u590D\u5236 ${k?.toUpperCase()} \u62A5\u6587`, "success"));
         }
@@ -1882,15 +1904,17 @@
       <div style="font-size:11px;color:var(--ink-3);padding:4px 0">\u52A0\u8F7D\u7194\u65AD\u4E0E\u9650\u6D41\u9065\u6D4B\u4E2D...</div>
     </div>
     <div class="prov-attrib">
-      Data Attribution: METAR/TAF &amp; International SIGMETs from NOAA/NWS Aviation Weather Center (Public Domain); 9-Level 4D GFS pressure-level winds, shear &amp; tropopause via Open-Meteo.com (CC BY 4.0 \u2014 commercial/WAFS endpoint configurable via AEROFLOW_OPEN_METEO_URL); Aerodrome, runway &amp; navaid geometry from OurAirports (Public Domain) and ARINC 424 CIFP import. Reference engineering data only \u2014 not certified for operational air navigation or legal dispatch release.
+      Data Attribution: METAR/TAF &amp; SIGMETs from NOAA/NWS Aviation Weather Center (Public Domain); WAFS GRIB2 (0.25\xB0 statutory adapter) &amp; PCHIP 9-Level 4D GFS advisory fallback via Open-Meteo.com; Aerodrome/navaid geometry from OurAirports &amp; ARINC 424-20 CIFP. Performance uses BADA 4.x TEM or attached OEM SCAP packages; engineering reference unless paired with certified operator OEM SCAP &amp; statutory WAFS/AIS feeds.
     </div>
   `;
     fetchResilienceStatus().then((resp) => {
       const box = document.getElementById("resilience-box");
       if (!box) return;
-      const providers = Object.values(resp.providers || {});
+      const rawMap = resp.providers || {};
+      const coord = rawMap["_coordination"];
+      const providers = Object.entries(rawMap).filter(([k]) => !k.startsWith("_")).map(([, v]) => v);
       box.innerHTML = `
-        <div class="insp-card-head">External Provider Resilience (Singleflight \xB7 Circuit Breaker \xB7 Token Bucket)</div>
+        <div class="insp-card-head">External Provider Resilience (Coordinator: ${esc(coord?.backend || "local_memory")})</div>
         <table class="prov-table">
           <thead>
             <tr><th>PROVIDER</th><th>CIRCUIT</th><th>CALLS</th><th>FAILURES</th><th>COALESCED</th><th>REJECTED</th><th>TOKENS</th></tr>
@@ -1955,7 +1979,7 @@
   }
 
   // src/releases_modal.ts
-  var OVERRIDABLE_CHECKS = /* @__PURE__ */ new Set(["DATA-VAL", "SIG-AIR", "NTM-ILS", "WX-DEST", "WX-ALTN", "WX-ADV"]);
+  var OVERRIDABLE_CHECKS = /* @__PURE__ */ new Set(["DATA-VAL", "SIG-AIR", "NTM-ILS", "NTM-AMB", "WX-DEST", "WX-ALTN", "WX-ADV"]);
   var _cb2 = {
     onReplayWorkflow: async () => {
     }
@@ -1980,7 +2004,7 @@
   }
   async function refreshReleasesModal() {
     const body = getDom().releasesModalBody;
-    body.innerHTML = `<div class="insp-card" style="color:var(--ink-3)">\u6B63\u5728\u4ECE SQLite WAL \u6301\u4E45\u5C42\u52A0\u8F7D\u6570\u636E...</div>`;
+    body.innerHTML = `<div class="insp-card" style="color:var(--ink-3)">\u6B63\u5728\u4ECE\u6301\u4E45\u5316\u5B58\u50A8\u52A0\u8F7D\u5F52\u6863\u4E0E PKI \u8BC1\u4E66\u72B6\u6001...</div>`;
     try {
       if (state.releasesViewTab === "audit") {
         const resp2 = await listAuditEventsApi(100);
@@ -1994,7 +2018,7 @@
         body.innerHTML = `
         <div class="insp-card" style="padding:20px;text-align:center;color:var(--ink-2)">
           <div style="font-weight:600;margin-bottom:6px">\u5C1A\u65E0\u5DF2\u5F52\u6863\u7684 OFP \u653E\u884C\u7248\u672C</div>
-          <div style="font-size:11.5px;color:var(--ink-3)">\u8BF7\u5728\u8FD0\u884C\u5DE5\u4F5C\u6D41\u540E\u6253\u5F00\u300COFP / \u822A\u56FE\u300D\u5E76\u70B9\u51FB\u300C\u5F52\u6863\u653E\u884C\u5355\u300D\uFF0C\u5373\u53EF\u5728\u6B64\u6267\u884C Ed25519 PKI \u975E\u5BF9\u79F0\u53CC\u7B7E\uFF08CCAR-121.663\uFF09\u3001\u4E3B\u4EFB\u8C41\u514D\u4E0E\u8D77\u98DE\u540E Flight Following \u76D1\u63A7\u3002</div>
+          <div style="font-size:11.5px;color:var(--ink-3)">\u8BF7\u5728\u8FD0\u884C\u5DE5\u4F5C\u6D41\u540E\u6253\u5F00\u300COFP / \u822A\u56FE\u300D\u5E76\u70B9\u51FB\u300C\u5F52\u6863\u653E\u884C\u5355\u300D\uFF0C\u5373\u53EF\u5728\u6B64\u6267\u884C X.509/RFC 3161 \u975E\u5BF9\u79F0\u53CC\u7B7E\u3001DCS LMC \u4FEE\u8BA2\u4E0E ACARS OOOI / Flight Following \u76D1\u63A7\u3002</div>
         </div>
       `;
         return;
@@ -2019,10 +2043,11 @@
     const role = state.principal?.role || "ADMIN";
     const listItems = list.map((r) => {
       const active = r.release_id === selected.release_id ? "is-active" : "";
+      const amendTag = r.amendment_seq ? ` <span class="tag-chip" style="font-size:9px">AMD#${r.amendment_seq}</span>` : "";
       return `
         <button type="button" class="rel-list-item ${active}" data-rid="${esc(r.release_id)}">
           <div class="rel-item-top">
-            <span class="rel-item-flt">${esc(r.flight_no)} <span class="mono-chip">v${r.version}</span></span>
+            <span class="rel-item-flt">${esc(r.flight_no)} <span class="mono-chip">v${r.version}</span>${amendTag}</span>
             <span class="verdict-chip ${esc(r.decision)}" style="font-size:9.5px;padding:1px 5px">${esc(r.decision)}</span>
           </div>
           <div class="rel-item-mid">
@@ -2030,7 +2055,7 @@
             ${signoffChip(r.status, r.is_expired)}
           </div>
           <div class="rel-item-bot">
-            <span>#${esc(r.audit_hash.slice(0, 8))}</span>
+            <span>#${esc(r.audit_hash.slice(0, 8))} \xB7 ${esc(r.lifecycle_state || "PLANNED")}</span>
             <span>${esc(shortUtc(r.created_at_utc))}</span>
           </div>
         </button>
@@ -2045,7 +2070,8 @@
     const canChiefOverride = role === "ADMIN" || role === "CHIEF_DISPATCHER";
     const renderSignedCard = (title, rec) => {
       const pkiOk = rec.pki_verified === true;
-      const pkiBadge = pkiOk ? `<span class="tag-chip ok pki-badge">Ed25519 PKI VERIFIED</span>` : `<span class="tag-chip danger pki-badge">PKI UNVERIFIED</span>`;
+      const ocsp = rec.pki_verification?.ocsp_status || "GOOD";
+      const pkiBadge = pkiOk ? `<span class="tag-chip ok pki-badge">X.509 + RFC 3161 VERIFIED</span>` : `<span class="tag-chip danger pki-badge">${ocsp === "REVOKED" ? "CERT REVOKED (CRL/OCSP)" : "PKI UNVERIFIED"}</span>`;
       return `
       <div class="signoff-card is-signed">
         <div class="signoff-card-head">
@@ -2054,8 +2080,8 @@
         </div>
         <div class="strip-row"><span>SIGNER</span><span>${esc(rec.signer_name)} (${esc(rec.license_no)})</span></div>
         <div class="strip-row"><span>SIGNED UTC</span><span>${esc(rec.signed_at_utc)}</span></div>
-        <div class="strip-row"><span>PKI KEY FP</span><span class="mono-chip">ed25519:${esc(rec.key_fingerprint || "-")}</span></div>
-        <div class="strip-row"><span>TSA TOKEN</span><span title="${esc(rec.tsa_token_sha256 || "")}">tsa:${esc((rec.tsa_token_sha256 || rec.signature_sha256).slice(0, 14))}\u2026</span></div>
+        <div class="strip-row"><span>X.509 SERIAL / OCSP</span><span class="mono-chip">${esc((rec.cert_serial_hex || rec.key_fingerprint || "-").slice(0, 12))} \xB7 ${esc(ocsp)}</span></div>
+        <div class="strip-row"><span>RFC 3161 TSA</span><span title="${esc(rec.tsa_token_sha256 || "")}">${esc(rec.tsa_mode || "TSA")}:${esc((rec.tsa_token_sha256 || rec.signature_sha256).slice(0, 12))}\u2026</span></div>
         ${rec.remarks ? `<div class="strip-row"><span>REMARKS</span><span>${esc(rec.remarks)}</span></div>` : ""}
       </div>
     `;
@@ -2073,7 +2099,7 @@
                   <input class="field-input" id="disp-lic" placeholder="\u7B7E\u6D3E\u5458\u6267\u7167\u53F7" value="${esc(state.principal?.license_no || "CAAC-FD-88201")}" />
                 </div>
                 <input class="field-input" id="disp-rem" placeholder="\u653E\u884C\u6279\u6CE8\uFF08\u53EF\u9009\uFF09" value="CCAR-121 DISPATCH RELEASE VERIFIED" />
-                <button type="button" class="btn btn-primary" id="btn-sign-disp">Ed25519 \u7B7E\u6D3E\u5458\u7B7E\u5B57\u653E\u884C</button>
+                <button type="button" class="btn btn-primary" id="btn-sign-disp">X.509 + RFC 3161 \u7B7E\u6D3E\u5458\u7B7E\u5B57</button>
               </div>
             ` : `<div style="font-size:11px;color:var(--ink-3)">\u5F53\u524D RBAC \u89D2\u8272 (${esc(role)}) \u65E0\u6743\u6267\u884C\u7B7E\u6D3E\u5458\u7B7E\u5B57\u3002</div>`}
       </div>
@@ -2084,14 +2110,14 @@
           <strong>2. \u8D23\u4EFB\u673A\u957F\u5171\u540C\u7B7E\u5B57 (CAPTAIN / PIC)</strong>
           <span class="tag-chip ${isNoGo || isExpired ? "danger" : dispSign ? "live" : "muted"}">${isExpired ? "EXPIRED" : isNoGo ? "NO-GO BLOCKED" : dispSign ? "AWAITING PIC" : "WAITING DISP"}</span>
         </div>
-        ${isExpired ? `<div style="font-size:11px;color:var(--fail)">\u653E\u884C\u5355\u5DF2\u8D85\u671F\u4F5C\u5E9F\u3002</div>` : isNoGo ? `<div style="font-size:11px;color:var(--fail)">NO-GO \u653E\u884C\u5355\u7981\u6B62\u673A\u957F\u8054\u5408\u7B7E\u5B57\u3002</div>` : !dispSign ? `<div style="font-size:11px;color:var(--ink-3)">CCAR-121.663 \u987A\u5E8F\u9501\uFF1A\u987B\u5148\u5B8C\u6210\u98DE\u884C\u7B7E\u6D3E\u5458 Ed25519 \u7B7E\u5B57\uFF0C\u65B9\u53EF\u5F00\u653E\u673A\u957F\u8054\u5408\u7B7E\u5B57\u3002</div>` : canCaptSign ? `
+        ${isExpired ? `<div style="font-size:11px;color:var(--fail)">\u653E\u884C\u5355\u5DF2\u8D85\u671F\u4F5C\u5E9F\u3002</div>` : isNoGo ? `<div style="font-size:11px;color:var(--fail)">NO-GO \u653E\u884C\u5355\u7981\u6B62\u673A\u957F\u8054\u5408\u7B7E\u5B57\u3002</div>` : !dispSign ? `<div style="font-size:11px;color:var(--ink-3)">CCAR-121.663 \u987A\u5E8F\u9501\uFF1A\u987B\u5148\u5B8C\u6210\u98DE\u884C\u7B7E\u6D3E\u5458 X.509 \u7B7E\u5B57\uFF0C\u65B9\u53EF\u5F00\u653E\u673A\u957F\u8054\u5408\u7B7E\u5B57\u3002</div>` : canCaptSign ? `
               <div class="signoff-form" data-role="CAPTAIN">
                 <div class="signoff-inputs">
                   <input class="field-input" id="capt-name" placeholder="\u8D23\u4EFB\u673A\u957F\u59D3\u540D" value="CAPT. A. CHEN" />
                   <input class="field-input" id="capt-lic" placeholder="\u822A\u7EBF\u8FD0\u8F93\u6267\u7167\u53F7 (ATPL)" value="CAAC-ATPL-30119" />
                 </div>
                 <input class="field-input" id="capt-rem" placeholder="\u673A\u957F\u63A5\u53D7\u653E\u884C\u6279\u6CE8\uFF08\u53EF\u9009\uFF09" value="PIC CONCURS WITH JOINT DISPATCH RELEASE" />
-                <button type="button" class="btn btn-primary" id="btn-sign-capt">Ed25519 \u673A\u957F\u8054\u5408\u7B7E\u5B57\u786E\u8BA4</button>
+                <button type="button" class="btn btn-primary" id="btn-sign-capt">X.509 + RFC 3161 \u673A\u957F\u8054\u5408\u7B7E\u5B57</button>
               </div>
             ` : `<div style="font-size:11px;color:var(--ink-3)">\u5F53\u524D RBAC \u89D2\u8272 (${esc(role)}) \u65E0\u6743\u6267\u884C\u673A\u957F\u7B7E\u5B57\uFF08\u804C\u8D23\u5206\u79BB\uFF09\u3002</div>`}
       </div>
@@ -2103,7 +2129,7 @@
     const existingOverrides = selected.overrides || [];
     const overrideSection = overridableFails.length > 0 && canChiefOverride || existingOverrides.length > 0 ? `
         <div class="override-box">
-          <div class="insp-card-head" style="margin-bottom:6px">Chief Dispatcher Audited Override (Feed / Advisory Exceptions Only \u2014 Ed25519 Signed)</div>
+          <div class="insp-card-head" style="margin-bottom:6px">Chief Dispatcher Audited Override (Feed / Advisory / Ambiguous NOTAM \u2014 X.509 + RFC 3161)</div>
           ${existingOverrides.map(
       (o) => `
               <div class="strip-row">
@@ -2140,7 +2166,16 @@
     }).join("");
     const ffPanel = `
     <div class="ff-panel">
-      <div class="insp-card-head" style="margin-bottom:6px">In-Flight Monitoring \xB7 Flight Following &amp; Redispatch EFOB Tracker</div>
+      <div class="insp-card-head" style="margin-bottom:6px">OCC Closed-Loop Bus \xB7 DCS LMC \xB7 ACARS OOOI \xB7 In-Flight Flight Following</div>
+      <div class="ff-form" style="margin-bottom:8px">
+        <span class="tag-chip live">STATE: ${esc(selected.lifecycle_state || "PLANNED")}</span>
+        <button type="button" class="btn btn-secondary btn-oooi" data-oooi="OUT">ACARS OUT</button>
+        <button type="button" class="btn btn-secondary btn-oooi" data-oooi="OFF">ACARS OFF</button>
+        <button type="button" class="btn btn-secondary btn-oooi" data-oooi="ON">ACARS ON</button>
+        <button type="button" class="btn btn-secondary btn-oooi" data-oooi="IN">ACARS IN</button>
+        <input id="lmc-cargo" class="field-input" type="number" style="max-width:115px" value="650" placeholder="LMC kg" />
+        <button type="button" class="btn btn-secondary" id="btn-apply-lmc">DCS LMC \u4FEE\u8BA2</button>
+      </div>
       <div class="ff-form">
         <select id="ff-fix" class="field-input" style="max-width:120px">
           ${(navFixes.length ? navFixes : [ofp.dest_icao]).map((f) => `<option value="${esc(f)}" ${f === defaultFix ? "selected" : ""}>${esc(f)}</option>`).join("")}
@@ -2155,7 +2190,7 @@
                 <thead><tr><th>UTC</th><th>FIX</th><th>ACT FL</th><th>ACT / PLAN EFOB</th><th>DELTA</th><th>DECISION</th></tr></thead>
                 <tbody>${ffRows}</tbody>
               </table>
-            </div>` : `<div style="font-size:11px;color:var(--ink-3);margin-top:6px">\u6682\u65E0\u7A7A\u4E2D\u4F4D\u7F6E\u62A5\u544A\u3002\u8F93\u5165\u8FC7\u70B9\u9AD8\u5EA6\u4E0E\u5B9E\u6D4B\u5269\u6CB9\uFF08EFOB\uFF09\u5373\u53EF\u5B9E\u65F6\u5BF9\u6BD4\u8BA1\u5212\u8017\u6CB9\u5E76\u8BC4\u4F30\u4E8C\u6B21\u653E\u884C\u72B6\u6001\u3002</div>`}
+            </div>` : `<div style="font-size:11px;color:var(--ink-3);margin-top:6px">\u6682\u65E0\u7A7A\u4E2D\u4F4D\u7F6E\u62A5\u544A\u3002\u652F\u6301\u4E0A\u62A5 ACARS OOOI\u3001DCS \u6700\u540E\u5206\u949F\u4E1A\u8F7D\u4FEE\u6B63\uFF08\u89E6\u53D1 Amended Release\uFF09\u53CA\u7A7A\u4E2D EFOB \u76D1\u63A7\u3002</div>`}
     </div>
   `;
     body.innerHTML = `
@@ -2165,10 +2200,10 @@
         <div class="rel-detail-head">
           <div>
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-              <strong style="font-size:14px">${esc(selected.flight_no)} \xB7 Version ${selected.version}</strong>
+              <strong style="font-size:14px">${esc(selected.flight_no)} \xB7 Version ${selected.version}${selected.amendment_seq ? ` (AMD #${selected.amendment_seq})` : ""}</strong>
               <span class="verdict-chip ${esc(selected.decision)}">${esc(selected.decision)}</span>
               ${signoffChip(selected.status, selected.is_expired)}
-              ${selected.pki_all_verified === true ? `<span class="tag-chip ok pki-badge">Ed25519 PKI VERIFIED</span>` : ""}
+              ${selected.pki_all_verified === true ? `<span class="tag-chip ok pki-badge">X.509 + RFC 3161 VERIFIED</span>` : ""}
             </div>
             <div style="font-family:var(--mono);font-size:10.5px;color:var(--ink-3);margin-top:3px">
               ID: ${esc(selected.release_id)} \xB7 AUDIT #${esc(selected.audit_hash)} \xB7 VALID UNTIL ${esc(shortUtc(selected.valid_until_utc))}
@@ -2186,7 +2221,7 @@
 
         ${overrideSection}
 
-        <div class="insp-card-head" style="margin-top:2px">CCAR-121.663 Non-Repudiable Ed25519 PKI Dual Sign-Off Ledger</div>
+        <div class="insp-card-head" style="margin-top:2px">CCAR-121.663 Non-Repudiable X.509 CA + CRL/OCSP + RFC 3161 Dual Sign-Off Ledger</div>
         <div class="signoff-grid">
           ${dispPanel}
           ${captPanel}
@@ -2217,7 +2252,7 @@
           check_code: code,
           justification: reason
         });
-        toast(`\u5DF2\u5BF9 ${code} \u7B7E\u53D1 Ed25519 \u4E3B\u4EFB\u7B7E\u6D3E\u7559\u75D5\u8C41\u514D`, "success");
+        toast(`\u5DF2\u5BF9 ${code} \u7B7E\u53D1 X.509 + RFC 3161 \u4E3B\u4EFB\u7B7E\u6D3E\u7559\u75D5\u8C41\u514D`, "success");
         await refreshReleasesModal();
       } catch (err) {
         toast(err instanceof Error ? err.message : String(err), "error", 4500);
@@ -2235,7 +2270,7 @@
           license_no: lic,
           remarks: rem
         });
-        toast("\u7B7E\u6D3E\u5458 Ed25519 \u975E\u5BF9\u79F0\u7B7E\u5B57\u5DF2\u5199\u5165\u52A0\u5BC6\u8D26\u672C", "success");
+        toast("\u7B7E\u6D3E\u5458 X.509 + RFC 3161 \u975E\u5BF9\u79F0\u7B7E\u5B57\u5DF2\u5199\u5165\u52A0\u5BC6\u8D26\u672C", "success");
         await refreshReleasesModal();
       } catch (err) {
         toast(err instanceof Error ? err.message : String(err), "error", 4500);
@@ -2253,7 +2288,34 @@
           license_no: lic,
           remarks: rem
         });
-        toast("\u673A\u957F Ed25519 \u8054\u5408\u7B7E\u5B57\u5B8C\u6210 \u2014 \u72B6\u6001\u8DC3\u8FC1\u81F3 JOINT_RELEASED", "success", 3600);
+        toast("\u673A\u957F X.509 + RFC 3161 \u8054\u5408\u7B7E\u5B57\u5B8C\u6210 \u2014 JOINT_RELEASED", "success", 3600);
+        await refreshReleasesModal();
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), "error", 4500);
+      }
+    });
+    body.querySelectorAll(".btn-oooi").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const ev = btn.dataset.oooi;
+        try {
+          const r = await ingestAcarsOooiApi({ release_id: selected.release_id, event: ev });
+          toast(`ACARS ${ev} \u5DF2\u63A5\u6536 -> \u822A\u73ED\u751F\u547D\u5468\u671F\u8DC3\u8FC1\u81F3 ${r.lifecycle_state}`, "success");
+          await refreshReleasesModal();
+        } catch (err) {
+          toast(err instanceof Error ? err.message : String(err), "error", 4500);
+        }
+      });
+    });
+    document.getElementById("btn-apply-lmc")?.addEventListener("click", async () => {
+      const cargoDelta = Number(document.getElementById("lmc-cargo")?.value || 0);
+      try {
+        const r = await applyDcsLmcApi({ release_id: selected.release_id, cargo_delta_kg: cargoDelta });
+        if (r.amendment_triggered && r.amended_release_id) {
+          state.selectedReleaseId = r.amended_release_id;
+          toast(`DCS LMC \u0394${r.delta_mass_kg}kg \u8D85\u51FA\u9608\u503C\uFF0C\u5DF2\u81EA\u52A8\u751F\u6210\u4FEE\u8BA2\u653E\u884C\u5355 ${r.amended_release_id}`, "success", 4200);
+        } else {
+          toast(`DCS LMC \u0394${r.delta_mass_kg}kg \u5728\u5BB9\u5DEE\u5305\u7EBF\u5185\uFF0C\u5DF2\u8BB0\u5F55`, "success");
+        }
         await refreshReleasesModal();
       } catch (err) {
         toast(err instanceof Error ? err.message : String(err), "error", 4500);

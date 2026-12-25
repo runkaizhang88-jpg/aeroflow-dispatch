@@ -189,3 +189,28 @@ export async function importArinc424Api(
     body: JSON.stringify({ raw_text: rawText, airac_cycle: airacCycle }),
   });
 }
+
+export async function applyDcsLmcApi(payload: {
+  release_id: string;
+  pax_delta?: number;
+  cargo_delta_kg?: number;
+  baggage_delta_kg?: number;
+  reason?: string;
+}): Promise<{ ok: boolean; delta_mass_kg: number; amendment_triggered: boolean; amended_release_id?: string | null }> {
+  return apiRequest("/api/occ/dcs/lmc", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function ingestAcarsOooiApi(payload: {
+  release_id: string;
+  event: "OUT" | "OFF" | "ON" | "IN";
+  fob_kg?: number;
+}): Promise<{ ok: boolean; lifecycle_state: string; oooi_event: string }> {
+  return apiRequest("/api/occ/telemetry/oooi", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+

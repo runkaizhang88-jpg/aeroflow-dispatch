@@ -147,15 +147,18 @@ export function renderOfpModalContent(ofp: OFPReleaseUI): void {
   const saveTotal =
     Number(ofp.step_climb?.est_fuel_saved_kg || 0) + Number(ofp.redispatch_saved_kg || 0);
   const cc = ofp.coupled_convergence;
-  const ccText = cc ? `${cc.iterations} IT · Δ${cc.delta_tow_kg}kg` : "";
+  const ccText = cc ? `${cc.iterations} IT · ${cc.branches_evaluated ?? 1}B · Δ${cc.delta_tow_kg}kg` : "";
+  const dpFix = ofp.redispatch_dp?.optimal_dp_fix;
 
   dom.ofpModalBody.innerHTML = `
     <div class="meta-ribbon">
       <span>REF UTC: <strong>${esc(ofp.reference_utc || ofp.generated_utc || "-")}</strong></span>
-      <span>ROUTE: <strong>${esc(ofp.airway_spec || "DCT")}</strong></span>
+      <span>ROUTE (4D A*): <strong>${esc(ofp.airway_spec || "DCT")}</strong></span>
+      <span>MODEL: <strong>${esc(ofp.perf_model_source || "BADA4_TEM")}</strong></span>
       <span>AIRSPACE: <strong>${esc(ofp.airspace_system || "RVSM")}</strong></span>
       <span>FEE: <strong>$${Number(ofp.overflight_fee_usd || 0).toFixed(0)}</strong></span>
-      <span>AIRAC: <strong>${esc(ofp.airac?.cycle || "2613")}</strong></span>
+      ${ofp.block_fuel_volume_l ? `<span>FUEL VOL: <strong>${ofp.block_fuel_volume_l}L @${ofp.fuel_density_kg_l ?? 0.804}</strong></span>` : ""}
+      ${dpFix ? `<span>DP OPT: <strong>${esc(dpFix)}</strong></span>` : ""}
       ${ccText ? `<span>COUPLED: <strong>${esc(ccText)}</strong></span>` : ""}
       <span>AUDIT: <strong>#${esc((ofp.audit_hash || state.telemetry?.audit_hash || "-").slice(0, 8))}</strong></span>
     </div>
@@ -169,7 +172,7 @@ export function renderOfpModalContent(ofp: OFPReleaseUI): void {
     </div>
     ${buildVerticalProfileSvg(ofp)}
     <div class="table-scroll">
-      <div class="insp-card-head">Navigation Log (ARINC 424 Path Terminators · WMM-2025 TT/MT · MORA &amp; EFOB)</div>
+      <div class="insp-card-head">Navigation Log (ARINC 424-20 Path Terminators · WMM-2025 TT/MT · MORA &amp; EFOB)</div>
       <table class="navlog-table">
         <thead>
           <tr><th>FIX</th><th>AWY</th><th>PT</th><th>FL</th><th>TT/MT</th><th>WIND</th><th>TAS</th><th>GS</th><th>MORA</th><th>DIST</th><th>REM</th><th>ETE</th><th>CUM</th><th>BURN</th><th>EFOB</th></tr>
@@ -242,12 +245,26 @@ function renderIcaoFplView(ofp: OFPReleaseUI): void {
         <pre class="ofp-raw-pre fpl-pre">${esc(ofp.acars_uplink || "N/A")}</pre>
       </div>
     </div>
+    <div class="fpl-card" style="margin-top:10px">
+      <div class="fpl-card-head">
+        <strong>ARINC 633-3 FlightPlan &amp; WeightAndBalance XML (Bidirectional OCC Schema)</strong>
+        <button type="button" class="btn btn-secondary btn-copy-block" data-copy="arinc633">复制 ARINC 633 XML</button>
+      </div>
+      <pre class="ofp-raw-pre fpl-pre" style="max-height:220px">${esc(ofp.arinc633_xml || "N/A")}</pre>
+    </div>
   `;
 
   dom.ofpModalBody.querySelectorAll<HTMLButtonElement>(".btn-copy-block").forEach((btn) => {
     btn.addEventListener("click", () => {
       const k = btn.dataset.copy;
-      const txt = k === "fpl" ? ofp.icao_fpl : k === "aftn" ? ofp.aftn_message : ofp.acars_uplink;
+      const txt =
+        k === "fpl"
+          ? ofp.icao_fpl
+          : k === "aftn"
+          ? ofp.aftn_message
+          : k === "arinc633"
+          ? ofp.arinc633_xml
+          : ofp.acars_uplink;
       if (txt) {
         navigator.clipboard?.writeText(txt).then(() => toast(`已复制 ${k?.toUpperCase()} 报文`, "success"));
       }
@@ -313,7 +330,7 @@ function renderProvenanceView(ofp: OFPReleaseUI): void {
       <div style="font-size:11px;color:var(--ink-3);padding:4px 0">加载熔断与限流遥测中...</div>
     </div>
     <div class="prov-attrib">
-      Data Attribution: METAR/TAF &amp; International SIGMETs from NOAA/NWS Aviation Weather Center (Public Domain); 9-Level 4D GFS pressure-level winds, shear &amp; tropopause via Open-Meteo.com (CC BY 4.0 — commercial/WAFS endpoint configurable via AEROFLOW_OPEN_METEO_URL); Aerodrome, runway &amp; navaid geometry from OurAirports (Public Domain) and ARINC 424 CIFP import. Reference engineering data only — not certified for operational air navigation or legal dispatch release.
+      Data Attribution: METAR/TAF &amp; SIGMETs from NOAA/NWS Aviation Weather Center (Public Domain); WAFS GRIB2 (0.25° statutory adapter) &amp; PCHIP 9-Level 4D GFS advisory fallback via Open-Meteo.com; Aerodrome/navaid geometry from OurAirports &amp; ARINC 424-20 CIFP. Performance uses BADA 4.x TEM or attached OEM SCAP packages; engineering reference unless paired with certified operator OEM SCAP &amp; statutory WAFS/AIS feeds.
     </div>
   `;
 
@@ -321,9 +338,13 @@ function renderProvenanceView(ofp: OFPReleaseUI): void {
     .then((resp) => {
       const box = document.getElementById("resilience-box");
       if (!box) return;
-      const providers = Object.values(resp.providers || {});
+      const rawMap = resp.providers || {};
+      const coord = (rawMap as Record<string, unknown>)["_coordination"] as { backend?: string } | undefined;
+      const providers = Object.entries(rawMap)
+        .filter(([k]) => !k.startsWith("_"))
+        .map(([, v]) => v);
       box.innerHTML = `
-        <div class="insp-card-head">External Provider Resilience (Singleflight · Circuit Breaker · Token Bucket)</div>
+        <div class="insp-card-head">External Provider Resilience (Coordinator: ${esc(coord?.backend || "local_memory")})</div>
         <table class="prov-table">
           <thead>
             <tr><th>PROVIDER</th><th>CIRCUIT</th><th>CALLS</th><th>FAILURES</th><th>COALESCED</th><th>REJECTED</th><th>TOKENS</th></tr>

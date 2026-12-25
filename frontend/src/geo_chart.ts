@@ -459,7 +459,7 @@ export function mountInteractive2DChart(container: HTMLElement, ofp: OFPReleaseU
         <div class="geo-tooltip" hidden></div>
       </div>
       <div class="geo-legend">
-        <span><i class="swatch" style="background:#38bdf8"></i>ATS 4D MCT Route &amp; Wind Barbs</span>
+        <span><i class="swatch" style="background:#38bdf8"></i>ATS 4D A* Route &amp; Wind Barbs</span>
         <span><i class="swatch" style="background:#fb923c"></i>Alternate Vector &amp; 200NM Ring</span>
         <span><i class="swatch" style="background:#f59e0b"></i>ETP &amp; ETOPS Coverage Circle</span>
         <span><i class="swatch" style="background:#fbbf24"></i>4D NOAA SIGMET</span>

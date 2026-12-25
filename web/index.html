@@ -23,7 +23,7 @@
             </svg>
           </span>
           <h1 class="brand-name">AeroFlow</h1>
-          <span class="brand-ver" id="brand-ver">v3.0</span>
+          <span class="brand-ver" id="brand-ver">v4.0</span>
         </div>
 
         <span class="sep-v"></span>
@@ -37,7 +37,7 @@
           <span>执行</span>
         </button>
         <button id="btn-force-run" class="btn btn-secondary" title="清空缓存并全量重算">全量</button>
-        <button id="btn-refresh-live" class="btn btn-secondary" title="强制刷新 NOAA METAR/TAF/SIGMET 与 9 层 4D GFS 实况并重算">刷新实况</button>
+        <button id="btn-refresh-live" class="btn btn-secondary" title="强制刷新 NOAA METAR/TAF/SIGMET 与高空风温实况并重算">刷新实况</button>
         <label class="toggle-inline" title="参数变更时自动触发增量重算">
           <input type="checkbox" id="chk-auto-run" />
           <span>自动</span>
@@ -45,10 +45,10 @@
 
         <span class="sep-v"></span>
 
-        <button id="btn-open-ofp" class="btn btn-secondary" title="打开 OFP、2D 航图、纵剖面、ICAO FPL 与数据审计视图">
+        <button id="btn-open-ofp" class="btn btn-secondary" title="打开 OFP、2D 航图、纵剖面、ICAO FPL / ARINC 633 与数据审计视图">
           <span>OFP / 航图</span>
         </button>
-        <button id="btn-open-releases" class="btn btn-secondary" title="打开持久化版本归档、Ed25519 PKI 双签与 Flight Following 监控">
+        <button id="btn-open-releases" class="btn btn-secondary" title="打开版本归档、X.509 PKI 双签、OCC 事件总线与 Flight Following 监控">
           <span>归档 / 双签</span>
         </button>
       </div>
@@ -144,7 +144,7 @@
       </div>
     </div>
 
-    <!-- Full-Width Operational Flight Plan, 2D Geo Map, Vertical Profile, ICAO FPL & Audit Drawer -->
+    <!-- Full-Width Operational Flight Plan, 2D Geo Map, Vertical Profile, ICAO FPL / ARINC 633 & Audit Drawer -->
     <div id="ofp-backdrop" class="modal-backdrop" hidden>
       <div class="ofp-modal" role="dialog" aria-label="OFP 放行单与 2D 航图审计视图">
         <div class="ofp-modal-head">
@@ -156,11 +156,11 @@
             <div class="ofp-view-tabs">
               <button class="ofp-tab is-active" data-view="structured">纵剖面 &amp; NAVLOG</button>
               <button class="ofp-tab" data-view="geomap">2D 航图</button>
-              <button class="ofp-tab" data-view="fpl">ICAO FPL</button>
+              <button class="ofp-tab" data-view="fpl">FPL / ARINC 633</button>
               <button class="ofp-tab" data-view="provenance">溯源审计</button>
               <button class="ofp-tab" data-view="raw">标准 OFP</button>
             </div>
-            <button id="btn-save-release" class="btn btn-primary" title="将当前版本持久化写入 SQLite WAL 以供 Ed25519 双签">归档放行单</button>
+            <button id="btn-save-release" class="btn btn-primary" title="将当前版本持久化归档以供 X.509 PKI 双签与 OCC 闭环">归档放行单</button>
             <button id="btn-copy-ofp" class="btn btn-secondary">复制</button>
             <button id="btn-export-ofp" class="btn btn-secondary">导出</button>
             <button id="btn-close-ofp" class="btn btn-ghost" aria-label="关闭">关闭</button>
@@ -170,17 +170,17 @@
       </div>
     </div>
 
-    <!-- Persistent Versioned Releases, Ed25519 PKI Dual Sign-Off & Flight Following Modal -->
+    <!-- Persistent Versioned Releases, X.509 PKI + RFC 3161 Dual Sign-Off & OCC Event Bus Modal -->
     <div id="releases-backdrop" class="modal-backdrop" hidden>
-      <div class="ofp-modal" role="dialog" aria-label="放行版本归档、Ed25519 PKI 双签与航班监控">
+      <div class="ofp-modal" role="dialog" aria-label="放行版本归档、X.509 PKI 双签与 OCC 闭环">
         <div class="ofp-modal-head">
           <div class="ofp-modal-title-group">
-            <span class="verdict-chip GO">Ed25519 PKI</span>
-            <h2>版本归档、PKI 双签与 Flight Following</h2>
+            <span class="verdict-chip GO">X.509 PKI</span>
+            <h2>版本归档、X.509/RFC 3161 双签与 OCC 监控</h2>
           </div>
           <div class="ofp-modal-actions">
             <div class="ofp-view-tabs">
-              <button class="ofp-tab rel-tab is-active" data-rel-tab="releases">归档 · 双签 · 监控</button>
+              <button class="ofp-tab rel-tab is-active" data-rel-tab="releases">归档 · 双签 · OCC</button>
               <button class="ofp-tab rel-tab" data-rel-tab="audit">全局审计日志</button>
             </div>
             <button id="btn-refresh-releases" class="btn btn-secondary">刷新</button>
