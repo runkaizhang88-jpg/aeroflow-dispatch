@@ -15,6 +15,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from aeroflow.config import AppSettings, RBACUser
 from aeroflow.observability import METRICS
+from aeroflow.security.oidc import OIDCVerifier
 from aeroflow.security.pki import verify_session_token
 from aeroflow.storage.db import DispatchStore
 
@@ -51,15 +52,20 @@ def build_principal_resolver(
     settings: AppSettings,
     store: Optional[DispatchStore] = None,
 ) -> Callable[..., Principal]:
-    """Resolve authenticated RBAC Principal from either signed expiring session token or static API key."""
+    """Resolve authenticated RBAC Principal from OIDC/JWKS JWT, local expiring session JWT, or static API key."""
     principals = settings.effective_users
     session_secret = settings.effective_session_secret
+    oidc_verifier = OIDCVerifier(
+        issuer=settings.oidc_issuer,
+        audience=settings.oidc_audience,
+        jwks_json=settings.oidc_jwks_json,
+    )
 
     def resolve_principal(
         authorization: Optional[str] = Header(default=None),
         x_api_key: Optional[str] = Header(default=None),
     ) -> Principal:
-        if not settings.auth_required:
+        if not settings.auth_required and not (oidc_verifier.enabled and authorization):
             return DEV_PRINCIPAL
 
         candidate = ""
@@ -71,11 +77,33 @@ def build_principal_resolver(
         if not candidate:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Authentication required: supply valid Bearer session token or X-API-Key.",
+                detail="Authentication required: supply valid OIDC/Bearer JWT or X-API-Key.",
                 headers={"WWW-Authenticate": "Bearer"},
             )
 
-        # 1. Try expiring signed session token (JWT-compact) first
+        # 1. Try asymmetric OIDC / JWKS JWT (RS256 / ES256 / EdDSA) first when enabled
+        if candidate.count(".") == 2 and oidc_verifier.enabled:
+            oidc_claims = oidc_verifier.verify_jwt(candidate)
+            if oidc_claims is not None:
+                jti = str(oidc_claims.get("jti", ""))
+                if store is not None and jti and store.is_token_revoked(jti):
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="OIDC token has been revoked.",
+                        headers={"WWW-Authenticate": "Bearer"},
+                    )
+                role = str(oidc_claims.get("role") or oidc_claims.get("aeroflow_role") or "VIEWER").upper()
+                return Principal(
+                    user_id=str(oidc_claims.get("sub", "oidc_user")),
+                    name=str(oidc_claims.get("name") or oidc_claims.get("preferred_username") or "OIDC Principal"),
+                    role=role,
+                    license_no=str(oidc_claims.get("lic") or oidc_claims.get("license_no") or "OIDC-LIC"),
+                    airline_id=str(oidc_claims.get("tid") or oidc_claims.get("airline_id") or "DEFAULT").upper(),
+                    jti=jti or None,
+                    token_exp=int(oidc_claims.get("exp", 0)) or None,
+                )
+
+        # 2. Try expiring signed local session token (HS256 JWT-compact)
         if candidate.count(".") == 2:
             claims = verify_session_token(candidate, session_secret)
             if claims is not None:
@@ -96,7 +124,7 @@ def build_principal_resolver(
                     token_exp=int(claims.get("exp", 0)) or None,
                 )
 
-        # 2. Fall back to constant-time API key match
+        # 3. Fall back to constant-time API key match
         user = _match_user(candidate, principals)
         if user is None:
             raise HTTPException(

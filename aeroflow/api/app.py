@@ -30,10 +30,11 @@ from aeroflow.data_store import get_registry_versions, load_airports_with_meta, 
 from aeroflow.engine.layout import compute_layered_layout
 from aeroflow.engine.registry import NodeRegistry
 from aeroflow.engine.runner import DAGExecutionEngine, GraphValidationError
+from aeroflow.occ.arinc633 import export_arinc633_xml, parse_arinc633_xml
 from aeroflow.observability import METRICS
 from aeroflow.physics.arinc424 import parse_arinc424_records
 from aeroflow.physics.icao_fpl import generate_icao_fpl
-from aeroflow.security.pki import issue_session_token, verify_password
+from aeroflow.security.pki import get_hsm_provider_status, issue_session_token, verify_password
 from aeroflow.storage.db import DispatchStore, SignoffError, set_default_store
 
 logger = logging.getLogger("aeroflow.api")
@@ -107,13 +108,58 @@ class FlightFollowingPayload(BaseModel):
     notes: str = ""
 
 
+class DCSLMCPayload(BaseModel):
+    release_id: str
+    pax_delta: int = 0
+    cargo_delta_kg: float = 0.0
+    baggage_delta_kg: float = 0.0
+    lmc_threshold_kg: float = 500.0
+    reason: str = "DCS Gate LMC"
+
+
+class MEWorkOrderPayload(BaseModel):
+    aircraft_reg: str
+    mel_code: str
+    item_type: str = "MEL"
+    category: str = "C"
+    status: str = "OPEN"
+    description: str = ""
+    due_days: int = 10
+
+
+class ACARSOOOIPayload(BaseModel):
+    release_id: str
+    event: str  # OUT | OFF | ON | IN
+    event_utc: Optional[str] = None
+    fob_kg: Optional[int] = None
+
+
+class ADSBPositionPayload(BaseModel):
+    release_id: str
+    lat: float
+    lon: float
+    actual_fl: int
+    groundspeed_kt: int = 450
+    actual_efob_kg: int
+    eta_delta_min: int = 0
+
+
+class Arinc633ImportPayload(BaseModel):
+    xml_content: str
+
+
+class RevokeCertPayload(BaseModel):
+    signer_key_id: str
+    reason: str = "key_compromise"
+
+
 def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
     cfg = settings or load_settings()
     warnings = cfg.validate()
     for w in warnings:
         logger.warning("SECURITY POSTURE: %s", w)
 
-    store = DispatchStore(cfg.db_path, pki_dir=cfg.pki_dir)
+    store = DispatchStore(cfg.db_path, pki_dir=cfg.pki_dir, database_url=cfg.database_url)
     set_default_store(store)
 
     registry = NodeRegistry(PROJECT_ROOT, frozen=cfg.is_production)
@@ -156,10 +202,12 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
             "env": cfg.env,
             "auth_required": cfg.auth_required,
             "rbac_enabled": len(cfg.effective_users) > 0,
+            "oidc_enabled": bool(cfg.oidc_issuer or cfg.oidc_jwks_json),
             "allow_live_fetch": cfg.allow_live_fetch,
             "hot_reload_permitted": cfg.hot_reload_permitted,
             "node_count": len(registry.schemas()["nodes"]),
             "storage_engine": cfg.storage_engine_label,
+            "backend": store.backend_info(),
             "schema_migrations": store.schema_versions(),
             "kernel_sha256": registry.get_code_manifest()["kernel_sha256"],
         }
@@ -525,6 +573,119 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
             return {"ok": True, "release": updated}
         except SignoffError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # ---------------- v4.0 ARINC 633-3 XML, X.509 PKI CA/CRL & OCC Event Bus ----------------
+
+    @application.get("/api/releases/{release_id}/arinc633")
+    def get_release_arinc633(release_id: str, principal: Principal = any_auth) -> Response:
+        rec = store.get_release(release_id, airline_id=principal.airline_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail=f"Release not found: {release_id}")
+        xml_str = export_arinc633_xml(rec["ofp_release"], rec)
+        return Response(content=xml_str, media_type="application/xml; charset=utf-8")
+
+    @application.post("/api/occ/arinc633/import")
+    def import_arinc633(req: Arinc633ImportPayload, principal: Principal = ops_auth) -> Dict[str, Any]:
+        try:
+            parsed = parse_arinc633_xml(req.xml_content)
+            return {"ok": True, "arinc633": parsed}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid ARINC 633 XML: {exc}") from exc
+
+    @application.get("/api/pki/ca-bundle")
+    def pki_ca_bundle(principal: Principal = any_auth) -> Dict[str, Any]:
+        return {
+            "root_ca_cert_pem": store.pki.root_ca_pem,
+            "issuing_ca_cert_pem": store.pki.issuing_ca_pem,
+            "tsa_cert_pem": store.pki.tsa_cert_pem,
+            "crl_pem": store.pki.get_crl_pem(),
+            "attestation": get_hsm_provider_status(),
+        }
+
+    @application.post("/api/pki/revoke-cert")
+    def pki_revoke_cert(req: RevokeCertPayload, principal: Principal = chief_auth) -> Dict[str, Any]:
+        res = store.pki.revoke_signer_certificate(req.signer_key_id, reason=req.reason)
+        store.log_audit_event(
+            event_type="PKI_CERT_REVOKED",
+            actor_id=principal.user_id,
+            actor_role=principal.role,
+            resource_id=res["serial_hex"],
+            airline_id=principal.airline_id,
+            summary=f"Revoked X.509 certificate for {req.signer_key_id} (serial {res['serial_hex'][:10]}): {req.reason}",
+            metadata=res,
+        )
+        return {"ok": True, **res}
+
+    @application.post("/api/occ/dcs/lmc")
+    def occ_dcs_lmc(req: DCSLMCPayload, principal: Principal = ops_auth) -> Dict[str, Any]:
+        try:
+            res = store.apply_dcs_lmc(
+                release_id=req.release_id,
+                actor_id=principal.user_id,
+                pax_delta=req.pax_delta,
+                cargo_delta_kg=req.cargo_delta_kg,
+                baggage_delta_kg=req.baggage_delta_kg,
+                lmc_threshold_kg=req.lmc_threshold_kg,
+                reason=req.reason,
+                airline_id=principal.airline_id,
+            )
+            return {"ok": True, **res}
+        except SignoffError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @application.post("/api/occ/me/work-orders")
+    def occ_me_work_order(req: MEWorkOrderPayload, principal: Principal = ops_auth) -> Dict[str, Any]:
+        res = store.upsert_me_work_order(
+            aircraft_reg=req.aircraft_reg,
+            mel_code=req.mel_code,
+            item_type=req.item_type,
+            category=req.category,
+            status=req.status,
+            description=req.description,
+            due_days=req.due_days,
+            airline_id=principal.airline_id,
+            actor_id=principal.user_id,
+        )
+        return {"ok": True, "work_order": res}
+
+    @application.get("/api/occ/me/work-orders")
+    def list_occ_me_work_orders(aircraft_reg: Optional[str] = None, principal: Principal = any_auth) -> Dict[str, Any]:
+        return {"work_orders": store.list_me_work_orders(aircraft_reg=aircraft_reg, airline_id=principal.airline_id)}
+
+    @application.post("/api/occ/telemetry/oooi")
+    def occ_acars_oooi(req: ACARSOOOIPayload, principal: Principal = ops_auth) -> Dict[str, Any]:
+        try:
+            res = store.ingest_acars_oooi(
+                release_id=req.release_id,
+                event=req.event,
+                event_utc=req.event_utc,
+                fob_kg=req.fob_kg,
+                airline_id=principal.airline_id,
+            )
+            return {"ok": True, **res}
+        except SignoffError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @application.post("/api/occ/telemetry/adsb")
+    def occ_adsb_position(req: ADSBPositionPayload, principal: Principal = ops_auth) -> Dict[str, Any]:
+        try:
+            res = store.ingest_adsb_position(
+                release_id=req.release_id,
+                lat=req.lat,
+                lon=req.lon,
+                actual_fl=req.actual_fl,
+                groundspeed_kt=req.groundspeed_kt,
+                actual_efob_kg=req.actual_efob_kg,
+                eta_delta_min=req.eta_delta_min,
+                airline_id=principal.airline_id,
+            )
+            return {"ok": True, **res}
+        except SignoffError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @application.get("/api/occ/events")
+    def occ_events(release_id: Optional[str] = None, limit: int = 60, principal: Principal = any_auth) -> Dict[str, Any]:
+        return {"events": store.list_occ_events(release_id=release_id, airline_id=principal.airline_id, limit=min(limit, 200))}
 
     @application.get("/api/audit/events")
     def audit_events(limit: int = 80, principal: Principal = any_auth) -> Dict[str, Any]:

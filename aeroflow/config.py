@@ -93,9 +93,15 @@ class AppSettings:
     session_secret: str = ""
     session_ttl_sec: int = 3600
     oidc_issuer: str = ""
+    oidc_audience: str = ""
+    oidc_jwks_json: str = ""
+    users_file: str = ""  # Mounted Kubernetes Secret / Vault JSON file (avoids plaintext .env AEROFLOW_USERS_JSON)
+    rfc3161_tsa_url: str = ""
+    hsm_provider: str = "LOCAL_SOFTWARE_VAULT"
+    wafs_grib2_path: str = ""
     data_dir: str = field(default_factory=lambda: str(PROJECT_ROOT / "var"))
-    database_url: str = ""  # Optional PostgreSQL DSN; defaults to SQLite WAL under data_dir
-    redis_url: str = ""  # Optional distributed resilience/rate-limit store URL
+    database_url: str = ""  # PostgreSQL DSN (postgresql://...) or default SQLite WAL
+    redis_url: str = ""  # Distributed Redis URL (redis://...) for cache/lock/rate-limit
     allow_live_fetch: bool = True
     allow_hot_reload: bool = False  # Strictly blocked in production for deterministic reproducibility
     live_cache_ttl_sec: int = 300
@@ -211,7 +217,11 @@ def load_settings() -> AppSettings:
     default_origins = [f"http://127.0.0.1:{port}", f"http://localhost:{port}"]
     cors_origins = _parse_csv(os.environ.get("AEROFLOW_CORS_ORIGINS"), default_origins)
     api_key = os.environ.get("AEROFLOW_API_KEY", "").strip()
-    users = _parse_users(os.environ.get("AEROFLOW_USERS_JSON"), api_key)
+    users_file = os.environ.get("AEROFLOW_USERS_FILE", "").strip()
+    raw_users_json = os.environ.get("AEROFLOW_USERS_JSON")
+    if users_file and Path(users_file).is_file():
+        raw_users_json = Path(users_file).read_text(encoding="utf-8")
+    users = _parse_users(raw_users_json, api_key)
     session_secret = os.environ.get("AEROFLOW_SESSION_SECRET", "").strip()
     if not session_secret and env != "production":
         session_secret = secrets.token_hex(24)
@@ -227,6 +237,12 @@ def load_settings() -> AppSettings:
         session_secret=session_secret,
         session_ttl_sec=int(os.environ.get("AEROFLOW_SESSION_TTL_SEC", "3600")),
         oidc_issuer=os.environ.get("AEROFLOW_OIDC_ISSUER", "").strip(),
+        oidc_audience=os.environ.get("AEROFLOW_OIDC_AUDIENCE", "").strip(),
+        oidc_jwks_json=os.environ.get("AEROFLOW_OIDC_JWKS_JSON", "").strip(),
+        users_file=users_file,
+        rfc3161_tsa_url=os.environ.get("AEROFLOW_RFC3161_TSA_URL", "").strip(),
+        hsm_provider=os.environ.get("AEROFLOW_HSM_PROVIDER", "LOCAL_SOFTWARE_VAULT").strip().upper(),
+        wafs_grib2_path=os.environ.get("AEROFLOW_WAFS_GRIB2_PATH", "").strip(),
         data_dir=os.environ.get("AEROFLOW_DATA_DIR", str(PROJECT_ROOT / "var")).strip(),
         database_url=os.environ.get("AEROFLOW_DATABASE_URL", "").strip(),
         redis_url=os.environ.get("AEROFLOW_REDIS_URL", "").strip(),

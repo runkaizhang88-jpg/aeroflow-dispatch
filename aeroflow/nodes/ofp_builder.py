@@ -161,12 +161,17 @@ class OFPBuilderNode(DispatchNode):
             "altn2": task.get("altn2"),
             "aircraft_code": ac["code"],
             "registration": ac["registration"],
+            "perf_model_source": (rwy_perf or {}).get("perf_model_source", "BADA4_TEM"),
+            "acr_pcr": (rwy_perf or {}).get("acr_pcr"),
             "manifest_hash": wb["manifest_hash"],
             "wind_source": route["wind_source"],
+            "routing_algorithm": route.get("routing_algorithm", "4D_TIME_DEPENDENT_ASTAR"),
             "routing_mode": route.get("routing_mode"),
             "airway_spec": route.get("airway_spec"),
+            "airway_string": route.get("airway_spec"),
             "sid": route.get("sid"),
             "star": route.get("star"),
+            "approach": route.get("approach"),
             "pbn_spec": task.get("pbn_spec", "RNAV1"),
             "pbn_specs": ac["effective"].get("pbn_specs", ["RNAV5", "RNAV1", "RNP1"]),
             "rvsm_capable": ac["effective"].get("rvsm_capable", True),
@@ -176,11 +181,14 @@ class OFPBuilderNode(DispatchNode):
             "metric_to_imperial_transition": route.get("metric_to_imperial_transition", False),
             "overflight_fee_usd": route.get("overflight_fee_usd", 0.0),
             "firs_crossed": route.get("firs_crossed", []),
+            "atfm_delay_min": route.get("atfm_delay_min", 0),
+            "atfm_sector_alerts": route.get("atfm_sector_alerts", []),
             "avoidance_applied": route.get("avoidance_applied", False),
             "airac": airac,
             "cost_index": task["cost_index"],
             "cruise_mach": route["cruise_mach"],
             "cruise_tas_kt": route["cruise_tas_kt"],
+            "cruise_fl": route["effective_fl"],
             "effective_fl": route["effective_fl"],
             "step_climb": step,
             "etp": etp,
@@ -189,34 +197,54 @@ class OFPBuilderNode(DispatchNode):
             "restricted_for_map": route.get("restricted_for_map", []),
             "rwy_perf": rwy_perf,
             "redispatch_enabled": fuel.get("redispatch_enabled", False),
+            "redispatch_dp": fuel.get("redispatch_dp"),
             "redispatch_saved_kg": fuel.get("redispatch_saved_kg", 0),
             "tankering": fuel.get("tankering"),
             "eet_min": route["eet_min"],
             "endurance_min": fuel["endurance_min"],
             "route_dist_nm": route["route_dist_nm"],
-            "block_fuel_kg": fuel["block_fuel_kg"],
+            "taxi_fuel_kg": fuel["taxi_kg"],
             "trip_fuel_kg": fuel["trip_kg"],
+            "contingency_fuel_kg": fuel["contingency_kg"],
+            "alternate_fuel_kg": fuel["alternate_kg"],
+            "final_reserve_kg": fuel["final_reserve_kg"],
+            "extra_fuel_kg": fuel["extra_kg"],
+            "takeoff_fuel_kg": fuel["takeoff_fuel_kg"],
+            "block_fuel_kg": fuel["block_fuel_kg"],
+            "fuel_temp_c": fuel.get("fuel_temp_c", 15.0),
+            "fuel_density_kg_l": fuel.get("fuel_density_kg_l", 0.804),
+            "block_fuel_volume_l": fuel.get("block_fuel_volume_l", 0),
+            "max_tank_volume_l": fuel.get("max_tank_volume_l", 0),
+            "volume_limited": fuel.get("volume_limited", False),
+            "payload_kg": wb["payload_kg"],
             "zfw_kg": wb["zfw_kg"],
             "tow_kg": wb["tow_kg"],
             "lw_kg": wb["lw_kg"],
             "total_pax": wb["total_pax"],
             "underload_kg": wb["underload_kg"],
+            "zfw_mac": wb["zfw_mac"],
             "tow_mac": wb["tow_mac"],
             "mid_cruise_mac": wb.get("mid_cruise_mac", wb["tow_mac"]),
+            "lw_mac": wb["lw_mac"],
+            "trim_tank_equipped": wb.get("trim_tank_equipped", False),
+            "trim_tank_max_transfer_kg": wb.get("trim_tank_max_transfer_kg", 0),
             "stab_trim_units": wb["stab_trim_units"],
             "coupled_convergence": wb.get("coupled_convergence"),
             "active_mels": [m["id"] for m in ac["active_mels"]],
             "checks": comp["checks"],
             "navlog": navlog_enriched,
-            "ofp_text": ofp_text,
+            "ofp_text": ofp_text.replace("DISPATCH RELEASE v3.0", "DISPATCH RELEASE v4.0"),
         }
 
-        # Compile ICAO Doc 4444 Flight Plan (Items 3-19) & AFTN / ACARS uplink
+        # Compile ICAO Doc 4444 Flight Plan (Items 3-19), AFTN / ACARS uplink & ARINC 633-3 XML
+        from aeroflow.occ.arinc633 import export_arinc633_xml
+
         fpl_bundle = generate_icao_fpl(ofp_obj)
         ofp_obj["icao_fpl"] = fpl_bundle["icao_fpl"]
         ofp_obj["aftn_message"] = fpl_bundle["aftn_message"]
         ofp_obj["acars_uplink"] = fpl_bundle["acars_uplink"]
         ofp_obj["fpl_items"] = fpl_bundle["items"]
+        ofp_obj["arinc633_xml"] = export_arinc633_xml(ofp_obj)
 
         return {
             "ofp_release": ofp_obj,
@@ -227,5 +255,5 @@ class OFPBuilderNode(DispatchNode):
                 {"k": "EFOB DEST", "v": f"{navlog_enriched[-1]['efob_kg']} kg"},
             ],
             "_ui": ofp_obj,
-            "_summary": f"{task['flight_no']} [{comp['decision']}] · BLOCK {fuel['block_fuel_kg']}kg · EET {eh:02d}:{em:02d} · FPL/ACARS READY",
+            "_summary": f"{task['flight_no']} [{comp['decision']}] · BLOCK {fuel['block_fuel_kg']}kg · EET {eh:02d}:{em:02d} · ARINC 633 / FPL READY",
         }

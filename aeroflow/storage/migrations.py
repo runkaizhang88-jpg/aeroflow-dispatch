@@ -1,27 +1,33 @@
 """
-Versioned forward schema migration runner for AeroFlow Dispatch persistence layer.
+Dual-Dialect Versioned Forward Schema Migration Runner (SQLite & PostgreSQL) (v4.0).
 
 Provides Alembic-style tracked migrations (`schema_migrations` table) ensuring safe,
-idempotent upgrades across v1/v2/v3 databases without manual table drops.
+idempotent upgrades across v1/v2/v3/v4 databases without manual table drops.
 """
 
 from __future__ import annotations
 
-import sqlite3
 from datetime import datetime, timezone
-from typing import Callable, List, Tuple
+from typing import Any, Callable, List, Tuple
 
 
 def _utc_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _col_exists(conn: sqlite3.Connection, table: str, column: str) -> bool:
+def _col_exists(conn: Any, table: str, column: str) -> bool:
+    dialect = getattr(conn, "dialect", "sqlite")
+    if dialect == "postgresql":
+        row = conn.execute(
+            "SELECT 1 FROM information_schema.columns WHERE table_name = ? AND column_name = ?",
+            (table, column),
+        ).fetchone()
+        return row is not None
     rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
     return any(r[1] == column for r in rows)
 
 
-def _m001_initial(conn: sqlite3.Connection) -> None:
+def _m001_initial(conn: Any) -> None:
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS releases (
@@ -81,8 +87,7 @@ def _m001_initial(conn: sqlite3.Connection) -> None:
     )
 
 
-def _m002_pki_overrides_and_tenants(conn: sqlite3.Connection) -> None:
-    # Multi-tenant isolation, release expiration (EOBT delay auto-expiry), and frozen code manifest
+def _m002_pki_overrides_and_tenants(conn: Any) -> None:
     if not _col_exists(conn, "releases", "airline_id"):
         conn.execute("ALTER TABLE releases ADD COLUMN airline_id TEXT NOT NULL DEFAULT 'DEFAULT'")
     if not _col_exists(conn, "releases", "valid_until_utc"):
@@ -90,7 +95,6 @@ def _m002_pki_overrides_and_tenants(conn: sqlite3.Connection) -> None:
     if not _col_exists(conn, "releases", "code_manifest_json"):
         conn.execute("ALTER TABLE releases ADD COLUMN code_manifest_json TEXT NOT NULL DEFAULT '{}'")
 
-    # Asymmetric Ed25519 PKI signature columns on signoffs
     if not _col_exists(conn, "signoffs", "signature_ed25519_b64"):
         conn.execute("ALTER TABLE signoffs ADD COLUMN signature_ed25519_b64 TEXT NOT NULL DEFAULT ''")
     if not _col_exists(conn, "signoffs", "public_key_pem"):
@@ -105,7 +109,6 @@ def _m002_pki_overrides_and_tenants(conn: sqlite3.Connection) -> None:
     if not _col_exists(conn, "audit_events", "airline_id"):
         conn.execute("ALTER TABLE audit_events ADD COLUMN airline_id TEXT NOT NULL DEFAULT 'DEFAULT'")
 
-    # Chief Dispatcher Audited Override Table (cryptographically signed, non-safety-limit checks only)
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS release_overrides (
@@ -129,7 +132,7 @@ def _m002_pki_overrides_and_tenants(conn: sqlite3.Connection) -> None:
     )
 
 
-def _m003_flight_following_and_revocations(conn: sqlite3.Connection) -> None:
+def _m003_flight_following_and_revocations(conn: Any) -> None:
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS flight_following_reports (
@@ -159,14 +162,70 @@ def _m003_flight_following_and_revocations(conn: sqlite3.Connection) -> None:
     )
 
 
-MIGRATIONS: List[Tuple[str, str, Callable[[sqlite3.Connection], None]]] = [
+def _m004_x509_occ_and_amendments(conn: Any) -> None:
+    # X.509 certificate chain & RFC 3161 TSA columns on signoffs & overrides
+    for tbl in ("signoffs", "release_overrides"):
+        if not _col_exists(conn, tbl, "signer_cert_pem"):
+            conn.execute(f"ALTER TABLE {tbl} ADD COLUMN signer_cert_pem TEXT NOT NULL DEFAULT ''")
+        if not _col_exists(conn, tbl, "cert_serial_hex"):
+            conn.execute(f"ALTER TABLE {tbl} ADD COLUMN cert_serial_hex TEXT NOT NULL DEFAULT ''")
+        if not _col_exists(conn, tbl, "rfc3161_token_b64"):
+            conn.execute(f"ALTER TABLE {tbl} ADD COLUMN rfc3161_token_b64 TEXT NOT NULL DEFAULT ''")
+        if not _col_exists(conn, tbl, "tsa_mode"):
+            conn.execute(f"ALTER TABLE {tbl} ADD COLUMN tsa_mode TEXT NOT NULL DEFAULT 'INTERNAL_X509_TSA'")
+        if not _col_exists(conn, tbl, "attestation_level"):
+            conn.execute(f"ALTER TABLE {tbl} ADD COLUMN attestation_level TEXT NOT NULL DEFAULT 'SOFTWARE_X509_CA_DEV'")
+
+    # Amended Release lineage & operational flight lifecycle columns on releases
+    if not _col_exists(conn, "releases", "parent_release_id"):
+        conn.execute("ALTER TABLE releases ADD COLUMN parent_release_id TEXT")
+    if not _col_exists(conn, "releases", "amendment_seq"):
+        conn.execute("ALTER TABLE releases ADD COLUMN amendment_seq INTEGER NOT NULL DEFAULT 0")
+    if not _col_exists(conn, "releases", "lifecycle_state"):
+        conn.execute("ALTER TABLE releases ADD COLUMN lifecycle_state TEXT NOT NULL DEFAULT 'PLANNED'")
+    if not _col_exists(conn, "releases", "aircraft_reg"):
+        conn.execute("ALTER TABLE releases ADD COLUMN aircraft_reg TEXT NOT NULL DEFAULT ''")
+
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS occ_work_orders (
+            wo_id TEXT PRIMARY KEY,
+            airline_id TEXT NOT NULL DEFAULT 'DEFAULT',
+            aircraft_reg TEXT NOT NULL,
+            mel_code TEXT NOT NULL,
+            item_type TEXT NOT NULL DEFAULT 'MEL',
+            category TEXT NOT NULL DEFAULT 'C',
+            status TEXT NOT NULL DEFAULT 'OPEN',
+            opened_at_utc TEXT NOT NULL,
+            due_at_utc TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_wo_tail ON occ_work_orders(airline_id, aircraft_reg, status);
+
+        CREATE TABLE IF NOT EXISTS occ_events (
+            event_id TEXT PRIMARY KEY,
+            airline_id TEXT NOT NULL DEFAULT 'DEFAULT',
+            release_id TEXT,
+            source_system TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            processed_result_json TEXT NOT NULL,
+            created_at_utc TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_occ_events_rel ON occ_events(release_id, created_at_utc DESC);
+        """
+    )
+
+
+MIGRATIONS: List[Tuple[str, str, Callable[[Any], None]]] = [
     ("001_initial_schema", "Initial releases, signoffs, dataset_snapshots, and audit_events tables", _m001_initial),
     ("002_pki_overrides_and_tenants", "Ed25519 PKI signatures, multi-tenant airline_id, release expiry, code manifest, and audited overrides", _m002_pki_overrides_and_tenants),
     ("003_flight_following_and_revocations", "In-flight monitoring / Flight Following reports and JWT token revocation ledger", _m003_flight_following_and_revocations),
+    ("004_x509_occ_and_amendments", "X.509 CA/CRL/OCSP & RFC 3161 TSA persistence, Amended Release lineage, M&E MEL/CDL work orders, and OCC event bus", _m004_x509_occ_and_amendments),
 ]
 
 
-def run_migrations(conn: sqlite3.Connection) -> List[str]:
+def run_migrations(conn: Any) -> List[str]:
     """Execute all unapplied forward migrations idempotently and return applied version IDs."""
     conn.execute(
         """

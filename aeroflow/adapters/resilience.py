@@ -230,4 +230,9 @@ ALL_GUARDS = {
 
 
 def get_resilience_telemetry() -> Dict[str, Any]:
-    return {k: g.snapshot() for k, g in ALL_GUARDS.items()}
+    from aeroflow.adapters.distributed_cache import DISTRIBUTED_COORDINATOR
+
+    data = {k: g.snapshot() for k, g in ALL_GUARDS.items()}
+    data["_coordination"] = DISTRIBUTED_COORDINATOR.snapshot()
+    return data
+
