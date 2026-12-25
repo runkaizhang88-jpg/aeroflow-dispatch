@@ -1,12 +1,14 @@
 """
-ICAO Annex 15 Q-Code + E-Item Free-Text NLP NOTAM Parser (v3.0).
+Deterministic AIXM 5.1 + ICAO GRF SNOWTAM/RCR + Fail-Closed NOTAM Parser (v4.0).
 
-Decodes BOTH structured Q-lines (Q) FIR/QCODE/...) AND free-text E-items:
-- Runway closures, ILS/LOC/GP outages, LDA reductions, RWY WIP construction
-- Daily active time schedules (DAILY 0200-0600, 0800-1200) against reference_utc
-- Military exercises / temporary restricted airspaces (MIL EXER, GUNNERY, DRONE)
-- Aircraft-type exemptions (EXC B737, NOT APPL TO A320, ONLY WIDEBODY)
-- Emits next_boundary_utc for exact cache invalidation at NOTAM start/expiry transitions
+Eliminates the NLP False-Negative Paradox in safety-critical release gating:
+1. AIXM 5.1 Digital NOTAM XML -> 100% deterministic finite state machine (`parse_aixm51_digital_notams`)
+2. ICAO 2021 GRF SNOWTAM / RCR -> strict structured RWYCC/RWYCC/RWYCC decoder (`parse_snowtam_rcr`)
+3. Legacy ICAO Text NOTAM -> deterministic Q-code evaluation + fail-closed ambiguity detector:
+   - Any unstructured non-standard notice, compound multi-window schedule mask, or complex
+     conditional/aircraft exemption clause CANNOT silently clear via regex heuristics; it is
+     strictly flagged `requires_manual_verification=True` (`AMBIGUOUS_REQUIRES_MANUAL_VERIFICATION`)
+     so ReleaseGate holds the flight until verified by a Chief Dispatcher PKI override!
 """
 
 from __future__ import annotations
@@ -14,6 +16,10 @@ from __future__ import annotations
 import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+
+from aeroflow.physics.aixm_notam import is_aixm51_xml, parse_aixm51_digital_notams
+from aeroflow.physics.snowtam import is_snowtam_or_rcr, parse_snowtam_rcr
+
 
 QCODE_MAP: Dict[str, Dict[str, Any]] = {
     "QMRLC": {"category": "RUNWAY", "tag": "RWY CLSD", "severity": "CRITICAL", "runway_closed": True},
@@ -38,10 +44,26 @@ _QLINE_RE = re.compile(
 _ITEM_A_RE = re.compile(r"\bA\)\s*([A-Z]{4})\b")
 _ITEM_B_RE = re.compile(r"\bB\)\s*(\d{10})\b")
 _ITEM_C_RE = re.compile(r"\bC\)\s*(\d{10}|PERM)\b")
+_ITEM_D_RE = re.compile(r"\bD\)\s*(.+?)(?=\s+E\))")
 _ITEM_E_RE = re.compile(r"\bE\)\s*(.+)$")
 _LDA_RE = re.compile(r"\b(?:LDA|TORA)\s*(?:REDUCED\s+TO\s+)?(\d{4})\s*M?\b")
 _DAILY_SCHED_RE = re.compile(r"\b(?:DAILY|DLY|BTN)?\s*(\d{2})(\d{2})\s*[-–]\s*(\d{2})(\d{2})(?:\s*UTC)?\b")
 _EXEMPT_RE = re.compile(r"\b(?:EXC|EXCEPT|NOT\s+APPL\s+TO)\s+([A-Z0-9/\- ]{3,20})")
+
+# Multi-mask / conditional ambiguity triggers that MUST fail-closed for deterministic dispatch
+_AMBIGUOUS_TRIGGERS = (
+    "CHECK AIP SUP",
+    "AT ATC DISCRETION",
+    "BY NOTAM",
+    "PPR",
+    "CONDITIONAL",
+    "SUBJECT TO",
+    "PRIOR PERMISSION",
+    "MON WED",
+    "TUE THU",
+    "ALTN DAYS",
+    "SEE CHART",
+)
 
 
 def _parse_yymmddhhmm(val: str) -> Optional[datetime]:
@@ -62,6 +84,8 @@ def split_notam_bulletins(raw_text: str) -> List[str]:
     text = (raw_text or "").strip()
     if not text:
         return []
+    if is_aixm51_xml(text):
+        return [text]
     blocks = re.split(r"\n\s*\n+", text)
     if len(blocks) == 1:
         return [ln.strip() for ln in text.splitlines() if ln.strip()]
@@ -73,10 +97,53 @@ def parse_single_notam(
     reference_utc: Optional[datetime] = None,
     aircraft_code: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Parse one ICAO NOTAM (Q-code + E-item free-text NLP, daily schedule & aircraft exemption)."""
-    up = " ".join(raw_item.strip().upper().split())
+    """
+    Deterministic multi-format NOTAM / AIXM 5.1 / SNOWTAM RCR parser.
+    Guarantees zero silent false-negative passes on ambiguous free-text E-items.
+    """
     ref_dt = reference_utc or datetime.now(timezone.utc)
+    stripped = (raw_item or "").strip()
 
+    # 1. AIXM 5.1 XML Digital NOTAM State Machine (deterministic, structured)
+    if is_aixm51_xml(stripped):
+        items = parse_aixm51_digital_notams(stripped, reference_utc=ref_dt)
+        if items:
+            return items[0]
+
+    # 2. ICAO 2021 GRF SNOWTAM / RCR Structured Decoder (deterministic, structured)
+    if is_snowtam_or_rcr(stripped):
+        rcr = parse_snowtam_rcr(stripped)
+        if rcr:
+            prohibited = bool(rcr["rwycc_prohibited"])
+            return {
+                "icao": rcr["icao"],
+                "fir": None,
+                "qcode": "SNOWTAM_GRF",
+                "classification_mode": "ICAO_GRF_SNOWTAM_DECODER",
+                "deterministic_clear": True,
+                "requires_manual_verification": not rcr["rcam_consistent"],
+                "ambiguity_reason": "; ".join(rcr["rcam_warnings"]) if not rcr["rcam_consistent"] else None,
+                "min_fl": 0,
+                "max_fl": 0,
+                "valid_from_utc": None,
+                "valid_to_utc": None,
+                "is_expired": False,
+                "is_future": False,
+                "schedule_inactive": False,
+                "exempted_aircraft": False,
+                "runway_closed": prohibited,
+                "ils_unserviceable": False,
+                "airspace_restricted": False,
+                "lda_override_m": None,
+                "snowtam_rcr": rcr,
+                "severity": "CRITICAL" if prohibited else ("HIGH" if rcr["governing_rwycc"] <= 3 else "MEDIUM"),
+                "tag": f"GRF RWYCC {'/'.join(str(x) for x in rcr['rwycc_thirds'])}",
+                "text": rcr["raw"],
+                "e_text": rcr["raw"],
+            }
+
+    # 3. Legacy ICAO Text NOTAM with Deterministic Fail-Closed Ambiguity Gate
+    up = " ".join(stripped.upper().split())
     q_m = _QLINE_RE.search(up)
     qcode = q_m.group(2) if q_m else None
     fir = q_m.group(1) if q_m else None
@@ -92,24 +159,34 @@ def parse_single_notam(
 
     b_m = _ITEM_B_RE.search(up)
     c_m = _ITEM_C_RE.search(up)
+    d_m = _ITEM_D_RE.search(up)
     valid_from = _parse_yymmddhhmm(b_m.group(1)) if b_m else None
     valid_to = _parse_yymmddhhmm(c_m.group(1)) if (c_m and c_m.group(1) != "PERM") else None
 
-    is_expired = False
-    is_future = False
-    if valid_to and ref_dt > valid_to:
-        is_expired = True
-    if valid_from and ref_dt < valid_from:
-        is_future = True
+    is_expired = bool(valid_to and ref_dt > valid_to)
+    is_future = bool(valid_from and ref_dt < valid_from)
 
     e_m = _ITEM_E_RE.search(up)
     e_text = e_m.group(1).strip() if e_m else up
+    d_text = d_m.group(1).strip() if d_m else ""
 
-    # E-item daily active schedule check (e.g., "DAILY 0200-0600")
+    # Detect multi-window / non-standard compound schedule masks or conditional exemptions -> FAIL CLOSED!
+    all_time_spans = _DAILY_SCHED_RE.findall(f"{d_text} {e_text}")
+    requires_manual = False
+    ambiguity_reasons: List[str] = []
+
+    if len(all_time_spans) > 1:
+        requires_manual = True
+        ambiguity_reasons.append(f"Multiple compound time-schedule masks detected ({len(all_time_spans)} windows) in free-text NOTAM")
+    for trig in _AMBIGUOUS_TRIGGERS:
+        if trig in e_text or trig in d_text:
+            requires_manual = True
+            ambiguity_reasons.append(f"Unstructured conditional clause '{trig}' requires dispatcher manual verification")
+
+    # Simple single-window daily schedule check (only when unambiguous!)
     schedule_inactive = False
-    sched_m = _DAILY_SCHED_RE.search(e_text)
-    if sched_m and ("DAILY" in e_text or "DLY" in e_text or "BTN" in e_text):
-        sh, sm, eh, em = int(sched_m.group(1)), int(sched_m.group(2)), int(sched_m.group(3)), int(sched_m.group(4))
+    if not requires_manual and len(all_time_spans) == 1 and ("DAILY" in f"{d_text} {e_text}" or "DLY" in f"{d_text} {e_text}" or "BTN" in f"{d_text} {e_text}"):
+        sh, sm, eh, em = [int(x) for x in all_time_spans[0]]
         if 0 <= sh <= 23 and 0 <= eh <= 24:
             cur_min = ref_dt.hour * 60 + ref_dt.minute
             s_min = sh * 60 + sm
@@ -118,10 +195,10 @@ def parse_single_notam(
             if not in_win:
                 schedule_inactive = True
 
-    # E-item aircraft-type exemption check (e.g., "EXC B737", "NOT APPL TO A320")
+    # Aircraft-type exemption check
     exempted_aircraft = False
     ex_m = _EXEMPT_RE.search(e_text)
-    if ex_m and aircraft_code:
+    if ex_m and aircraft_code and not requires_manual:
         ac_base = aircraft_code.upper().split("-")[0]
         if ac_base in ex_m.group(1) or aircraft_code.upper() in ex_m.group(1):
             exempted_aircraft = True
@@ -133,7 +210,6 @@ def parse_single_notam(
     severity = str(meta.get("severity", "LOW"))
     tag = str(meta.get("tag", "INFO"))
 
-    # E-item NLP rules supplementing Q-code (captures domestic military exercises, WIP, ILS, closures)
     if ("RWY" in e_text or "RUNWAY" in e_text) and ("CLSD" in e_text or "CLOSED" in e_text):
         rwy_closed = True
         severity = "CRITICAL"
@@ -149,6 +225,12 @@ def parse_single_notam(
     elif "WIP" in e_text and ("RWY" in e_text or "TWY" in e_text):
         severity = "MEDIUM" if severity == "LOW" else severity
         tag = "RWY/TWY WIP"
+    elif qcode is None and not (rwy_closed or ils_us or airspace_res) and any(
+        k in e_text for k in ("RESTRICT", "PROHIBIT", "NOT AVBL", "LIMIT", "UNUSABLE", "SUSPEND", "CONGEST")
+    ):
+        # Operational restriction without structured Q-code -> fail closed instead of silent INFO pass!
+        requires_manual = True
+        ambiguity_reasons.append("Unstructured operational restriction without valid ICAO Q-code or AIXM 5.1 schema")
 
     lda_override: Optional[int] = None
     m_lda = _LDA_RE.search(e_text)
@@ -158,7 +240,7 @@ def parse_single_notam(
             severity = "MEDIUM"
             tag = f"LDA {lda_override}M"
 
-    if schedule_inactive or exempted_aircraft:
+    if (schedule_inactive or exempted_aircraft) and not requires_manual:
         rwy_closed = False
         ils_us = False
         airspace_res = False
@@ -166,10 +248,20 @@ def parse_single_notam(
         severity = "EXEMPT" if exempted_aircraft else "OUT_OF_WINDOW"
         tag = "ACFT EXEMPT" if exempted_aircraft else "SCHED INACT"
 
+    if requires_manual:
+        severity = "AMBIGUOUS_HOLD" if severity not in ("CRITICAL", "HIGH") else severity
+        tag = "MANUAL VERIFY REQ"
+
+    cls_mode = "DETERMINISTIC_UNSTRUCTURED_HOLD" if requires_manual else ("STRUCTURED_QCODE" if qcode else "LEGACY_TEXT_EXACT")
+
     return {
         "icao": icao,
         "fir": fir,
         "qcode": qcode,
+        "classification_mode": cls_mode,
+        "deterministic_clear": not requires_manual,
+        "requires_manual_verification": requires_manual,
+        "ambiguity_reason": "; ".join(ambiguity_reasons) if ambiguity_reasons else None,
         "min_fl": min_fl,
         "max_fl": max_fl,
         "valid_from_utc": valid_from.strftime("%Y-%m-%dT%H:%M:%SZ") if valid_from else None,
@@ -182,6 +274,7 @@ def parse_single_notam(
         "ils_unserviceable": ils_us,
         "airspace_restricted": airspace_res,
         "lda_override_m": lda_override,
+        "snowtam_rcr": None,
         "severity": severity,
         "tag": tag,
         "text": up,

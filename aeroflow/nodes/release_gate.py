@@ -160,15 +160,15 @@ class ReleaseGateNode(DispatchNode):
                 "detail": f"{fl_label} [{airspace_sys}]{tr_note} <= FL{eff['max_cruise_fl']} · PBN {task.get('pbn_spec', 'RNAV1')} 合规。",
             })
 
-        # 4. NTM-OPS: NOTAM Runway Closure, LDA, ILS & E-Item NLP Alerts
+        # 4. NTM-OPS / NTM-AMB: Deterministic AIXM 5.1 / SNOWTAM / Fail-Closed Ambiguous NOTAM Gate
         dep_n = by_apt.get(task["dep"]["icao"], {})
         dest_n = by_apt.get(task["dest"]["icao"], {})
         dep_rwy_len = dep_n.get("lda_override_m") or task["dep"]["longest_rwy_m"]
         dest_rwy_len = dest_n.get("lda_override_m") or task["dest"]["longest_rwy_m"]
-        e_item_warns = list(dep_n.get("e_item_warnings") or []) + list(dest_n.get("e_item_warnings") or [])
+        amb_items = (notam or {}).get("ambiguous_items") or []
         if dep_n.get("runway_closed") or dest_n.get("runway_closed"):
             checks.append({
-                "code": "NTM-RWY", "clause": "CCAR-121.189 / NOTAM", "status": "FAIL",
+                "code": "NTM-RWY", "clause": "CCAR-121.189 / AIXM 5.1", "status": "FAIL",
                 "title": "NOTAM 跑道关闭拦截", "detail": "起飞或目的地机场主跑道关闭，禁止放行。",
             })
         elif dep_rwy_len < eff["min_runway_m"] or dest_rwy_len < eff["min_runway_m"]:
@@ -177,22 +177,23 @@ class ReleaseGateNode(DispatchNode):
                 "title": "可用跑道长度不足",
                 "detail": f"DEP {dep_rwy_len}m / DEST {dest_rwy_len}m < 最小要求 {eff['min_runway_m']}m。",
             })
+        elif amb_items:
+            reasons = "; ".join(f"{a['icao']}: {a['reason']}" for a in amb_items[:2])
+            checks.append({
+                "code": "NTM-AMB", "clause": "Deterministic AIS / AIXM 5.1 Gate", "status": "FAIL",
+                "title": "非结构化/复合时段 NOTAM 需人工核实阻断",
+                "detail": f"拒绝基于自由文本猜测放行（零漏判原则）：{reasons}。请切换 AIXM 5.1 或由主任签派员核对原报后签批豁免。",
+            })
         elif altn["dest_ils_degraded"] or altn["altn_ils_degraded"]:
             checks.append({
                 "code": "NTM-ILS", "clause": "NOTAM / OpsSpecs", "status": "WARN",
                 "title": "NOTAM 进近设施降级", "detail": "检测到 ILS U/S 通告，已自动抬高着陆/备降最低天气标准。",
             })
-        elif e_item_warns:
-            checks.append({
-                "code": "NTM-OPS", "clause": "ICAO Annex 15 / E-Item NLP", "status": "WARN",
-                "title": "NOTAM E项施工/军航活动提示",
-                "detail": "；".join(e_item_warns[:3]),
-            })
         else:
             checks.append({
-                "code": "NTM-OPS", "clause": "ICAO Annex 15", "status": "PASS",
-                "title": "NOTAM 跑道与导航设施",
-                "detail": f"起降跑道开放（DEP {dep_rwy_len}m / DEST {dest_rwy_len}m）。",
+                "code": "NTM-OPS", "clause": "ICAO Annex 15 / AIXM 5.1", "status": "PASS",
+                "title": "确定性 NOTAM / SNOWTAM 审定",
+                "detail": f"起降跑道开放（DEP {dep_rwy_len}m / DEST {dest_rwy_len}m），无模糊非标通告。",
             })
 
         # 5. SIG-AIR: 4D Restricted Airspace & Live NOAA SIGMET Check (with Auto-Avoidance status)
@@ -384,28 +385,31 @@ class ReleaseGateNode(DispatchNode):
                 ),
             })
 
-        # 12. FUEL-CAP
+        # 12. FUEL-CAP (Mass AND Temperature-Dependent Jet A-1 Volumetric Tank Limit)
         if fuel["within_tank_limit"]:
             tnk = fuel.get("tankering") or {}
             tnk_note = f" · 经济背油 +${tnk['net_savings_usd']:.0f}" if tnk.get("recommended") else ""
+            vol_note = f" · {fuel.get('block_fuel_volume_l', 0)}/{fuel.get('max_tank_volume_l', 0)}L @{fuel.get('fuel_density_kg_l', 0.804)}kg/L"
             checks.append({
-                "code": "FUEL-CAP", "clause": "CCAR-121.645 / 121.659", "status": "PASS",
-                "title": "燃油容量与政策合规",
-                "detail": f"总油 {fuel['block_fuel_kg']}kg <= 油箱上限 {fuel['max_fuel_kg']}kg（{fuel['policy_code']} · 备降->{fuel['governing_altn_icao']}{tnk_note}）。",
+                "code": "FUEL-CAP", "clause": "CCAR-121.645 / ASTM D1655", "status": "PASS",
+                "title": "燃油重量与容积上限合规",
+                "detail": f"总油 {fuel['block_fuel_kg']}kg <= {fuel['max_fuel_kg']}kg{vol_note}（{fuel['policy_code']} · 备降->{fuel['governing_altn_icao']}{tnk_note}）。",
             })
         else:
+            vol_tag = "（高温热膨胀触发容积限制）" if fuel.get("volume_limited") else ""
             checks.append({
-                "code": "FUEL-CAP", "clause": "CCAR-121.659", "status": "FAIL",
-                "title": "燃油超油箱容量", "detail": f"所需总油 {fuel['block_fuel_kg']}kg > 上限 {fuel['max_fuel_kg']}kg。",
+                "code": "FUEL-CAP", "clause": "CCAR-121.659 / Volume", "status": "FAIL",
+                "title": f"燃油超油箱重量/容积上限{vol_tag}",
+                "detail": f"所需总油 {fuel['block_fuel_kg']}kg ({fuel.get('block_fuel_volume_l', 0)}L) > 上限 {fuel['max_fuel_kg']}kg ({fuel.get('max_tank_volume_l', 0)}L)。",
             })
 
-        # 13. WB-MASS (Structural + MEL + Operational RunwayPerf + ULD Cargo Hold Structural Limits)
+        # 13. WB-MASS (Structural + MEL + Operational RunwayPerf + Combined Hold & Fuselage Running-Load/Bending)
         holds_ok = bool(wb.get("hold_limits_ok", True))
         if wb["zfw_ok"] and wb["tow_ok"] and wb["lw_ok"] and wb["seats_ok"] and holds_ok:
             perf_note = f" [起降性能:{wb['to_limit_source']}]" if wb.get("rwy_perf_applied") else ""
             checks.append({
-                "code": "WB-MASS", "clause": "CCAR-121.693 / 121.189", "status": "PASS",
-                "title": "结构、起降性能与货舱限重",
+                "code": "WB-MASS", "clause": "CCAR-121.693 / IATA AHM 560", "status": "PASS",
+                "title": "结构、起降性能与机身弯矩限重",
                 "detail": f"TOW {wb['tow_kg']}/{wb['effective_mtow_kg']}kg · LW {wb['lw_kg']}/{wb['effective_mlw_kg']}kg · 余量 {wb['underload_kg']:+d}kg{perf_note}。",
             })
         else:
@@ -413,7 +417,14 @@ class ReleaseGateNode(DispatchNode):
             if not wb["seats_ok"]:
                 errs.append(f"PAX {wb['total_pax']}>{wb['max_seats']}")
             if not holds_ok:
-                errs.append("货舱/ULD 地板承重超限")
+                if not wb.get("individual_holds_ok", True):
+                    errs.append("货舱/ULD 地板承重超限")
+                if not wb.get("combined_load_ok", True):
+                    errs.append("货舱联合载荷(Combined Load)超限")
+                if not wb.get("running_load_ok", True):
+                    errs.append(f"货舱机身线载荷/弯矩超限({wb.get('max_running_load_kg_m')}kg/m)")
+                if not errs:
+                    errs.append("货舱/ULD 地板承重超限")
             if not wb["zfw_ok"]:
                 errs.append(f"ZFW+{wb['zfw_kg'] - wb['mzfw_kg']}kg")
             if not wb["tow_ok"]:
@@ -423,16 +434,17 @@ class ReleaseGateNode(DispatchNode):
                 errs.append(f"LW+{wb['lw_kg'] - wb['effective_mlw_kg']}kg ({wb.get('ldg_limit_source', 'MLW')})")
             checks.append({
                 "code": "WB-MASS", "clause": "CCAR-121.693 / 121.189", "status": "FAIL",
-                "title": "超出允许起降/结构/货舱限重", "detail": " / ".join(errs),
+                "title": "超出允许起降/结构/货舱/弯矩限重", "detail": " / ".join(errs),
             })
 
-        # 14. WB-CG (Continuous ZFW -> TOW -> MID-CRUISE -> LW CG Envelope)
+        # 14. WB-CG (Continuous ZFW -> TOW -> TOC/MID/TOD Trim Tank -> LW CG Envelope)
         mid_mac = wb.get("mid_cruise_mac", wb["tow_mac"])
         if wb["cg_ok"]:
+            trim_note = f" · TrimTank {wb.get('trim_tank_max_transfer_kg', 0)}kg" if wb.get("trim_tank_equipped") else ""
             checks.append({
                 "code": "WB-CG", "clause": "CCAR-121.693 / Dynamic CG", "status": "PASS",
-                "title": "全程动态重心包线 (%MAC)",
-                "detail": f"ZFW {wb['zfw_mac']}% -> TOW {wb['tow_mac']}% -> MID {mid_mac}% -> LW {wb['lw_mac']}% 全部在包线内。",
+                "title": "全程动态重心与配平油箱包线",
+                "detail": f"ZFW {wb['zfw_mac']}% -> TOW {wb['tow_mac']}% -> MID {mid_mac}% -> LW {wb['lw_mac']}%{trim_note} 全部在包线内。",
             })
         else:
             checks.append({
@@ -441,22 +453,30 @@ class ReleaseGateNode(DispatchNode):
                 "detail": f"ZFW {wb['zfw_mac']}% / TOW {wb['tow_mac']}% / MID {mid_mac}% / LW {wb['lw_mac']}% 越界。",
             })
 
-        # 15. RWY-PERF: ICAO GRF RWYCC 0 Prohibition, Multi-Flap, Flex & V-Speeds
+        # 15. RWY-PERF: ICAO GRF RWYCC 0, BADA 4 / OEM SCAP eTOD Net Flight Path & Annex 14 ACR/PCR Pavement
         if rwy_perf is not None:
+            acr_pcr = rwy_perf.get("acr_pcr") or {}
             if rwy_perf.get("rwycc_prohibited"):
                 checks.append({
                     "code": "RWY-PERF", "clause": "ICAO GRF / CCAR-121.189", "status": "FAIL",
                     "title": "GRF RWYCC 0 湿冰跑道禁止起降",
                     "detail": f"起飞/着陆道面评估为 RWYCC {rwy_perf['dep_rwycc']}/{rwy_perf['dest_rwycc']}（刹车效应 NIL），严格禁止起降放行。",
                 })
+            elif acr_pcr and not acr_pcr.get("pavement_ok", True):
+                checks.append({
+                    "code": "PCR-PAV", "clause": "ICAO Annex 14 ACR/PCR", "status": "FAIL",
+                    "title": "道面承载强度 ACR 超出跑道 PCR 限值",
+                    "detail": f"航空器 ACR {acr_pcr['aircraft_acr']} > 跑道 PCR {acr_pcr['pcr_code']}（超载比 {acr_pcr['overload_ratio']}x > 允许 {acr_pcr['concession_limit']}x）。",
+                })
             else:
                 flx_txt = f"FLX {rwy_perf['flex_temp_c']}°C" if rwy_perf.get("flex_temp_c") is not None else "TOGA"
+                pcr_txt = f" · ACR {acr_pcr.get('aircraft_acr', '-')}/PCR {acr_pcr.get('runway_pcr', '-')}" if acr_pcr else ""
                 checks.append({
-                    "code": "RWY-PERF", "clause": "ICAO GRF / CS-25.121", "status": "PASS",
-                    "title": "GRF 道面评估与起飞构型",
+                    "code": "RWY-PERF", "clause": "ICAO GRF / BADA 4 eTOD / ACR-PCR", "status": "PASS",
+                    "title": "起降性能、eTOD 越障与道面承载",
                     "detail": (
-                        f"RWYCC {rwy_perf['dep_rwycc']}/{rwy_perf['dest_rwycc']} · {rwy_perf['selected_flap']} ({flx_txt}) · "
-                        f"V1/VR/V2 {rwy_perf['v1_kt']}/{rwy_perf['vr_kt']}/{rwy_perf['v2_kt']}kt。"
+                        f"[{rwy_perf.get('perf_model_source', 'BADA4_TEM')}] RWYCC {rwy_perf['dep_rwycc']}/{rwy_perf['dest_rwycc']} · "
+                        f"{rwy_perf['selected_flap']} ({flx_txt}) · V {rwy_perf['v1_kt']}/{rwy_perf['vr_kt']}/{rwy_perf['v2_kt']}kt{pcr_txt}。"
                     ),
                 })
         else:

@@ -24,7 +24,7 @@ _SIGMET_ADAPTER = NOAAWeatherAdapter(ttl_sec=300)
 class UpperAirGridNode(DispatchNode):
     NODE_TYPE = "UpperAirGrid"
     TITLE = "4D 高空风温与 SIGMET"
-    SUBTITLE = "GFS 9-Level 4D · CAT · SIGMET"
+    SUBTITLE = "WAFS GRIB2 · PCHIP · SIGMET"
     CATEGORY = "Environment"
     STANDARD_REF = "WAFS 4D / Open-Meteo 9L GFS / NOAA ISIGMET"
     DESCRIPTION = "沿真实 ATS 航路按各点 ETA 拉取 9 层等压面（850–100 hPa）4D 风温、垂直风切变（CAT 晴空颠簸指数）与 WMO 对流层顶高度，并同步拉取全球实时国际 SIGMET 多边形。"

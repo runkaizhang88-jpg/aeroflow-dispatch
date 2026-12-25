@@ -15,9 +15,9 @@ _NOTAM_API = ExternalNOTAMAdapter(ttl_sec=300)
 class NOTAMFilterNode(DispatchNode):
     NODE_TYPE = "NOTAMFilter"
     TITLE = "NOTAM 航行通告"
-    SUBTITLE = "Q-Code + E-Item NLP Filter"
+    SUBTITLE = "AIXM 5.1 · SNOWTAM · Q-Code"
     CATEGORY = "Environment"
-    STANDARD_REF = "ICAO Annex 15 / Q-Code & E-Item"
+    STANDARD_REF = "ICAO Annex 15 / AIXM 5.1 & GRF SNOWTAM"
     DESCRIPTION = "结合 ICAO Q 码与 E 项自由文本规则（军航活动、分时段施工、跑道关闭、LDA 缩短及特定机型豁免），自动过滤过期与非生效时段通告，输出精确缓存过期边界。"
     SPEC_NOTES = [
         "支持 Q 码解析（QMRLC / QICXX / QILAS / QRTCA 等）与 E 项 NLP 补充（DAILY 0200-0600、MIL EXER、WIP、EXC B737 等）。",
@@ -99,6 +99,9 @@ class NOTAMFilterNode(DispatchNode):
         alerts: List[Dict[str, str]] = []
         expired_items = 0
         qcode_decoded = 0
+        aixm51_count = 0
+        snowtam_count = 0
+        ambiguous_items: List[Dict[str, Any]] = []
         airspace_notams: List[Dict[str, Any]] = []
         boundary_dts = []
 
@@ -106,6 +109,10 @@ class NOTAMFilterNode(DispatchNode):
             p = parse_single_notam(item, ref_dt, aircraft_code=ac_code)
             if p["qcode"]:
                 qcode_decoded += 1
+            if p.get("classification_mode") == "AIXM_5_1_STATE_MACHINE":
+                aixm51_count += 1
+            if p.get("snowtam_rcr"):
+                snowtam_count += 1
             for ts_key in ("valid_from_utc", "valid_to_utc"):
                 if p.get(ts_key):
                     dt = parse_iso_utc(p[ts_key])
@@ -117,10 +124,26 @@ class NOTAMFilterNode(DispatchNode):
                 alerts.append({"icao": p["icao"], "severity": "EXPIRED", "tag": "EXPIRED" if p["is_expired"] else "FUTURE", "text": p["text"]})
                 continue
 
+            if p.get("requires_manual_verification"):
+                ambiguous_items.append(
+                    {
+                        "icao": p["icao"],
+                        "reason": p.get("ambiguity_reason") or "Unstructured NOTAM requires manual verification",
+                        "text": p["text"],
+                    }
+                )
+
             if not (p["schedule_inactive"] or p["exempted_aircraft"]):
                 entry = constraints.setdefault(
                     p["icao"],
-                    {"runway_closed": False, "ils_unserviceable": False, "lda_override_m": None, "qcodes": [], "notes": []},
+                    {
+                        "runway_closed": False,
+                        "ils_unserviceable": False,
+                        "lda_override_m": None,
+                        "snowtam_rcr": None,
+                        "qcodes": [],
+                        "notes": [],
+                    },
                 )
                 entry["notes"].append(p["text"])
                 if p["qcode"]:
@@ -132,6 +155,8 @@ class NOTAMFilterNode(DispatchNode):
                 if p["lda_override_m"] is not None:
                     prev_lda = entry["lda_override_m"]
                     entry["lda_override_m"] = min(prev_lda, p["lda_override_m"]) if prev_lda else p["lda_override_m"]
+                if p.get("snowtam_rcr"):
+                    entry["snowtam_rcr"] = p["snowtam_rcr"]
                 if p["airspace_restricted"]:
                     airspace_notams.append(p)
 
@@ -143,7 +168,7 @@ class NOTAMFilterNode(DispatchNode):
             prov = {**api_prov, "status": data_status}
         else:
             prov = build_provenance(
-                provider="ais_notam_qcode_nlp",
+                provider="ais_aixm51_snowtam_deterministic",
                 mode="MANUAL_SCREENED" if feed_status == "VERIFIED" else feed_status,
                 status=data_status,
                 fetched_at_utc=iso_utc(ref_dt),
@@ -152,18 +177,22 @@ class NOTAMFilterNode(DispatchNode):
                 dataset_version=f"NOTAM-{digest[:8]}",
                 content_sha256=digest,
                 detail=(
-                    f"{len(bulletins)} items ({qcode_decoded} Q-code + E-item NLP, {expired_items} inactive filtered)"
+                    f"{len(bulletins)} items ({qcode_decoded} structured, {aixm51_count} AIXM 5.1, {snowtam_count} SNOWTAM, {len(ambiguous_items)} manual-hold)"
                     if data_status == "VALID"
                     else f"NOTAM feed {data_status}"
                 ),
             )
 
-        high_cnt = sum(1 for a in alerts if a["severity"] in ("CRITICAL", "HIGH"))
+        high_cnt = sum(1 for a in alerts if a["severity"] in ("CRITICAL", "HIGH", "AMBIGUOUS_HOLD"))
         result = {
             "data_status": data_status,
             "is_valid": data_status == "VALID",
             "total_count": len(bulletins),
             "qcode_count": qcode_decoded,
+            "aixm51_count": aixm51_count,
+            "snowtam_count": snowtam_count,
+            "has_ambiguous_notams": len(ambiguous_items) > 0,
+            "ambiguous_items": ambiguous_items,
             "expired_count": expired_items,
             "high_impact_count": high_cnt,
             "by_airport": constraints,
@@ -177,11 +206,11 @@ class NOTAMFilterNode(DispatchNode):
             "_provenance": prov,
             "_cache_valid_until_utc": iso_utc(earliest_boundary) if earliest_boundary else None,
             "_kpi": [
-                {"k": "STATUS", "v": data_status},
-                {"k": "Q/NLP", "v": f"{qcode_decoded}/{len(bulletins)}"},
+                {"k": "STATUS", "v": "MANUAL HOLD" if ambiguous_items else data_status},
+                {"k": "AIXM/Q", "v": f"{aixm51_count}/{qcode_decoded}"},
+                {"k": "SNOWTAM", "v": str(snowtam_count)},
                 {"k": "IMPACT", "v": f"{high_cnt} HIGH" if high_cnt else "NOMINAL"},
-                {"k": "FILTERED", "v": str(expired_items)},
             ],
             "_ui": result,
-            "_summary": f"[{data_status}] {len(bulletins)} NOTAMs ({qcode_decoded} Q-Code + E-Item NLP) · {high_cnt} high impact",
+            "_summary": f"[{data_status}] {len(bulletins)} items (AIXM {aixm51_count} · GRF {snowtam_count} · Hold {len(ambiguous_items)})",
         }

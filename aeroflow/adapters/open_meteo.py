@@ -52,8 +52,14 @@ PRESSURE_LEVELS: List[Tuple[int, int]] = [
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 
 
-def _interp_pressure_level(hourly: Dict[str, List[Any]], hour_idx: int, target_fl: int) -> Dict[str, float]:
-    """Interpolate wind vector (u/v), OAT, vertical wind shear (CAT indicator), and tropopause FL across 9 levels."""
+from aeroflow.adapters.wafs_grib2 import interpolate_vertical_column_pchip
+
+
+def _interp_pressure_level(hourly: Dict[str, List[Any]], hour_idx: int, target_fl: int) -> Dict[str, Any]:
+    """
+    Interpolate wind vector (u/v), OAT, vertical wind shear (EDR CAT), icing risk, and
+    tropopause FL across available pressure levels using tropopause-preserving PCHIP splines.
+    """
     fl = max(50, min(530, int(target_fl)))
     available = [
         (pfl, hpa)
@@ -63,61 +69,17 @@ def _interp_pressure_level(hourly: Dict[str, List[Any]], hour_idx: int, target_f
     if not available:
         raise ValueError("No pressure-level variables found in upper-air payload.")
 
-    def level_vals(hpa: int) -> Tuple[float, float, float]:
+    column: List[Dict[str, float]] = []
+    for pfl, hpa in available:
         temp = float(hourly[f"temperature_{hpa}hPa"][hour_idx])
         spd = float(hourly[f"wind_speed_{hpa}hPa"][hour_idx])
         wdir = float(hourly[f"wind_direction_{hpa}hPa"][hour_idx])
-        return temp, spd, wdir
+        u_kt = spd * math.sin(math.radians(wdir))
+        v_kt = spd * math.cos(math.radians(wdir))
+        column.append({"fl": float(pfl), "oat_c": temp, "u_kt": u_kt, "v_kt": v_kt})
 
-    low_fl, low_hpa = available[0]
-    high_fl, high_hpa = available[-1]
-    if fl <= available[0][0]:
-        low_fl, low_hpa = available[0]
-        high_fl, high_hpa = available[0]
-    elif fl >= available[-1][0]:
-        low_fl, low_hpa = available[-1]
-        high_fl, high_hpa = available[-1]
-    else:
-        for i in range(len(available) - 1):
-            fl_a, hpa_a = available[i]
-            fl_b, hpa_b = available[i + 1]
-            if fl <= fl_b:
-                low_fl, low_hpa = fl_a, hpa_a
-                high_fl, high_hpa = fl_b, hpa_b
-                break
+    return interpolate_vertical_column_pchip(column, fl)
 
-    frac = 0.0 if high_fl == low_fl else max(0.0, min(1.0, (fl - low_fl) / (high_fl - low_fl)))
-    t1, s1, d1 = level_vals(low_hpa)
-    t2, s2, d2 = level_vals(high_hpa)
-
-    u1, v1 = s1 * math.sin(math.radians(d1)), s1 * math.cos(math.radians(d1))
-    u2, v2 = s2 * math.sin(math.radians(d2)), s2 * math.cos(math.radians(d2))
-    u = u1 + (u2 - u1) * frac
-    v = v1 + (v2 - v1) * frac
-    spd = math.hypot(u, v)
-    wdir = (math.degrees(math.atan2(u, v)) + 360.0) % 360.0
-    temp = t1 + (t2 - t1) * frac
-
-    dfl_kft = max((high_fl - low_fl) / 10.0, 0.5)
-    shear_kt_kft = round(math.hypot(u2 - u1, v2 - v1) / dfl_kft, 2) if high_fl != low_fl else 0.0
-
-    tropopause_fl = 380
-    upper_lvls = [(pfl, level_vals(hpa)[0]) for pfl, hpa in available if pfl >= 235]
-    for i in range(len(upper_lvls) - 1):
-        fl_a, ta = upper_lvls[i]
-        fl_b, tb = upper_lvls[i + 1]
-        lapse_per_kft = (ta - tb) / max((fl_b - fl_a) / 10.0, 0.5)
-        if lapse_per_kft < 0.65:
-            tropopause_fl = fl_a
-            break
-
-    return {
-        "oat_c": round(temp, 1),
-        "wind_dir_deg": round(wdir),
-        "wind_speed_kt": round(spd, 1),
-        "wind_shear_kt_kft": shear_kt_kft,
-        "tropopause_fl": tropopause_fl,
-    }
 
 
 def _interp_4d(hourly: Dict[str, List[Any]], times_dt: List[datetime], target_dt: datetime, target_fl: int) -> Dict[str, float]:
@@ -156,6 +118,10 @@ def _interp_4d(hourly: Dict[str, List[Any]], times_dt: List[datetime], target_dt
             2,
         ),
         "tropopause_fl": round(va.get("tropopause_fl", 380) + (vb.get("tropopause_fl", 380) - va.get("tropopause_fl", 380)) * tfrac),
+        "edr_cat": round(max(float(va.get("edr_cat", 0.0)), float(vb.get("edr_cat", 0.0))), 3),
+        "cat_severity": vb.get("cat_severity", va.get("cat_severity", "NONE")),
+        "icing_severity": vb.get("icing_severity", va.get("icing_severity", "NONE")),
+        "vertical_interp_method": "PCHIP_TROPOPAUSE_PRESERVING",
     }
 
 
@@ -166,7 +132,7 @@ def project_wind_on_track(wind_dir_deg: float, wind_speed_kt: float, track_deg: 
 
 
 class OpenMeteoUpperAirAdapter:
-    PROVIDER = "open-meteo.com (GFS 9-Level 4D)"
+    PROVIDER = "open-meteo.com (GFS 9-Level 4D Advisory)"
 
     def __init__(self, ttl_sec: int = 900):
         self.ttl_sec = ttl_sec
@@ -182,15 +148,22 @@ class OpenMeteoUpperAirAdapter:
         step_levels: Optional[List[int]] = None,
     ) -> Dict[str, Any]:
         """
-        Fetch 8-level 4D GFS winds & OAT for sampled route coordinates, evaluating each
-        waypoint at its individual ETA (`reference_utc + eta_offset_min`), plus climb/descent
-        vertical columns and alternate FL step-climb candidates.
+        Prefer statutory ICAO Annex 3 WAFS GRIB2 (0.25 deg) when AEROFLOW_WAFS_GRIB2_PATH is configured;
+        otherwise fetch 9-level 4D GFS winds & OAT via Open-Meteo using PCHIP tropopause-preserving
+        vertical interpolation and explicitly label provenance as advisory (`statutory_compliant=False`).
         """
+        from aeroflow.adapters.wafs_grib2 import WAFSGRIB2Adapter
+
+        wafs = WAFSGRIB2Adapter()
+        if wafs.is_available():
+            return wafs.sample_route_from_grib2(points, cruise_fl, step_levels=step_levels)
+
         if not points:
             return {
                 "samples": [],
                 "climb_profile": [],
                 "descent_profile": [],
+                "statutory_compliant": False,
                 "provenance": build_provenance(
                     provider=self.PROVIDER, mode="EMPTY", status="INVALID", fetched_at_utc=iso_utc(utc_now())
                 ),
