@@ -1,9 +1,9 @@
 {
   "_meta": {
     "provider": "aeroflow_ats_navdb",
-    "mode": "ARINC424_REFERENCE",
+    "mode": "ARINC424_20_NETWORK",
     "airac_cycle": "2613",
-    "description": "Trunk ATS waypoints, VOR/DME fixes, parallel airway corridors (enabling 4D MCT wind/cost trade-off & automatic hazard avoidance), CDR time windows, ARINC 424 path terminators, SID/STAR altitude/speed constraints, MORA grid, and 4D restricted airspace polygons."
+    "description": "Multi-mesh ATS airway network supporting time-dependent 4D A* / Label-Setting routing with RAD (Route Availability Document), dynamic CDR opening windows, ATFM/CTOT sector flow delays, ARINC 424 PF RNP AR approaches + missed approaches, MORA grid, and 4D restricted airspace polygons."
   },
   "waypoints": {
     "ZBAA": { "ident": "ZBAA", "type": "APT", "lat": 40.0773, "lon": 116.5967, "mora_ft": 7800, "fir": "ZBPE" },
@@ -40,6 +40,8 @@
     "JINAN": { "ident": "JINAN", "type": "VOR", "lat": 36.8570, "lon": 117.2160, "mora_ft": 5400, "fir": "ZSHA" },
     "XUZHO": { "ident": "XUZHO", "type": "VOR", "lat": 34.0600, "lon": 117.5540, "mora_ft": 4200, "fir": "ZSHA" },
     "NANJG": { "ident": "NANJG", "type": "VOR", "lat": 31.7420, "lon": 118.8620, "mora_ft": 3800, "fir": "ZSHA" },
+    "HEFEI": { "ident": "HEFEI", "type": "VOR", "lat": 31.8600, "lon": 117.2800, "mora_ft": 4500, "fir": "ZSHA" },
+    "NANCH": { "ident": "NANCH", "type": "VOR", "lat": 28.8650, "lon": 115.9000, "mora_ft": 6200, "fir": "ZSHA" },
 
     "BOTPU": { "ident": "BOTPU", "type": "FIX", "lat": 39.2500, "lon": 116.1200, "mora_ft": 6200, "fir": "ZBPE" },
     "SHX":   { "ident": "SHX",   "type": "VOR", "lat": 38.0500, "lon": 114.6800, "mora_ft": 8500, "fir": "ZBPE" },
@@ -69,6 +71,8 @@
     "PACOT1":{ "ident": "PACOT1","type": "FIX", "lat": 33.0000, "lon": 165.0000, "mora_ft": 6500, "fir": "RJJJ" },
     "PACOT2":{ "ident": "PACOT2","type": "FIX", "lat": 29.0000, "lon": -170.0000,"mora_ft": 6500, "fir": "KZOA" },
     "PACOT3":{ "ident": "PACOT3","type": "FIX", "lat": 29.0000, "lon": -142.0000,"mora_ft": 6500, "fir": "KZOA" },
+    "MIDP1": { "ident": "MIDP1", "type": "FIX", "lat": 31.0000, "lon": 166.0000, "mora_ft": 6500, "fir": "RJJJ" },
+    "MIDP2": { "ident": "MIDP2", "type": "FIX", "lat": 24.0000, "lon": -162.0000,"mora_ft": 6500, "fir": "KZOA" },
     "ADK":   { "ident": "ADK",   "type": "VOR", "lat": 51.8780, "lon": -176.6460,"mora_ft": 9000, "fir": "PAZA" },
     "SEA":   { "ident": "SEA",   "type": "VOR", "lat": 47.4354, "lon": -122.3096,"mora_ft": 12000, "fir": "KZLA" },
     "SFO":   { "ident": "SFO",   "type": "VOR", "lat": 37.6195, "lon": -122.3739,"mora_ft": 8500, "fir": "KZLA" }
@@ -89,6 +93,15 @@
     { "airway": "G204", "from": "XUZHO", "to": "NANJG", "path_terminator": "TF", "min_fl": 190, "max_fl": 411, "pbn": "RNAV1", "fir": "ZSHA" },
     { "airway": "W55",  "from": "NANJG", "to": "XUTGU", "path_terminator": "TF", "min_fl": 150, "max_fl": 411, "pbn": "RNAV1", "fir": "ZSHA" },
 
+    { "airway": "W56",  "from": "XUZHO", "to": "HEFEI", "path_terminator": "TF", "min_fl": 190, "max_fl": 411, "pbn": "RNAV1", "fir": "ZSHA" },
+    { "airway": "W56",  "from": "HEFEI", "to": "NANJG", "path_terminator": "TF", "min_fl": 150, "max_fl": 411, "pbn": "RNAV1", "fir": "ZSHA" },
+    { "airway": "G327", "from": "HEFEI", "to": "WHA",   "path_terminator": "TF", "min_fl": 190, "max_fl": 411, "pbn": "RNAV5", "fir": "ZHWH" },
+    { "airway": "G327", "from": "HEFEI", "to": "NANCH", "path_terminator": "TF", "min_fl": 190, "max_fl": 411, "pbn": "RNAV5", "fir": "ZSHA" },
+    { "airway": "A599", "from": "NANCH", "to": "YIN",   "path_terminator": "TF", "min_fl": 190, "max_fl": 411, "pbn": "RNAV5", "fir": "ZGZU" },
+    { "airway": "A599", "from": "NANCH", "to": "LKO",   "path_terminator": "TF", "min_fl": 190, "max_fl": 411, "pbn": "RNAV5", "fir": "ZGZU" },
+    { "airway": "W112", "from": "JINAN", "to": "ZHO",   "path_terminator": "TF", "min_fl": 190, "max_fl": 411, "pbn": "RNAV5", "fir": "ZHWH", "cdr": {"type": "CDR2", "open_utc_hour": 0, "close_utc_hour": 24} },
+    { "airway": "B221", "from": "XUZHO", "to": "PANKI", "path_terminator": "TF", "min_fl": 190, "max_fl": 411, "pbn": "RNAV1", "fir": "ZSHA" },
+
     { "airway": "A461", "from": "ZBAA",  "to": "BOTPU", "path_terminator": "CF", "min_fl": 100, "max_fl": 411, "pbn": "RNAV1", "fir": "ZBPE" },
     { "airway": "A461", "from": "BOTPU", "to": "SHX",   "path_terminator": "TF", "min_fl": 190, "max_fl": 411, "pbn": "RNAV5", "fir": "ZBPE" },
     { "airway": "A461", "from": "SHX",   "to": "ZHO",   "path_terminator": "TF", "min_fl": 190, "max_fl": 411, "pbn": "RNAV5", "fir": "ZHWH" },
@@ -106,6 +119,7 @@
     { "airway": "G212", "from": "BOTPU", "to": "TYN",   "path_terminator": "TF", "min_fl": 190, "max_fl": 411, "pbn": "RNAV5", "fir": "ZBPE" },
     { "airway": "G212", "from": "TYN",   "to": "WXI",   "path_terminator": "TF", "min_fl": 210, "max_fl": 411, "pbn": "RNAV5", "fir": "ZLHW" },
     { "airway": "G212", "from": "WXI",   "to": "SIA",   "path_terminator": "TF", "min_fl": 210, "max_fl": 411, "pbn": "RNAV5", "fir": "ZLHW" },
+    { "airway": "G471", "from": "ZHO",   "to": "SIA",   "path_terminator": "TF", "min_fl": 210, "max_fl": 411, "pbn": "RNAV5", "fir": "ZLHW" },
     { "airway": "B213", "from": "SIA",   "to": "HZG",   "path_terminator": "TF", "min_fl": 210, "max_fl": 411, "pbn": "RNAV5", "fir": "ZLHW" },
     { "airway": "B213", "from": "HZG",   "to": "NSH",   "path_terminator": "TF", "min_fl": 210, "max_fl": 411, "pbn": "RNAV5", "fir": "ZPKM" },
     { "airway": "B213", "from": "NSH",   "to": "ZUUU",  "path_terminator": "RF", "min_fl": 120, "max_fl": 411, "pbn": "RNP1",  "fir": "ZPKM" },
@@ -123,21 +137,73 @@
     { "airway": "Q1",    "from": "SEA",   "to": "SFO",   "path_terminator": "TF", "min_fl": 290, "max_fl": 430, "pbn": "RNAV1", "fir": "KZLA" },
     { "airway": "Q1",    "from": "SFO",   "to": "KLAX",  "path_terminator": "RF", "min_fl": 150, "max_fl": 430, "pbn": "RNAV1", "fir": "KZLA" },
 
+    { "airway": "PACOTM","from": "COMET", "to": "MIDP1", "path_terminator": "TF", "min_fl": 290, "max_fl": 430, "pbn": "RNP4",  "fir": "RJJJ", "cdr": {"type": "CDR2", "open_utc_hour": 0, "close_utc_hour": 24} },
+    { "airway": "PACOTM","from": "MIDP1", "to": "MIDP2", "path_terminator": "TF", "min_fl": 290, "max_fl": 430, "pbn": "RNP4",  "fir": "KZOA" },
+    { "airway": "PACOTM","from": "MIDP2", "to": "SFO",   "path_terminator": "TF", "min_fl": 290, "max_fl": 430, "pbn": "RNP4",  "fir": "KZLA" },
+
     { "airway": "PACOTS","from": "COMET", "to": "PACOT1","path_terminator": "TF", "min_fl": 290, "max_fl": 430, "pbn": "RNP4",  "fir": "RJJJ", "cdr": {"type": "CDR2", "open_utc_hour": 0, "close_utc_hour": 24} },
     { "airway": "PACOTS","from": "PACOT1","to": "PACOT2","path_terminator": "TF", "min_fl": 290, "max_fl": 430, "pbn": "RNP4",  "fir": "KZOA" },
     { "airway": "PACOTS","from": "PACOT2","to": "PACOT3","path_terminator": "TF", "min_fl": 290, "max_fl": 430, "pbn": "RNP4",  "fir": "KZOA" },
     { "airway": "PACOTS","from": "PACOT3","to": "SFO",   "path_terminator": "TF", "min_fl": 290, "max_fl": 430, "pbn": "RNP4",  "fir": "KZLA" }
   ],
+  "rad_rules": [
+    {
+      "id": "RAD-CN-101",
+      "airway": "W112",
+      "from": "JINAN",
+      "to": "ZHO",
+      "min_fl": 291,
+      "max_fl": 411,
+      "action": "PERMITTED_ONLY",
+      "note": "W112 cross-link restricted to RVSM cruise band >= S8900"
+    },
+    {
+      "id": "RAD-SH-204",
+      "airway": "B208",
+      "from": "PANKI",
+      "to": "PIX",
+      "forbidden_below_fl": 240,
+      "action": "FORBIDDEN_BELOW",
+      "note": "Shanghai TMA feeder segment prohibited below FL240 for non-terminal overflights"
+    }
+  ],
+  "atfm_sectors": [
+    { "sector": "ZSHA-E2", "fir": "ZSHA", "airways": ["B208"], "peak_utc_hours": [2, 8], "expected_ctot_delay_min": 12, "reason": "Shanghai Terminal Flow Rate" },
+    { "sector": "ZGZU-S1", "fir": "ZGZU", "airways": ["A461"], "peak_utc_hours": [4, 10], "expected_ctot_delay_min": 8,  "reason": "Pearl River Delta Sector Cap" },
+    { "sector": "RJJJ-N1", "fir": "RJJJ", "airways": ["R220"], "peak_utc_hours": [10, 14], "expected_ctot_delay_min": 5, "reason": "Fukuoka Oceanic Entry Metering" }
+  ],
   "sids": {
-    "ZBAA": { "name": "LADIX1D / BOTPU2D", "pbn": "RNAV1", "path_terminator": "CF/TF", "max_ias_kt": 250, "alt_constraint": "AT OR ABOVE 6000FT", "min_alt_ft": 6000 },
-    "ZSSS": { "name": "SASAN1D", "pbn": "RNAV1", "path_terminator": "CF/TF", "max_ias_kt": 250, "alt_constraint": "AT OR ABOVE 4000FT", "min_alt_ft": 4000 },
-    "ZGGG": { "name": "P270-1D", "pbn": "RNAV1", "path_terminator": "CF/TF", "max_ias_kt": 250, "alt_constraint": "AT OR ABOVE 5000FT", "min_alt_ft": 5000 }
+    "ZBAA": { "name": "LADIX1D / BOTPU2D", "pbn": "RNAV1", "path_terminator": "CA/CF/TF", "max_ias_kt": 250, "alt_constraint": "AT OR ABOVE 6000FT", "min_alt_ft": 6000 },
+    "ZSSS": { "name": "SASAN1D", "pbn": "RNAV1", "path_terminator": "CA/CF/TF", "max_ias_kt": 250, "alt_constraint": "AT OR ABOVE 4000FT", "min_alt_ft": 4000 },
+    "ZGGG": { "name": "P270-1D", "pbn": "RNAV1", "path_terminator": "CA/CF/TF", "max_ias_kt": 250, "alt_constraint": "AT OR ABOVE 5000FT", "min_alt_ft": 5000 }
   },
   "stars": {
     "ZSSS": { "name": "XUTGU1A", "pbn": "RNAV1", "path_terminator": "TF/RF", "max_ias_kt": 250, "alt_constraint": "CROSS XUTGU BETWEEN FL150-FL190", "max_alt_ft": 19000 },
     "ZGGG": { "name": "ATAGA2A", "pbn": "RNAV1", "path_terminator": "TF/RF", "max_ias_kt": 250, "alt_constraint": "CROSS ATAGA AT FL130 / 250KT", "max_alt_ft": 15000 },
     "ZUUU": { "name": "NSH3A",   "pbn": "RNP1",  "path_terminator": "TF/RF", "max_ias_kt": 250, "alt_constraint": "CROSS NSH AT FL170 / 250KT", "max_alt_ft": 19000 },
     "KLAX": { "name": "IRNMN2",  "pbn": "RNAV1", "path_terminator": "TF/RF", "max_ias_kt": 280, "alt_constraint": "CROSS SYMON AT FL190 / 280KT", "max_alt_ft": 19000 }
+  },
+  "approaches": {
+    "ZSSS": {
+      "name": "ILS/RNP Z RWY 36L",
+      "pbn": "RNP_AR",
+      "legs": [
+        { "seq": 10, "fix": "XUTGU", "path_terminator": "IF", "alt_ft": 9000, "max_ias_kt": 230 },
+        { "seq": 20, "fix": "ZSSS",  "path_terminator": "RF", "alt_ft": 2000, "max_ias_kt": 185, "arc_radius_nm": 4.2 },
+        { "seq": 30, "fix": "RW36L", "path_terminator": "CA", "alt_ft": 3000, "max_ias_kt": 200, "is_missed_approach": true },
+        { "seq": 40, "fix": "XUTGU", "path_terminator": "HM", "alt_ft": 4000, "max_ias_kt": 210, "is_missed_approach": true }
+      ]
+    },
+    "ZULS": {
+      "name": "RNP AR Y RWY 10L",
+      "pbn": "RNP_AR",
+      "legs": [
+        { "seq": 10, "fix": "LINZ",  "path_terminator": "IF", "alt_ft": 18500, "max_ias_kt": 210 },
+        { "seq": 20, "fix": "ZULS",  "path_terminator": "RF", "alt_ft": 13500, "max_ias_kt": 175, "arc_radius_nm": 3.8 },
+        { "seq": 30, "fix": "RW10L", "path_terminator": "CA", "alt_ft": 16500, "max_ias_kt": 190, "is_missed_approach": true },
+        { "seq": 40, "fix": "LINZ",  "path_terminator": "HA", "alt_ft": 18500, "max_ias_kt": 200, "is_missed_approach": true }
+      ]
+    }
   },
   "restricted_airspace": [
     {

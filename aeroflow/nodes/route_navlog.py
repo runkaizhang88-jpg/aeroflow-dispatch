@@ -30,7 +30,7 @@ from aeroflow.physics.performance import compute_cost_index_cruise, optimize_ste
 class RouteNavlogNode(DispatchNode):
     NODE_TYPE = "RouteNavlog"
     TITLE = "4D 航路、RVSM 与 ETP"
-    SUBTITLE = "4D MCT · Metric RVSM · ETP"
+    SUBTITLE = "4D A* · RAD/ATFM · ARINC 424"
     CATEGORY = "Navigation & Policy"
     STANDARD_REF = "ARINC 424 / CAAC Metric RVSM / WMM-2025 / ETOPS CFS"
     DESCRIPTION = "执行含风场与 FIR 飞越费的 4D 最小成本（MCT）寻路及 4D SIGMET 自动绕飞，支持中国大陆米制 RVSM（8900m–12500m）与公英制转换、WMM-2025 磁差（真/磁航迹）、28 天 AIRAC 周期核验、3 场景 ETOPS 临界油量与高高原供氧校验。"
@@ -156,6 +156,7 @@ class RouteNavlogNode(DispatchNode):
             wind_by_ident=wind_by_ident,
             active_sigmets=active_sigmets,
             auto_avoid_hazards=bool(params.get("auto_avoid_hazards", True)),
+            max_cruise_fl=int(eff["max_cruise_fl"]),
         )
         fixes = ats["fixes"]
         if ats["routing_mode"].startswith("ATS"):
@@ -172,8 +173,9 @@ class RouteNavlogNode(DispatchNode):
             else None
         )
 
-        # 4. Step-Climb Optimization (uses actual coupled TOW if fed back by bidirectional solver!)
+        # 4. Step-Climb Optimization (uses actual coupled TOW & honors discrete branch lock)
         coupled_tow = ctx.get("actual_tow_kg")
+        force_no_step = bool(ctx.get("disable_step_climb", False))
         est_tow_kg = float(coupled_tow) if coupled_tow else (float(eff["oew_kg"]) + float(lim["mtow_kg"] - lim["oew_kg"]) * 0.68)
         step_plan = (
             optimize_step_climb(
@@ -185,8 +187,9 @@ class RouteNavlogNode(DispatchNode):
                 levels_by_fl=levels_by_fl,
                 track_deg=bearing,
                 step_fl_override=int(fl_assign["step_fl"]) if int(fl_assign["step_fl"]) > actual_fl else None,
+                force_disable=force_no_step,
             )
-            if bool(params.get("enable_step_climb", True))
+            if (bool(params.get("enable_step_climb", True)) and not force_no_step)
             else {
                 "step_climb_recommended": False,
                 "initial_fl": actual_fl,
@@ -326,10 +329,12 @@ class RouteNavlogNode(DispatchNode):
         )
 
         route_nav = {
+            "routing_algorithm": ats.get("routing_algorithm", "4D_TIME_DEPENDENT_ASTAR"),
             "routing_mode": ats["routing_mode"],
             "airway_spec": airway_str,
             "sid": ats["sid"],
             "star": ats["star"],
+            "approach": ats.get("approach"),
             "required_pbn": ats["required_pbn"],
             "max_mora_ft": ats["max_mora_ft"],
             "airspace_system": fl_assign["airspace_system"],
@@ -339,6 +344,12 @@ class RouteNavlogNode(DispatchNode):
             "airac": airac_info,
             "overflight_fee_usd": ats["overflight_fee_usd"],
             "firs_crossed": ats["firs_crossed"],
+            "atfm_delay_min": ats.get("atfm_delay_min", 0),
+            "atfm_sector_alerts": ats.get("atfm_sector_alerts", []),
+            "rad_rules_checked": ats.get("rad_rules_checked", 0),
+            "rad_rules_blocked": ats.get("rad_rules_blocked", []),
+            "vertical_transitions": ats.get("vertical_transitions", []),
+            "astar_expanded_states": ats.get("astar_expanded_states", 0),
             "avoidance_applied": ats["avoidance_applied"],
             "avoided_hazards": ats["avoided_hazards"],
             "dep": dep,
