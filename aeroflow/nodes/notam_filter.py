@@ -1,10 +1,10 @@
-"""NOTAMFilterNode — ICAO Annex 15 Q-Code NOTAM parser + pluggable live FAA/AIS adapter."""
+"""NOTAMFilterNode v3.0 — ICAO Q-Code + E-Item NLP (daily schedule, military, WIP, aircraft exemptions) + exact boundary TTL."""
 
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from aeroflow.adapters.base import build_provenance, iso_utc, sha256_short, utc_now
+from aeroflow.adapters.base import build_provenance, iso_utc, parse_iso_utc, sha256_short, utc_now
 from aeroflow.adapters.notam_feed import ExternalNOTAMAdapter
 from aeroflow.engine.types import DispatchNode
 from aeroflow.physics.notam import parse_single_notam, split_notam_bulletins
@@ -15,40 +15,49 @@ _NOTAM_API = ExternalNOTAMAdapter(ttl_sec=300)
 class NOTAMFilterNode(DispatchNode):
     NODE_TYPE = "NOTAMFilter"
     TITLE = "NOTAM 航行通告"
-    SUBTITLE = "ICAO Q-Code & AIS Filter"
+    SUBTITLE = "Q-Code + E-Item NLP Filter"
     CATEGORY = "Environment"
-    STANDARD_REF = "ICAO Annex 15 / Q-Code / AIS NOTAM"
-    DESCRIPTION = "支持 ICAO Q-code（QMRLC / QICXX / QILAS / QRTCA 等）与自然语言 E) 项双轨解析，严格校验 B)/C) 生效时间窗，支持对接 FAA/AIS 外部 NOTAM 接口。"
+    STANDARD_REF = "ICAO Annex 15 / Q-Code & E-Item"
+    DESCRIPTION = "结合 ICAO Q 码与 E 项自由文本规则（军航活动、分时段施工、跑道关闭、LDA 缩短及特定机型豁免），自动过滤过期与非生效时段通告，输出精确缓存过期边界。"
     SPEC_NOTES = [
-        "支持标准多行 Q)/A)/B)/C)/E) 报文及紧凑单行报文，精准识别跑道关闭、ILS 故障、LDA 缩短与临时限飞区。",
-        "LIVE_API 模式对接配置好的 FAA External NOTAM API 或自有 AIS 网关；未配置密钥时 fail-closed 返回 UNAVAILABLE。",
+        "支持 Q 码解析（QMRLC / QICXX / QILAS / QRTCA 等）与 E 项 NLP 补充（DAILY 0200-0600、MIL EXER、WIP、EXC B737 等）。",
+        "支持开箱即用的 MANUAL_SCREENED 本地审校模式及可插拔 EXTERNAL_API（FAA/AIS NOTAM API）实时接入。",
     ]
     WIDGET = "notam_panel"
     TIME_SENSITIVE = True
 
-    INPUTS = [{"name": "flight_task", "type": "FLIGHT_TASK", "label": "航班计划", "optional": True}]
+    INPUTS = [
+        {"name": "flight_task", "type": "FLIGHT_TASK", "label": "航班计划", "optional": True},
+        {"name": "aircraft", "type": "AIRCRAFT", "label": "航空器构型", "optional": True},
+    ]
     OUTPUTS = [{"name": "notam_data", "type": "NOTAM_DATA", "label": "航行通告"}]
     PARAMS = [
         {
+            "name": "notam_source",
+            "label": "NOTAM 数据源",
+            "type": "select",
+            "default": "MANUAL_SCREENED",
+            "options": [
+                {"value": "MANUAL_SCREENED", "label": "LOCAL · 签派审校报文 (Q-Code + E-Item NLP)"},
+                {"value": "EXTERNAL_API", "label": "LIVE · 外部 FAA / AIS NOTAM API (需环境变量)"},
+            ],
+        },
+        {
             "name": "feed_status",
-            "label": "NOTAM 数据源模式 / 状态",
+            "label": "通告源审校状态",
             "type": "select",
             "default": "VERIFIED",
             "options": [
-                {"value": "VERIFIED", "label": "VERIFIED · 已校验 ICAO Q-Code / AIS 报文"},
-                {"value": "LIVE_API", "label": "LIVE_API · 外部 FAA / AIS NOTAM 接口"},
-                {"value": "EXPIRED", "label": "EXPIRED · 过期通告集（触发拦截）"},
-                {"value": "UNAVAILABLE", "label": "UNAVAILABLE · AIS 接口中断（触发拦截）"},
+                {"value": "VERIFIED", "label": "VERIFIED · 已核实有效"},
+                {"value": "EXPIRED", "label": "EXPIRED · 报文超期（触发阻断）"},
+                {"value": "UNAVAILABLE", "label": "UNAVAILABLE · 数据源中断（触发阻断）"},
             ],
         },
         {
             "name": "raw_notams",
-            "label": "ICAO Q-Code / 关键 NOTAM 报文",
+            "label": "原始 NOTAM 报文 (支持 Q 码与 E 项自由文本)",
             "type": "textarea",
-            "default": (
-                "A1042/26 NOTAMN Q) ZSHA/QFAXX/IV/NBO/A/000/999 A) ZSSS B) 2612010000 C) PERM E) RWY 36L/18R ALL FACILITIES NORMAL OPS\n"
-                "A1108/26 NOTAMN Q) ZBPE/QMXLC/IV/M/A/000/999 A) ZBAA B) 2612010000 C) PERM E) TWY E3 CLSD BTN E1 AND E4"
-            ),
+            "default": "A0812/26 NOTAMN Q) ZBPE/QMXLC/IV/M/A/000/999/4004N11635E005 A) ZBAA B) 2612240000 C) 2612312359 E) TWY B3 CLSD FOR WIP\nA0915/26 NOTAMN Q) ZSHA/QFAXX/IV/NBO/A/000/999/3112N12120E005 A) ZSSS B) 2612240000 C) 2612312359 E) BIRD ACTIVITY VICINITY AD",
         },
     ]
 
@@ -63,20 +72,23 @@ class NOTAMFilterNode(DispatchNode):
         allow_live = bool(ctx.get("allow_live_fetch", True))
         force_refresh = bool(ctx.get("force_refresh_external", False))
         task = inputs.get("flight_task")
+        ac = inputs.get("aircraft")
+        ac_code = ac.get("code") if isinstance(ac, dict) else None
 
+        source = str(params.get("notam_source", "MANUAL_SCREENED")).upper()
         feed_status = str(params.get("feed_status", "VERIFIED")).upper()
-        api_prov: Optional[Dict[str, Any]] = None
         bulletins: List[str] = []
+        api_prov: Optional[Dict[str, Any]] = None
 
-        if feed_status == "LIVE_API":
+        if source == "EXTERNAL_API":
             icaos = []
             if task:
                 for k in ("dep", "dest", "altn", "altn2", "takeoff_altn"):
                     if task.get(k):
                         icaos.append(task[k]["icao"])
-            live = _NOTAM_API.fetch_notams(icaos or ["ZBAA", "ZSSS"], allow_live=allow_live, force_refresh=force_refresh)
-            api_prov = live["provenance"]
-            bulletins = live.get("raw_notams", [])
+            resp = _NOTAM_API.fetch_notams(icaos or ["ZBAA", "ZSSS"], allow_live=allow_live, force_refresh=force_refresh)
+            bulletins = resp["notams"]
+            api_prov = resp["provenance"]
             data_status = "VALID" if api_prov["status"] == "OK" else api_prov["status"]
         else:
             raw = str(params.get("raw_notams") or "")
@@ -88,49 +100,59 @@ class NOTAMFilterNode(DispatchNode):
         expired_items = 0
         qcode_decoded = 0
         airspace_notams: List[Dict[str, Any]] = []
+        boundary_dts = []
 
         for item in bulletins:
-            p = parse_single_notam(item, ref_dt)
+            p = parse_single_notam(item, ref_dt, aircraft_code=ac_code)
             if p["qcode"]:
                 qcode_decoded += 1
-            if p["is_expired"]:
+            for ts_key in ("valid_from_utc", "valid_to_utc"):
+                if p.get(ts_key):
+                    dt = parse_iso_utc(p[ts_key])
+                    if dt and dt > ref_dt:
+                        boundary_dts.append(dt)
+
+            if p["is_expired"] or p["is_future"]:
                 expired_items += 1
-                alerts.append({"icao": p["icao"], "severity": "EXPIRED", "tag": "EXPIRED", "text": p["text"]})
+                alerts.append({"icao": p["icao"], "severity": "EXPIRED", "tag": "EXPIRED" if p["is_expired"] else "FUTURE", "text": p["text"]})
                 continue
 
-            entry = constraints.setdefault(
-                p["icao"],
-                {"runway_closed": False, "ils_unserviceable": False, "lda_override_m": None, "qcodes": [], "notes": []},
-            )
-            entry["notes"].append(p["text"])
-            if p["qcode"]:
-                entry["qcodes"].append(p["qcode"])
-            if p["runway_closed"]:
-                entry["runway_closed"] = True
-            if p["ils_unserviceable"]:
-                entry["ils_unserviceable"] = True
-            if p["lda_override_m"] is not None:
-                prev_lda = entry["lda_override_m"]
-                entry["lda_override_m"] = min(prev_lda, p["lda_override_m"]) if prev_lda else p["lda_override_m"]
-            if p["airspace_restricted"]:
-                airspace_notams.append(p)
+            if not (p["schedule_inactive"] or p["exempted_aircraft"]):
+                entry = constraints.setdefault(
+                    p["icao"],
+                    {"runway_closed": False, "ils_unserviceable": False, "lda_override_m": None, "qcodes": [], "notes": []},
+                )
+                entry["notes"].append(p["text"])
+                if p["qcode"]:
+                    entry["qcodes"].append(p["qcode"])
+                if p["runway_closed"]:
+                    entry["runway_closed"] = True
+                if p["ils_unserviceable"]:
+                    entry["ils_unserviceable"] = True
+                if p["lda_override_m"] is not None:
+                    prev_lda = entry["lda_override_m"]
+                    entry["lda_override_m"] = min(prev_lda, p["lda_override_m"]) if prev_lda else p["lda_override_m"]
+                if p["airspace_restricted"]:
+                    airspace_notams.append(p)
 
             alerts.append({"icao": p["icao"], "severity": p["severity"], "tag": p["tag"], "text": p["text"]})
 
+        earliest_boundary = min(boundary_dts) if boundary_dts else None
         digest = sha256_short(bulletins)
         if api_prov is not None:
             prov = {**api_prov, "status": data_status}
         else:
             prov = build_provenance(
-                provider="ais_notam_qcode",
+                provider="ais_notam_qcode_nlp",
                 mode="MANUAL_SCREENED" if feed_status == "VERIFIED" else feed_status,
                 status=data_status,
                 fetched_at_utc=iso_utc(ref_dt),
                 observed_at_utc=iso_utc(ref_dt),
+                expires_at_utc=iso_utc(earliest_boundary) if earliest_boundary else None,
                 dataset_version=f"NOTAM-{digest[:8]}",
                 content_sha256=digest,
                 detail=(
-                    f"{len(bulletins)} items ({qcode_decoded} Q-code, {expired_items} expired filtered)"
+                    f"{len(bulletins)} items ({qcode_decoded} Q-code + E-item NLP, {expired_items} inactive filtered)"
                     if data_status == "VALID"
                     else f"NOTAM feed {data_status}"
                 ),
@@ -153,12 +175,13 @@ class NOTAMFilterNode(DispatchNode):
         return {
             "notam_data": result,
             "_provenance": prov,
+            "_cache_valid_until_utc": iso_utc(earliest_boundary) if earliest_boundary else None,
             "_kpi": [
                 {"k": "STATUS", "v": data_status},
-                {"k": "Q-CODE", "v": f"{qcode_decoded}/{len(bulletins)}"},
+                {"k": "Q/NLP", "v": f"{qcode_decoded}/{len(bulletins)}"},
                 {"k": "IMPACT", "v": f"{high_cnt} HIGH" if high_cnt else "NOMINAL"},
-                {"k": "EXPIRED", "v": str(expired_items)},
+                {"k": "FILTERED", "v": str(expired_items)},
             ],
             "_ui": result,
-            "_summary": f"[{data_status}] {len(bulletins)} NOTAMs ({qcode_decoded} Q-Code) · {high_cnt} high impact",
+            "_summary": f"[{data_status}] {len(bulletins)} NOTAMs ({qcode_decoded} Q-Code + E-Item NLP) · {high_cnt} high impact",
         }

@@ -1,4 +1,4 @@
-"""RunwayPerfNode — Takeoff & Landing Runway Performance (Field Length, 2nd-Seg Climb, Obstacles, Contaminated Runway)."""
+"""RunwayPerfNode — CS-25 / CCAR-25.121 / ICAO GRF RWYCC 0-6 Takeoff & Landing Performance with Multi-Flap, Flex Temp & V-Speeds."""
 
 from __future__ import annotations
 
@@ -11,13 +11,13 @@ from aeroflow.physics.takeoff_landing import solve_runway_performance
 class RunwayPerfNode(DispatchNode):
     NODE_TYPE = "RunwayPerf"
     TITLE = "起降性能计算"
-    SUBTITLE = "Takeoff & Landing Perf"
+    SUBTITLE = "GRF RWYCC · Flex · V-Speeds"
     CATEGORY = "Performance & Fuel"
-    STANDARD_REF = "CCAR-25.121 / CCAR-121.189 / 121.195"
-    DESCRIPTION = "综合跑道可用长度（TORA/LDA）、密度高度、跑道坡度、道面污染（干/湿/积雪/积水）、二段爬升梯度与障碍物净空，计算实际受限最大起飞重量（Perf-MTOW）与着陆重量（Perf-MLW）。"
+    STANDARD_REF = "CCAR-25.121 / ICAO GRF / CCAR-121.189"
+    DESCRIPTION = "基于 ICAO GRF RWYCC 0–6 道面评估、净空道/停止道（CWY/SWY）、多襟翼自动择优、引气惩罚、刹车能量（VMBE）与胎速限制，输出受限 MTOW/MLW、灵活温度（Flex）及起飞 V1/VR/V2 速度。"
     SPEC_NOTES = [
-        "输出 Operational MTOW = min(结构限重, MEL限重, 场地长度限重, 二段爬升限重, 障碍物限重)。",
-        "支持接入 WeightBalance 与 ReleaseGate，替代单纯结构/MEL限重校验。",
+        "支持闭环耦合求解：接收实际收敛起飞全重（actual_tow_kg）后重算精确 Flex 减推力温度与 V1/VR/V2 速度。",
+        "RWYCC 0（积水冰面/摩擦系数极低）严格触发起降阻断门禁。",
     ]
     WIDGET = "rwy_perf_panel"
 
@@ -31,31 +31,63 @@ class RunwayPerfNode(DispatchNode):
     PARAMS = [
         {
             "name": "dep_surface",
-            "label": "起飞道面状态",
+            "label": "起飞道面 / GRF RWYCC",
             "type": "select",
             "default": "AUTO",
             "options": [
-                {"value": "AUTO", "label": "AUTO · 按 METAR 自动判定 (DRY/WET)"},
-                {"value": "DRY", "label": "DRY · 干跑道"},
-                {"value": "WET", "label": "WET · 湿跑道"},
-                {"value": "COMPACTED_SNOW", "label": "COMPACTED_SNOW · 压实雪道面"},
-                {"value": "STANDING_WATER", "label": "STANDING_WATER · 积水污染跑道"},
+                {"value": "AUTO", "label": "AUTO · 按实况判定 (RWYCC 6/5)"},
+                {"value": "DRY", "label": "RWYCC 6 · DRY 干跑道"},
+                {"value": "WET", "label": "RWYCC 5 · WET 湿跑道"},
+                {"value": "COMPACTED_SNOW", "label": "RWYCC 4 · 压实雪道面"},
+                {"value": "SLIPPERY_WET", "label": "RWYCC 3 · 湿滑/湿雪道面"},
+                {"value": "STANDING_WATER", "label": "RWYCC 2 · 积水/雪浆污染"},
+                {"value": "ICE", "label": "RWYCC 1 · 结冰道面"},
+                {"value": "WET_ICE_NIL", "label": "RWYCC 0 · 湿冰 (禁止起降)"},
             ],
         },
         {
             "name": "dest_surface",
-            "label": "着陆道面状态",
+            "label": "着陆道面 / GRF RWYCC",
             "type": "select",
             "default": "AUTO",
             "options": [
-                {"value": "AUTO", "label": "AUTO · 按 METAR 自动判定 (DRY/WET)"},
-                {"value": "DRY", "label": "DRY · 干跑道"},
-                {"value": "WET", "label": "WET · 湿跑道"},
-                {"value": "COMPACTED_SNOW", "label": "COMPACTED_SNOW · 压实雪道面"},
-                {"value": "STANDING_WATER", "label": "STANDING_WATER · 积水污染跑道"},
+                {"value": "AUTO", "label": "AUTO · 按实况判定 (RWYCC 6/5)"},
+                {"value": "DRY", "label": "RWYCC 6 · DRY 干跑道"},
+                {"value": "WET", "label": "RWYCC 5 · WET 湿跑道"},
+                {"value": "COMPACTED_SNOW", "label": "RWYCC 4 · 压实雪道面"},
+                {"value": "SLIPPERY_WET", "label": "RWYCC 3 · 湿滑/湿雪道面"},
+                {"value": "STANDING_WATER", "label": "RWYCC 2 · 积水/雪浆污染"},
+                {"value": "ICE", "label": "RWYCC 1 · 结冰道面"},
+                {"value": "WET_ICE_NIL", "label": "RWYCC 0 · 湿冰 (禁止起降)"},
+            ],
+        },
+        {
+            "name": "flap_setting",
+            "label": "起飞襟翼构型",
+            "type": "select",
+            "default": "AUTO",
+            "options": [
+                {"value": "AUTO", "label": "AUTO · 多襟翼自动择优 (FLAP 1/5/15)"},
+                {"value": "FLAP_1", "label": "FLAP 1 · 高原/二段爬升优先"},
+                {"value": "FLAP_5", "label": "FLAP 5 · 标准平衡构型"},
+                {"value": "FLAP_15", "label": "FLAP 15 · 短跑道场地优先"},
+            ],
+        },
+        {"name": "packs_on", "label": "空调组件引气 (Packs ON)", "type": "boolean", "default": True},
+        {
+            "name": "anti_ice",
+            "label": "发动机/机翼防冰引气",
+            "type": "select",
+            "default": "OFF",
+            "options": [
+                {"value": "OFF", "label": "OFF · 关闭防冰"},
+                {"value": "ENG", "label": "ENG · 仅发动机防冰"},
+                {"value": "ENG_WING", "label": "ENG+WING · 发动机+机翼防冰"},
             ],
         },
         {"name": "dep_slope_pct", "label": "起飞跑道坡度 (+上坡/-下坡)", "type": "number", "default": 0.0, "min": -2.0, "max": 2.0, "step": 0.2, "unit": "%"},
+        {"name": "clearway_m", "label": "起飞净空道 (CWY)", "type": "number", "default": 0, "min": 0, "max": 600, "step": 50, "unit": "m"},
+        {"name": "stopway_m", "label": "起飞停止道 (SWY)", "type": "number", "default": 0, "min": 0, "max": 300, "step": 30, "unit": "m"},
         {"name": "obstacle_height_ft", "label": "起飞净空障碍物高度", "type": "number", "default": 0, "min": 0, "max": 2000, "step": 50, "unit": "ft"},
         {"name": "obstacle_dist_m", "label": "障碍物距跑道端距离", "type": "number", "default": 4000, "min": 500, "max": 15000, "step": 500, "unit": "m"},
     ]
@@ -71,6 +103,7 @@ class RunwayPerfNode(DispatchNode):
         wx = inputs["wx_data"]
         notam = inputs.get("notam_data") or {"by_airport": {}}
         by_apt = notam.get("by_airport", {})
+        actual_tow = (context or {}).get("actual_tow_kg")
 
         perf = solve_runway_performance(
             aircraft=ac,
@@ -83,21 +116,28 @@ class RunwayPerfNode(DispatchNode):
             dep_surface=str(params.get("dep_surface", "AUTO")),
             dest_surface=str(params.get("dest_surface", "AUTO")),
             dep_slope_pct=float(params.get("dep_slope_pct") or 0.0),
+            clearway_m=float(params.get("clearway_m") or 0.0),
+            stopway_m=float(params.get("stopway_m") or 0.0),
             obstacle_height_ft=float(params.get("obstacle_height_ft") or 0.0),
             obstacle_dist_m=float(params.get("obstacle_dist_m") or 4000.0),
+            flap_setting=str(params.get("flap_setting", "AUTO")),
+            packs_on=bool(params.get("packs_on", True)),
+            anti_ice=str(params.get("anti_ice", "OFF")),
+            actual_tow_kg=float(actual_tow) if actual_tow else None,
         )
 
+        flex_lbl = f"FLX {perf['flex_temp_c']}°C" if perf["flex_temp_c"] is not None else "TOGA"
         return {
             "rwy_perf": perf,
             "_kpi": [
                 {"k": "PERF MTOW", "v": f"{perf['operational_mtow_kg']} kg"},
-                {"k": "TO LIMIT", "v": perf["to_limiting_factor"]},
-                {"k": "PERF MLW", "v": f"{perf['operational_mlw_kg']} kg"},
-                {"k": "SURFACE", "v": f"{perf['dep_surface'][:4]}/{perf['dest_surface'][:4]}"},
+                {"k": "FLAP / THR", "v": f"{perf['selected_flap'].replace('FLAP_', 'F')} · {flex_lbl}"},
+                {"k": "V1/VR/V2", "v": f"{perf['v1_kt']}/{perf['vr_kt']}/{perf['v2_kt']}"},
+                {"k": "RWYCC", "v": f"{perf['dep_rwycc']} / {perf['dest_rwycc']}"},
             ],
             "_ui": perf,
             "_summary": (
                 f"MTOW {perf['operational_mtow_kg']}kg ({perf['to_limiting_factor']}) · "
-                f"MLW {perf['operational_mlw_kg']}kg ({perf['ldg_limiting_factor']}) · 2ndSeg {perf['est_2seg_grad_pct']}%"
+                f"{perf['selected_flap']} {flex_lbl} · V {perf['v1_kt']}/{perf['vr_kt']}/{perf['v2_kt']} · RWYCC {perf['dep_rwycc']}/{perf['dest_rwycc']}"
             ),
         }

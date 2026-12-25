@@ -285,6 +285,16 @@ def parse_metar(
     if is_wet and temp_c <= 2:
         has_icing = True
 
+    # 7b. Multi-segment Runway Visual Range (RVR: e.g., R36L/0550N, R18R/0400V0800U, R04R/2400FT)
+    rvr_reports: List[Dict[str, Any]] = []
+    for rm in re.finditer(r"\bR(\d{2}[LRC]?)/([MP]?)(\d{4})(?:V([MP]?)(\d{4}))?(FT)?([UDN]?)\b", text):
+        rwy_id = rm.group(1)
+        val1 = int(rm.group(3))
+        is_ft = bool(rm.group(6))
+        rvr_m = round(val1 * 0.3048) if is_ft else val1
+        rvr_reports.append({"runway": rwy_id, "rvr_m": rvr_m, "trend": rm.group(7) or "N", "raw": rm.group(0)})
+    lowest_rvr_m = min((r["rvr_m"] for r in rvr_reports), default=None)
+
     wind_components = (
         compute_runway_wind_components(runway_hdg_deg, wind_dir_deg, wind_kt, gust_kt)
         if runway_hdg_deg is not None
@@ -316,10 +326,13 @@ def parse_metar(
         "is_expired": is_expired,
         "validation_errors": errors,
         "observed_at_utc": iso_utc(obs_dt),
+        "expires_at_utc": expires_iso,
         "age_min": age_min,
         "max_age_min": max_age_min,
         "cavok": cavok,
         "vis_m": vis_m,
+        "rvr_reports": rvr_reports,
+        "lowest_rvr_m": lowest_rvr_m,
         "ceiling_ft": ceiling_ft if (ceiling_ft is not None and is_valid_format) else (0 if not is_valid_format else 9999),
         "ceiling_m": ceiling_m,
         "wind_dir": wind_dir_str,

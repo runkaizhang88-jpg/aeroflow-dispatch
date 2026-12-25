@@ -1,4 +1,4 @@
-"""AircraftConfigNode — Loads airframe baseline with RVSM/PBN/ETOPS capabilities and SHA-256 versioning."""
+"""AircraftConfigNode — Loads airframe baseline with tail-specific DOW/DOI, Performance Factor (PF), and RVSM/PBN capabilities."""
 
 from __future__ import annotations
 
@@ -6,35 +6,40 @@ import copy
 from typing import Any, Dict, List, Optional
 
 from aeroflow.adapters.base import build_provenance, iso_utc, utc_now
-from aeroflow.data_store import list_aircraft_codes, load_aircraft_with_meta
+from aeroflow.data_store import list_aircraft_codes, load_aircraft
 from aeroflow.engine.types import DispatchNode
 
 
 class AircraftConfigNode(DispatchNode):
     NODE_TYPE = "AircraftConfig"
     TITLE = "航空器构型"
-    SUBTITLE = "Airframe Baseline"
+    SUBTITLE = "Tail-Specific Airframe & PF"
     CATEGORY = "Inputs"
-    STANDARD_REF = "FCOM / AFM Performance, RVSM & PBN"
-    DESCRIPTION = "加载机型结构限重、马赫性能、侧风包线、重心包线以及 RVSM / PBN / ETOPS 审定资质，并将 SHA-256 版本写入缓存签名。"
+    STANDARD_REF = "AFM / W&B Manual / BADA"
+    DESCRIPTION = "加载机型结构限重、性能与载重包线，支持单机称重差异（Tail DOW/DOI）、机龄耗油衰减因子（PF%）及 RVSM/PBN/ETOPS 资质配置。"
     SPEC_NOTES = [
-        "修改 data/aircraft/*.json 会自动改变版本哈希并精准失效下游缓存。",
-        "内置 RVSM、PBN (RNAV5/RNAV1/RNP1/RNP4) 及 ETOPS 构型基线，供 MELDeviation 动态扣减。",
+        "支持单机尾号 DOW/DOI 偏移及机龄耗油性能因子（PF%，如 +1.5%），下游 FuelPolicy 与 WeightBalance 自动继承。",
+        "兼容下游叠挂任意数量的 MEL / CDL 构型修正节点。",
     ]
-    INPUTS = []
     OUTPUTS = [{"name": "aircraft", "type": "AIRCRAFT", "label": "航空器构型"}]
+
+    def get_params(self) -> List[Dict[str, Any]]:
+        opts = []
+        for code in list_aircraft_codes():
+            ac = load_aircraft(code)
+            opts.append({"value": code, "label": f"{code} · {ac['name']}"})
+        return [
+            {"name": "aircraft_code", "label": "机型选择", "type": "select", "default": "B737-800", "options": opts},
+            {"name": "registration", "label": "机号 (Tail Reg)", "type": "string", "default": "B-5421"},
+            {"name": "dow_delta_kg", "label": "单机称重偏移 (DOW Δ)", "type": "number", "default": 0, "min": -1500, "max": 1500, "step": 20, "unit": "kg"},
+            {"name": "doi_delta", "label": "单机基准指数偏移 (DOI Δ)", "type": "number", "default": 0.0, "min": -3.0, "max": 3.0, "step": 0.1},
+            {"name": "performance_factor_pct", "label": "机龄耗油性能因子 (PF)", "type": "number", "default": 0.0, "min": -3.0, "max": 8.0, "step": 0.5, "unit": "%"},
+            {"name": "rvsm_capable", "label": "RVSM 运行资质", "type": "boolean", "default": True},
+        ]
 
     def cache_key_extras(self, params: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any]:
         code = str(params.get("aircraft_code", "B737-800"))
         return {"aircraft_version": context.get("dataset_versions", {}).get(f"aircraft:{code}", "")}
-
-    def get_params(self) -> List[Dict[str, Any]]:
-        opts = [{"value": c, "label": c} for c in list_aircraft_codes()]
-        return [
-            {"name": "aircraft_code", "label": "机型 (Type)", "type": "select", "default": "B737-800", "options": opts},
-            {"name": "registration", "label": "注册号 (Reg)", "type": "string", "default": "B-2091"},
-            {"name": "oew_adjust_kg", "label": "空机重量修正 (ΔOEW)", "type": "number", "default": 0, "min": -2000, "max": 2000, "step": 50, "unit": "kg"},
-        ]
 
     def execute(
         self,
@@ -42,59 +47,68 @@ class AircraftConfigNode(DispatchNode):
         params: Dict[str, Any],
         context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        code = str(params["aircraft_code"])
-        raw_ac, meta = load_aircraft_with_meta(code)
-        ac = copy.deepcopy(raw_ac)
-        reg = str(params.get("registration") or "B-0000").strip().upper()
-        oew_adj = float(params.get("oew_adjust_kg") or 0)
-
+        code = str(params.get("aircraft_code", "B737-800"))
+        ac = copy.deepcopy(load_aircraft(code))
+        reg = str(params.get("registration") or ac.get("default_reg", "B-1000")).strip().upper()
+        dow_delta = float(params.get("dow_delta_kg") or 0.0)
+        doi_delta = float(params.get("doi_delta") or 0.0)
+        pf_pct = float(params.get("performance_factor_pct") or 0.0)
         ac["registration"] = reg
-        ac["dataset_version"] = meta["dataset_version"]
-        ac["limits"]["oew_kg"] = round(ac["limits"]["oew_kg"] + oew_adj, 1)
-        lim = ac["limits"]
 
-        default_pbn = list(lim.get("pbn_specs") or ["RNAV5", "RNAV1", "RNP1", "RNP4", "RNP_APCH"])
+        lim = ac["limits"]
+        wb = ac["weight_balance"]
+        eff_oew = round(float(lim["oew_kg"]) + dow_delta)
+        eff_doi = round(float(wb["doi"]) + doi_delta, 2)
+        etops_cert = int(lim.get("etops_certified_min", 180 if float(lim["mtow_kg"]) > 150000 else 120))
+        pbn_list = list(lim.get("pbn_specs", ["RNAV5", "RNAV1", "RNP1", "RNP4"]))
         ac["effective"] = {
-            "oew_kg": float(lim["oew_kg"]),
-            "mtow_kg": float(lim["mtow_kg"]),
-            "mlw_kg": float(lim["mlw_kg"]),
-            "mzfw_kg": float(lim["mzfw_kg"]),
-            "max_cruise_fl": int(lim["max_cruise_fl"]),
-            "min_runway_m": int(lim["min_runway_m"]),
-            "max_crosswind_dry_kt": float(lim["max_crosswind_dry_kt"]),
-            "max_crosswind_wet_kt": float(lim["max_crosswind_wet_kt"]),
-            "max_tailwind_kt": float(lim["max_tailwind_kt"]),
+            "oew_kg": eff_oew,
+            "doi": eff_doi,
+            "performance_factor_pct": pf_pct,
+            "mzfw_kg": lim["mzfw_kg"],
+            "mtow_kg": lim["mtow_kg"],
+            "mlw_kg": lim["mlw_kg"],
+            "max_cruise_fl": lim["max_cruise_fl"],
+            "max_crosswind_dry_kt": lim["max_crosswind_dry_kt"],
+            "max_crosswind_wet_kt": lim["max_crosswind_wet_kt"],
+            "max_tailwind_kt": lim["max_tailwind_kt"],
+            "min_runway_m": lim["min_runway_m"],
+            "field_length_factor": 1.0,
             "cruise_burn_multiplier": 1.0,
             "taxi_fuel_add_kg": 0.0,
-            "field_length_factor": 1.0,
             "forbid_wet_runway": False,
             "forbid_icing": False,
             "forbid_thunderstorm": False,
             "forbid_etops": False,
-            "rvsm_capable": bool(lim.get("rvsm_certified", True)),
-            "pbn_specs": default_pbn,
-            "etops_certified_min": int(lim.get("etops_certified_min", 120)),
+            "rvsm_capable": bool(params.get("rvsm_capable", True)),
+            "pbn_specs": pbn_list,
+            "etops_certified_min": etops_cert,
+            "etops_max_min": etops_cert,
         }
         ac["active_mels"] = []
+        ac["mel_conflicts"] = []
+        ac["expired_mels"] = []
+        ac["unverified_om_mels"] = []
+        ac["mel_procedures"] = []
+        ac["notes"] = []
 
         prov = build_provenance(
-            provider=meta["provider"],
-            mode=meta["mode"],
+            provider="aeroflow_aircraft_db",
+            mode="TAIL_BASELINE",
             status="OK",
             fetched_at_utc=(context or {}).get("reference_utc") or iso_utc(utc_now()),
-            dataset_version=meta["dataset_version"],
-            content_sha256=meta["content_sha256"],
-            detail=f"{code} ({reg}) RVSM/PBN baseline",
+            dataset_version=f"AC-{code}-{(context or {}).get('dataset_versions', {}).get(f'aircraft:{code}', '')[:8]}",
+            detail=f"{code} ({reg}) DOW {eff_oew}kg PF {pf_pct:+.1f}% RVSM={ac['effective']['rvsm_capable']}",
         )
 
         return {
             "aircraft": ac,
             "_provenance": prov,
             "_kpi": [
-                {"k": "TYPE", "v": code},
-                {"k": "REG", "v": reg},
-                {"k": "MTOW", "v": f"{int(lim['mtow_kg'])} kg"},
-                {"k": "RVSM/ETOPS", "v": f"{'RVSM' if ac['effective']['rvsm_capable'] else 'NO'}/{ac['effective']['etops_certified_min']}m"},
+                {"k": "TYPE / REG", "v": f"{code} · {reg}"},
+                {"k": "DOW / PF", "v": f"{eff_oew}kg · {pf_pct:+.1f}%"},
+                {"k": "MTOW / MLW", "v": f"{lim['mtow_kg']}/{lim['mlw_kg']}"},
+                {"k": "RVSM/ETOPS", "v": f"{'Y' if ac['effective']['rvsm_capable'] else 'N'} / {etops_cert}m"},
             ],
-            "_summary": f"{code} ({reg}) · MTOW {int(lim['mtow_kg'])} kg · RVSM/PBN FULL",
+            "_summary": f"{code} ({reg}) · DOW {eff_oew}kg · PF {pf_pct:+.1f}% · MTOW {lim['mtow_kg']}kg",
         }

@@ -1,69 +1,78 @@
 {
   "NONE": {
     "id": "NONE",
-    "title": "NIL — Full Airworthy Configuration",
-    "ata": "00-00",
-    "category": "-",
-    "summary": "No active dispatch deviation.",
+    "kind": "NONE",
+    "title": "No Active MEL / CDL Deviation",
+    "ata": "NORMAL",
+    "category": "NONE",
+    "cat_days": 0,
+    "summary": "All systems and airframe fairings operational per standard AFM.",
+    "procedures": [],
+    "conflicts_with": [],
     "penalties": {}
   },
   "MEL-21-51-01": {
     "id": "MEL-21-51-01",
-    "title": "ATA 21-51-01 · Single Air Conditioning Pack Inop",
+    "kind": "MEL",
+    "title": "ATA 21-51-01 · Single Air Conditioning Pack Inoperative",
     "ata": "ATA 21",
     "category": "CAT C (10d)",
-    "summary": "Max cruise ceiling restricted to FL250; cruise fuel flow factor x1.08.",
+    "cat_days": 10,
+    "summary": "Max cruise FL250; cruise fuel burn +8%; MTOW -1200 kg. Conflicts with APU inop.",
+    "procedures": ["(O) Operate single pack in HIGH flow mode; verify cabin altitude <= 8000 ft.", "(M) Deactivate affected pack valve and placard flight deck panel."],
+    "conflicts_with": ["MEL-49-10-01"],
     "penalties": {
       "max_cruise_fl": 250,
-      "cruise_burn_multiplier": 1.08,
-      "operational_note": "Operations limited to FL250 or below; verify enroute fuel and terrain clearance."
-    }
-  },
-  "MEL-49-11-01": {
-    "id": "MEL-49-11-01",
-    "title": "ATA 49-11-01 · APU Inoperative",
-    "ata": "ATA 49",
-    "category": "CAT C (10d)",
-    "summary": "Requires external ASU/GPU support; taxi fuel +80 kg; ETOPS prohibited.",
-    "penalties": {
-      "taxi_fuel_add_kg": 80,
-      "forbid_etops": true,
-      "operational_note": "Confirm ground air start (ASU) and power (GPU); ETOPS dispatch prohibited without operable APU."
+      "burn_multiplier": 1.08,
+      "mtow_penalty_kg": 1200,
+      "operational_note": "Single-pack flight limited to FL250 due to cabin pressurization envelope."
     }
   },
   "MEL-32-42-01": {
     "id": "MEL-32-42-01",
-    "title": "ATA 32-42-01 · Anti-Skid System Inoperative",
+    "kind": "MEL",
+    "title": "ATA 32-42-01 · Anti-Skid Brake System Inoperative",
     "ata": "ATA 32",
     "category": "CAT C (10d)",
-    "summary": "MTOW -3500 kg, MLW -3000 kg; wet/contaminated runway prohibited; field length x1.35.",
+    "cat_days": 10,
+    "summary": "Wet/contaminated runways prohibited; MTOW -5500 kg; MLW -3800 kg; field factor x1.28.",
+    "procedures": ["(O) Apply anti-skid inoperative runway performance tables; dry runway only.", "(M) Pull and collar anti-skid circuit breakers."],
+    "conflicts_with": ["MEL-27-51-02"],
     "penalties": {
-      "mtow_penalty_kg": 3500,
-      "mlw_penalty_kg": 3000,
       "forbid_wet_runway": true,
-      "field_length_factor": 1.35,
-      "operational_note": "Dry runway only. Prohibited when active precipitation or wet/contaminated surface is reported."
+      "mtow_penalty_kg": 5500,
+      "mlw_penalty_kg": 3800,
+      "min_runway_m": 2800,
+      "field_length_factor": 1.28,
+      "operational_note": "Dispatch strictly prohibited on wet, icy, or contaminated runways."
     }
   },
-  "MEL-30-41-01": {
-    "id": "MEL-30-41-01",
-    "title": "ATA 30-41-01 · Single Side Window Heat Inop",
-    "ata": "ATA 30",
+  "MEL-49-10-01": {
+    "id": "MEL-49-10-01",
+    "kind": "MEL",
+    "title": "ATA 49-10-01 · Auxiliary Power Unit (APU) Inoperative",
+    "ata": "ATA 49",
     "category": "CAT C (10d)",
-    "summary": "Max altitude FL290; fuel factor x1.03; known/forecast icing prohibited.",
+    "cat_days": 10,
+    "summary": "Taxi fuel +180 kg; ETOPS prohibited; conflicts with Single Pack Inop.",
+    "procedures": ["(O) Verify ground air/power cart availability at DEP/DEST/ALTN.", "(M) Secure APU bleed valve closed and deactivate fuel shutoff."],
+    "conflicts_with": ["MEL-21-51-01"],
     "penalties": {
-      "max_cruise_fl": 290,
-      "cruise_burn_multiplier": 1.03,
-      "forbid_icing": true,
-      "operational_note": "Flight into known or forecast icing conditions prohibited; ceiling capped at FL290."
+      "taxi_fuel_add_kg": 180,
+      "forbid_etops": true,
+      "operational_note": "Requires external GPU/ASU at departure and destination; ETOPS prohibited."
     }
   },
   "MEL-27-51-02": {
     "id": "MEL-27-51-02",
+    "kind": "MEL",
     "title": "ATA 27-51-02 · Automatic Speedbrake Inoperative",
     "ata": "ATA 27",
     "category": "CAT C (10d)",
-    "summary": "MLW -1500 kg; minimum runway length increased to 2600 m; landing factor x1.15.",
+    "cat_days": 10,
+    "summary": "MLW -1500 kg; min runway 2600 m; landing factor x1.15. Conflicts with Anti-Skid Inop.",
+    "procedures": ["(O) Deploy speedbrakes manually immediately upon main gear touchdown."],
+    "conflicts_with": ["MEL-32-42-01"],
     "penalties": {
       "mlw_penalty_kg": 1500,
       "min_runway_m": 2600,
@@ -73,36 +82,81 @@
   },
   "MEL-34-43-01": {
     "id": "MEL-34-43-01",
+    "kind": "MEL",
     "title": "ATA 34-43-01 · Weather Radar System Inoperative",
     "ata": "ATA 34",
     "category": "CAT C (10d)",
+    "cat_days": 10,
     "summary": "Operations into forecast thunderstorm / convective activity prohibited.",
+    "procedures": ["(O) Verify zero convective SIGMET / TS along route and terminals."],
+    "conflicts_with": [],
     "penalties": {
       "forbid_thunderstorm": true,
-      "operational_note": "Dispatch prohibited if thunderstorm or hazardous convective weather is forecast along route/terminals."
+      "operational_note": "Dispatch prohibited if thunderstorm or hazardous convective weather is forecast."
     }
   },
   "MEL-34-11-01": {
     "id": "MEL-34-11-01",
+    "kind": "MEL",
     "title": "ATA 34-11-01 · Primary ADC / Altimeter Channel Inop (Non-RVSM)",
     "ata": "ATA 34",
     "category": "CAT C (10d)",
+    "cat_days": 10,
     "summary": "RVSM capability revoked; max cruise restricted below RVSM airspace (FL280).",
+    "procedures": ["(O) Remove 'W' from ICAO FPL Item 10a; file FL280 or below.", "(M) Switch air data source selector to standby channel."],
+    "conflicts_with": [],
     "penalties": {
       "rvsm_revoked": true,
       "max_cruise_fl": 280,
-      "operational_note": "Aircraft disqualified from RVSM airspace (FL290-FL410). File FL280 or below."
+      "operational_note": "Aircraft disqualified from RVSM airspace (FL290-FL410 / 8900m-12500m)."
     }
   },
   "MEL-34-36-01": {
     "id": "MEL-34-36-01",
+    "kind": "MEL",
     "title": "ATA 34-36-01 · Single GNSS / FMS Channel Degraded (Non-RNP1)",
     "ata": "ATA 34",
     "category": "CAT C (10d)",
+    "cat_days": 10,
     "summary": "PBN capability downgraded to RNAV5 only; RNP1 / RNP4 / RNP_APCH prohibited.",
+    "procedures": ["(O) Amend ICAO FPL Item 18 PBN/ codes; avoid RNP1/RNP4 corridors."],
+    "conflicts_with": [],
     "penalties": {
       "pbn_revoked": ["RNP1", "RNP4", "RNP_APCH"],
-      "operational_note": "Navigation performance degraded; verify route and terminal procedures do not require RNP1/RNP4."
+      "operational_note": "Navigation performance degraded; verify route does not require RNP1/RNP4."
+    }
+  },
+  "CDL-57-10-01": {
+    "id": "CDL-57-10-01",
+    "kind": "CDL",
+    "title": "CDL 57-10-01 · One Winglet / Sharklet Missing",
+    "ata": "ATA 57 (CDL)",
+    "category": "CDL (PERM/120d)",
+    "cat_days": 120,
+    "summary": "Aerodynamic drag penalty: cruise fuel burn +3.5%, MTOW -900 kg, MLW -500 kg.",
+    "procedures": ["(M) Inspect wingtip attachment fittings and install aerodynamic cap.", "(O) Apply CDL +3.5% fuel burn & takeoff weight decrement."],
+    "conflicts_with": [],
+    "penalties": {
+      "burn_multiplier": 1.035,
+      "mtow_penalty_kg": 900,
+      "mlw_penalty_kg": 500,
+      "operational_note": "CDL airframe fairing removal increases induced drag across climb and cruise."
+    }
+  },
+  "CDL-52-01-01": {
+    "id": "CDL-52-01-01",
+    "kind": "CDL",
+    "title": "CDL 52-01-01 · Flap Track Fairing Tailcone Missing",
+    "ata": "ATA 52 (CDL)",
+    "category": "CDL (PERM/120d)",
+    "cat_days": 120,
+    "summary": "Parasitic drag penalty: cruise fuel burn +1.5%, MTOW -350 kg.",
+    "procedures": ["(M) Verify undamaged flap jackscrew and secure remaining fairing structure."],
+    "conflicts_with": [],
+    "penalties": {
+      "burn_multiplier": 1.015,
+      "mtow_penalty_kg": 350,
+      "operational_note": "CDL minor fairing loss requires +1.5% fuel factor and weight decrement."
     }
   }
 }

@@ -1,0 +1,148 @@
+"""
+ICAO Doc 4444 Flight Plan (FPL Items 3-19) & AFTN / ACARS Dispatch Uplink Generator.
+
+Automatically maps aircraft capabilities, active MEL degradations (RVSM / PBN),
+China Metric RVSM vs Imperial speed/level groups, FIR boundary EETs, and
+Item 18 PBN/NAV/DOF/REG/SEL/RMK indicators.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any, Dict, List
+
+
+def _map_pbn_codes(pbn_specs: List[str]) -> str:
+    """Map AeroFlow PBN capabilities to official ICAO Item 18 PBN/ 2-char codes."""
+    code_map = {
+        "RNAV5": "B1",  # RNAV 5 GNSS
+        "RNAV1": "D1",  # RNAV 1 GNSS
+        "RNP1": "O1",   # Basic RNP 1 GNSS
+        "RNP4": "L1",   # RNP 4 Oceanic/Remote
+        "RNP_APCH": "S1",
+    }
+    codes = [code_map[s] for s in pbn_specs if s in code_map]
+    return "".join(sorted(set(codes))) or "B2"
+
+
+def generate_icao_fpl(ofp: Dict[str, Any]) -> Dict[str, Any]:
+    """Generate official ICAO FPL (Items 3-19) and formatted AFTN/ACARS uplink strings from an OFP release."""
+    flight_no = str(ofp.get("flight_no", "AFL101")).upper()
+    ac_code = str(ofp.get("aircraft_code", "B737-800")).upper()
+    reg = str(ofp.get("registration", "B1000")).replace("-", "").upper()
+    dep = str(ofp.get("dep_icao", "ZBAA")).upper()
+    dest = str(ofp.get("dest_icao", "ZSSS")).upper()
+    altn1 = str(ofp.get("altn_icao", "ZSHC")).upper()
+    altn2 = str(ofp.get("altn2_icao") or "").upper()
+    to_altn = str(ofp.get("takeoff_altn_icao") or "").upper()
+
+    # ICAO type designator & Wake Turbulence Category
+    icao_type_map = {
+        "B737-800": ("B738", "M"),
+        "A320-214": ("A320", "M"),
+        "C919-STD": ("C919", "M"),
+        "B787-9":   ("B789", "H"),
+    }
+    icao_type, wtc = icao_type_map.get(ac_code, (ac_code[:4], "M"))
+
+    # Item 10a/10b Equipment & Surveillance dynamically reflects RVSM / PBN MEL status
+    rvsm = bool(ofp.get("rvsm_capable", True))
+    pbn_specs = list(ofp.get("pbn_specs") or ["RNAV5", "RNAV1", "RNP1"])
+    item10a = "SDE2E3FGHIJ3J5M1R" + ("W" if rvsm else "") + "XY"
+    item10b = "LB1D1"
+    pbn_str = _map_pbn_codes(pbn_specs)
+
+    # Item 13 EOBT
+    ref_utc = str(ofp.get("reference_utc") or ofp.get("generated_utc") or "")
+    try:
+        dt = datetime.fromisoformat(ref_utc.replace("Z", "+00:00")).astimezone(timezone.utc)
+    except Exception:
+        dt = datetime.now(timezone.utc)
+    eobt = dt.strftime("%H%M")
+    dof = dt.strftime("%y%m%d")
+
+    # Item 15 Speed & Initial Level (Metric S1070 for CAAC Metric RVSM, F350 for Imperial)
+    tas_kt = int(ofp.get("cruise_tas_kt") or 450)
+    airspace_sys = str(ofp.get("airspace_system") or "")
+    if airspace_sys == "CAAC_METRIC_RVSM" and ofp.get("assigned_meters"):
+        lvl_str = f"S{int(ofp['assigned_meters']) // 10:04d}"
+    else:
+        lvl_str = f"F{int(ofp.get('effective_fl', 350)):03d}"
+    route_str = str(ofp.get("airway_spec") or "DCT")
+    item15 = f"N{tas_kt:04d}{lvl_str} {route_str}"
+
+    # Item 16 EET & Alternates
+    eh, em = divmod(int(ofp.get("eet_min", 90)), 60)
+    eet_hhmm = f"{eh:02d}{em:02d}"
+    item16 = f"{dest}{eet_hhmm} {altn1}" + (f" {altn2}" if altn2 else "")
+
+    # Item 18 FIR EETs & Remarks
+    firs_eet: List[str] = []
+    seen_firs = set()
+    for lg in ofp.get("navlog") or []:
+        fir = str(lg.get("fir") or "")
+        if fir and fir != "DEFAULT" and fir not in seen_firs:
+            seen_firs.add(fir)
+            ch, cm = divmod(int(lg.get("cum_min", 0)), 60)
+            firs_eet.append(f"{fir}{ch:02d}{cm:02d}")
+    eet_field = f"EET/{' '.join(firs_eet)}" if firs_eet else ""
+    to_altn_rmk = f" TALT/{to_altn}" if to_altn else ""
+    step = ofp.get("step_climb") or {}
+    step_rmk = f" STEP/FL{step['step_fl']}" if step.get("step_climb_recommended") else ""
+    item18 = f"PBN/{pbn_str} NAV/RNVD1E2A1 DOF/{dof} REG/{reg} {eet_field} OPR/AEROFLOW{to_altn_rmk}{step_rmk} RMK/TCAS EQUIPPED".strip()
+
+    # Item 19 Endurance & POB
+    end_min = int(ofp.get("endurance_min") or (int(ofp.get("eet_min", 90)) + 90))
+    end_h, end_m = divmod(end_min, 60)
+    pob = int(ofp.get("total_pax") or 150) + 6
+    item19 = f"E/{end_h:02d}{end_m:02d} P/{pob:03d} R/UVE S/M J/L D/02 100 C ORANGE A/WHITE BLUE"
+
+    fpl_text = "\n".join(
+        [
+            f"(FPL-{flight_no}-IS",
+            f"-{icao_type}/{wtc}-{item10a}/{item10b}",
+            f"-{dep}{eobt}",
+            f"-{item15}",
+            f"-{item16}",
+            f"-{item18}",
+            f"-{item19})",
+        ]
+    )
+
+    aftn_msg = "\n".join(
+        [
+            f"ZCZC AFL{eobt}",
+            f"FF {dep}ZTZX {dest}ZTZX {altn1}ZTZX",
+            f"{dt.strftime('%d%H%M')} {dep}AFLO",
+            fpl_text,
+            "NNNN",
+        ]
+    )
+
+    acars_uplink = "\n".join(
+        [
+            f"ACARS DISPATCH UPLINK · {flight_no} · {dep}-{dest} · {dt.strftime('%d%b%y').upper()}",
+            f"REG {reg} ({icao_type}) · CI {ofp.get('cost_index', 35)} · {lvl_str} · BLOCK {ofp.get('block_fuel_kg', 0)}KG",
+            f"ROUTE: {route_str}",
+            f"ALTN: {altn1}" + (f"/{altn2}" if altn2 else "") + (f" · TO-ALTN: {to_altn}" if to_altn else ""),
+            f"ZFW {ofp.get('zfw_kg', 0)}KG · TOW {ofp.get('tow_kg', 0)}KG · CG {ofp.get('tow_mac', 0)}% · TRIM {ofp.get('stab_trim_units', 0)}U",
+            f"AUDIT #{str(ofp.get('audit_hash', '00000000'))[:12]} · VERDICT {ofp.get('decision', 'GO')}",
+        ]
+    )
+
+    return {
+        "icao_fpl": fpl_text,
+        "aftn_message": aftn_msg,
+        "acars_uplink": acars_uplink,
+        "items": {
+            "item7": flight_no,
+            "item8": "IS",
+            "item9": f"{icao_type}/{wtc}",
+            "item10": f"{item10a}/{item10b}",
+            "item13": f"{dep}{eobt}",
+            "item15": item15,
+            "item16": item16,
+            "item18": item18,
+            "item19": item19,
+        },
+    }

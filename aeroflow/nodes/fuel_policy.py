@@ -1,28 +1,28 @@
-"""FuelPolicyNode — Iterative CCAR-121 / ICAO Annex 6 fuel solver with Step-Climb, 4D climb/descent winds, and CCAR-121.631 Redispatch."""
+"""FuelPolicyNode v3.0 — Iterative Fuel, 3% ERA, Isolated Aerodrome Reserve, Tankering Economics, Redispatch & 3-Scenario ETOPS CFS."""
 
 from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
 from aeroflow.engine.types import DispatchNode
-from aeroflow.physics.performance import solve_iterative_fuel_plan
+from aeroflow.physics.performance import evaluate_tankering, solve_iterative_fuel_plan
 
 
 class FuelPolicyNode(DispatchNode):
     NODE_TYPE = "FuelPolicy"
     TITLE = "燃油政策解算"
-    SUBTITLE = "Iterative / Redispatch Fuel"
+    SUBTITLE = "Fuel · Tankering · Redispatch"
     CATEGORY = "Performance & Fuel"
-    STANDARD_REF = "CCAR-121.659 / 121.631 / AC-121-FS-136"
-    DESCRIPTION = "消费唯一 PayloadManifest 无油重量执行机重-耗油不动点迭代，融入阶梯爬升省油、爬升/下降风场、双备降最远计油与 CCAR-121.631 二次放行（Redispatch）算法。"
+    STANDARD_REF = "CCAR-121.631 / 121.645 / ICAO Annex 6"
+    DESCRIPTION = "基于统一载重舱单 ZFW、机龄性能因子（PF）、阶梯爬升节油、二次放行（Redispatch）、3% ERA/孤立机场政策与经济背油（Tankering）算法进行重量-耗油迭代收敛。"
     SPEC_NOTES = [
-        "单一重量来源：严格读取 PayloadManifest.zfw_kg 与 manifest_hash，供 ReleaseGate 执行 DATA-SYNC 校验。",
-        "CCAR-121.631 二次放行：启用后将不可预期燃油按决策点（DP）至最终目的地航段计算，同步校验至初始目的地备降余油。",
-        "ETP 临界燃油校核：自动比对起飞剩油与 ETP 单发临界改航所需燃油（CFS）。",
+        "支持 CCAR-121.645 常规 5%/10%、3% ERA 不可预期油量以及孤立机场 2 小时巡航储备油政策。",
+        "经济背油（Tankering）：对比起降两地航油单价与多载油引起的额外巡航耗油，自动输出推荐背油量与净省美元。",
     ]
     WIDGET = "fuel_bar"
 
     INPUTS = [
+        {"name": "flight_task", "type": "FLIGHT_TASK", "label": "航班计划", "optional": True},
         {"name": "aircraft", "type": "AIRCRAFT", "label": "航空器构型"},
         {"name": "payload_manifest", "type": "PAYLOAD_MANIFEST", "label": "业载舱单"},
         {"name": "route_nav", "type": "ROUTE_NAV", "label": "航路领航"},
@@ -31,19 +31,25 @@ class FuelPolicyNode(DispatchNode):
     OUTPUTS = [{"name": "fuel_plan", "type": "FUEL_PLAN", "label": "燃油解算"}]
     PARAMS = [
         {
-            "name": "contingency_policy",
-            "label": "不可预期燃油政策",
+            "name": "contingency_rule",
+            "label": "不可预期油量政策",
             "type": "select",
-            "default": "5pct",
+            "default": "INTL_5PCT",
             "options": [
-                {"value": "10pct", "label": "CCAR-121 标准 · 10% Trip"},
-                {"value": "5pct", "label": "AC-121-FS-136 优化 · 5% Trip"},
+                {"value": "DOMESTIC_FIXED", "label": "CCAR 国内标准 (5% 航程油, ≥5min)"},
+                {"value": "INTL_5PCT", "label": "ICAO Annex 6 国际标准 (5% Trip)"},
+                {"value": "ERA_3PCT", "label": "3% ERA / 统计不可预期油量 (3% Trip)"},
+                {"value": "CONSERVATIVE_10PCT", "label": "高风险保守策略 (10% Trip)"},
+                {"value": "ISOLATED_2HR", "label": "CCAR-121.645 孤立机场 (2h 巡航备油)"},
             ],
         },
-        {"name": "enable_redispatch", "label": "启用 CCAR-121.631 二次放行 (Redispatch)", "type": "boolean", "default": False},
-        {"name": "redispatch_dp_frac", "label": "二次放行决策点位置 (DP 航程占比)", "type": "number", "default": 0.65, "min": 0.45, "max": 0.85, "step": 0.05, "unit": "x"},
-        {"name": "extra_fuel_kg", "label": "机长/签派额外燃油 (Extra)", "type": "number", "default": 400, "min": 0, "max": 20000, "step": 100, "unit": "kg"},
-        {"name": "taxi_extra_min", "label": "预期地面拥堵增滑时间", "type": "number", "default": 5, "min": 0, "max": 45, "step": 5, "unit": "min"},
+        {"name": "enable_redispatch", "label": "启用二次放行油量优化 (CCAR-121.631)", "type": "boolean", "default": False},
+        {"name": "extra_fuel_kg", "label": "机长/签派额外燃油", "type": "number", "default": 300, "min": 0, "max": 12000, "step": 100, "unit": "kg"},
+        {"name": "taxi_extra_min", "label": "预计地面滑行延误增量", "type": "number", "default": 0, "min": 0, "max": 60, "step": 5, "unit": "min"},
+        {"name": "apu_ground_min", "label": "地面 APU 运行时长", "type": "number", "default": 25, "min": 0, "max": 90, "step": 5, "unit": "min"},
+        {"name": "dep_fuel_price_usd_kg", "label": "起飞场航油单价 (背油计算)", "type": "number", "default": 0.85, "min": 0.3, "max": 3.0, "step": 0.05, "unit": "$/kg"},
+        {"name": "dest_fuel_price_usd_kg", "label": "目的地航油单价 (背油计算)", "type": "number", "default": 0.85, "min": 0.3, "max": 3.0, "step": 0.05, "unit": "$/kg"},
+        {"name": "apply_tankering", "label": "自动采纳经济背油建议", "type": "boolean", "default": False},
     ]
 
     def execute(
@@ -52,78 +58,112 @@ class FuelPolicyNode(DispatchNode):
         params: Dict[str, Any],
         context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        task = inputs.get("flight_task") or {}
         ac = inputs["aircraft"]
         manifest = inputs["payload_manifest"]
         route = inputs["route_nav"]
         altn = inputs["altn_policy"]
 
-        policy = str(params.get("contingency_policy", "5pct"))
-        cont_pct = 0.05 if policy == "5pct" else 0.10
-        redispatch_on = bool(params.get("enable_redispatch", False))
-        dp_frac = float(params.get("redispatch_dp_frac") or 0.65)
-        # Under CCAR-121.631 Redispatch, contingency applies from Decision Point (DP) to final DEST
-        redisp_cont_frac = max(0.35, 1.0 - dp_frac) if redispatch_on else 1.0
+        rule = str(params.get("contingency_rule", "INTL_5PCT"))
+        isolated = rule == "ISOLATED_2HR"
+        pct = {"DOMESTIC_FIXED": 0.05, "INTL_5PCT": 0.05, "ERA_3PCT": 0.03, "CONSERVATIVE_10PCT": 0.10, "ISOLATED_2HR": 0.05}.get(rule, 0.05)
 
         gov_slot = altn.get("governing_altn_slot", "ALTN1")
         gov_icao = altn.get("governing_altn_icao", route["altn"]["icao"])
         if gov_slot == "ALTN2" and route.get("altn2_eet_min") is not None:
-            altn_eet_for_fuel = route["altn2_eet_min"]
+            altn_eet_for_fuel = float(route["altn2_eet_min"])
         else:
-            altn_eet_for_fuel = route["altn_eet_min"]
+            altn_eet_for_fuel = float(route["altn_eet_min"])
 
-        step_save = float(route.get("step_climb", {}).get("est_fuel_saved_kg", 0))
-        route_for_solver = {**route, "altn_eet_min": altn_eet_for_fuel}
+        step_save = float((route.get("step_climb") or {}).get("est_fuel_saved_kg", 0.0))
+        redispatch_req = bool(params.get("enable_redispatch", False)) and (
+            bool(task.get("redispatch_dest1")) or float(route["route_dist_nm"]) >= 2500.0
+        )
+        redispatch_frac = 0.55 if redispatch_req else 1.0
+        base_extra = float(params.get("extra_fuel_kg") or 0.0)
+        taxi_extra = float(params.get("taxi_extra_min") or 0.0)
+        apu_min = float(params.get("apu_ground_min") or 25.0)
 
         plan = solve_iterative_fuel_plan(
             aircraft=ac,
-            route=route_for_solver,
-            alternate_required=bool(altn["alternate_required"]),
+            route=route,
+            alternate_required=bool(altn["alternate_required"]) and not isolated,
             est_zfw_kg=float(manifest["zfw_kg"]),
-            contingency_pct=cont_pct,
-            extra_fuel_kg=float(params.get("extra_fuel_kg") or 0),
-            taxi_extra_min=float(params.get("taxi_extra_min") or 0),
+            contingency_pct=pct,
+            extra_fuel_kg=base_extra,
+            taxi_extra_min=taxi_extra,
+            altn_eet_override_min=altn_eet_for_fuel,
             step_climb_saving_kg=step_save,
-            redispatch_contingency_frac=redisp_cont_frac,
+            redispatch_contingency_frac=redispatch_frac,
+            isolated_aerodrome=isolated,
+            apu_ground_min=apu_min,
         )
 
-        # Compute standard baseline contingency delta when Redispatch is enabled
+        # Economic Fuel Tankering evaluation
+        eff = ac["effective"]
+        mlw_margin = max(0.0, float(eff["mlw_kg"]) - (float(manifest["zfw_kg"]) + plan["takeoff_fuel_kg"] - plan["trip_kg"]) - 400.0)
+        tank_margin = max(0.0, float(plan["max_fuel_kg"]) - plan["block_fuel_kg"] - 300.0)
+        tanker_eval = evaluate_tankering(
+            dep_fuel_price_usd_kg=float(params.get("dep_fuel_price_usd_kg") or 0.85),
+            dest_fuel_price_usd_kg=float(params.get("dest_fuel_price_usd_kg") or 0.85),
+            eet_min=float(route["eet_min"]),
+            burn_sensitivity_per_1000kg=float(ac["performance"]["burn_sensitivity_per_1000kg"]),
+            max_tanker_margin_kg=min(mlw_margin, tank_margin),
+        )
+        if bool(params.get("apply_tankering", False)) and tanker_eval["recommended"]:
+            plan = solve_iterative_fuel_plan(
+                aircraft=ac,
+                route=route,
+                alternate_required=bool(altn["alternate_required"]) and not isolated,
+                est_zfw_kg=float(manifest["zfw_kg"]),
+                contingency_pct=pct,
+                extra_fuel_kg=base_extra + float(tanker_eval["tanker_fuel_kg"]),
+                taxi_extra_min=taxi_extra,
+                altn_eet_override_min=altn_eet_for_fuel,
+                step_climb_saving_kg=step_save,
+                redispatch_contingency_frac=redispatch_frac,
+                isolated_aerodrome=isolated,
+                apu_ground_min=apu_min,
+            )
+
+        # Quantify CCAR-121.631 Redispatch savings vs standard 10% international reserve
         redispatch_saved_kg = 0
-        if redispatch_on:
+        if redispatch_req:
             std_plan = solve_iterative_fuel_plan(
                 aircraft=ac,
-                route=route_for_solver,
+                route=route,
                 alternate_required=bool(altn["alternate_required"]),
                 est_zfw_kg=float(manifest["zfw_kg"]),
-                contingency_pct=cont_pct,
-                extra_fuel_kg=float(params.get("extra_fuel_kg") or 0),
-                taxi_extra_min=float(params.get("taxi_extra_min") or 0),
+                contingency_pct=max(pct, 0.10),
+                extra_fuel_kg=base_extra,
+                taxi_extra_min=taxi_extra,
+                altn_eet_override_min=altn_eet_for_fuel,
                 step_climb_saving_kg=step_save,
                 redispatch_contingency_frac=1.0,
+                isolated_aerodrome=False,
+                apu_ground_min=apu_min,
             )
             redispatch_saved_kg = max(0, std_plan["block_fuel_kg"] - plan["block_fuel_kg"])
 
-        # ETP Critical Fuel Scenario check (fuel remaining at ETP >= OEI diversion CFS fuel)
         etp = route.get("etp") or {}
-        etp_frac = float(etp.get("etp_frac", 0.5))
-        rem_at_etp_kg = round(plan["takeoff_fuel_kg"] - plan["trip_kg"] * etp_frac)
         cfs_req_kg = int(etp.get("cfs_fuel_required_kg", 0))
-        etp_cfs_ok = rem_at_etp_kg >= cfs_req_kg
+        etp_fob_kg = round(plan["takeoff_fuel_kg"] - plan["trip_kg"] * float(etp.get("etp_frac", 0.5)))
+        etp_cfs_ok = True if not etp.get("etops_required") else (etp_fob_kg >= cfs_req_kg)
 
-        plan["policy_code"] = (
-            ("REDISPATCH " if redispatch_on else "")
-            + ("5% OPT (AC-121-FS-136)" if policy == "5pct" else "10% STD (CCAR-121)")
-        )
-        plan["redispatch_enabled"] = redispatch_on
-        plan["redispatch_dp_frac"] = dp_frac if redispatch_on else None
+        plan["policy_code"] = f"{rule}+REDISP" if redispatch_req else rule
+        plan["redispatch_enabled"] = redispatch_req
+        plan["redispatch_dest1_icao"] = task["redispatch_dest1"]["icao"] if (redispatch_req and task.get("redispatch_dest1")) else None
         plan["redispatch_saved_kg"] = redispatch_saved_kg
-        plan["rem_fuel_at_etp_kg"] = rem_at_etp_kg
+        plan["tankering"] = tanker_eval
+        plan["etp_fob_kg"] = etp_fob_kg
         plan["cfs_fuel_required_kg"] = cfs_req_kg
+        plan["cfs_governing_scenario"] = etp.get("cfs_governing_scenario", "OEI_DRIFTDOWN_KG")
         plan["etp_cfs_ok"] = etp_cfs_ok
         plan["zfw_kg"] = manifest["zfw_kg"]
         plan["payload_kg"] = manifest["payload_kg"]
         plan["manifest_hash"] = manifest["manifest_hash"]
-        plan["governing_altn_icao"] = gov_icao
-        plan["governing_altn_eet_min"] = altn_eet_for_fuel if altn["alternate_required"] else 0
+        plan["governing_altn_icao"] = "ISOLATED" if isolated else gov_icao
+        plan["governing_altn_eet_min"] = altn_eet_for_fuel if (altn["alternate_required"] and not isolated) else 0
 
         segments = [
             {"key": "trip", "label": "TRIP", "kg": plan["trip_kg"], "color": "#38bdf8"},
@@ -140,7 +180,7 @@ class FuelPolicyNode(DispatchNode):
             "_kpi": [
                 {"k": "BLOCK", "v": f"{plan['block_fuel_kg']} kg"},
                 {"k": "TRIP", "v": f"{plan['trip_kg']} kg"},
-                {"k": "ALTN FUEL", "v": f"{plan['alternate_kg']} ({gov_icao})"},
+                {"k": "ALTN FUEL", "v": f"{plan['alternate_kg']} ({plan['governing_altn_icao']})"},
                 {"k": "ZFW SYNC", "v": f"{manifest['zfw_kg']} kg"},
             ],
             "_ui": {
@@ -153,11 +193,13 @@ class FuelPolicyNode(DispatchNode):
                 "weight_burn_multiplier": plan["weight_burn_multiplier"],
                 "step_climb_saving_kg": plan["step_climb_saving_kg"],
                 "redispatch_saved_kg": redispatch_saved_kg,
+                "tankering": tanker_eval,
                 "segments": segments,
             },
             "_summary": (
-                f"BLOCK {plan['block_fuel_kg']}kg · TRIP {plan['trip_kg']}kg · ALTN->{gov_icao}"
+                f"BLOCK {plan['block_fuel_kg']}kg · TRIP {plan['trip_kg']}kg · ALTN->{plan['governing_altn_icao']}"
                 + (f" · STEP-{int(step_save)}kg" if step_save > 0 else "")
                 + (f" · REDISP-{redispatch_saved_kg}kg" if redispatch_saved_kg > 0 else "")
+                + (f" · TNK+${tanker_eval['net_savings_usd']:.0f}" if tanker_eval["recommended"] else "")
             ),
         }

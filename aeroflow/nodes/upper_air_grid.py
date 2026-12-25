@@ -1,7 +1,7 @@
 """
-UpperAirGridNode — Real-world 8-Level 4D GFS upper-air wind & temperature aloft
-(850/700/500/400/300/250/200/150 hPa across Climb/Cruise/Step-Climb/Descent)
-plus live NOAA International SIGMET hazard polygons.
+UpperAirGridNode v3.0 — Real-world 9-Level 4D GFS upper-air wind, temperature aloft,
+vertical wind shear (CAT risk), WMO tropopause height (850–100 hPa across Climb/Cruise/Step-Climb/Descent)
+plus live NOAA International SIGMET polygons with shared What-If external snapshot isolation.
 """
 
 from __future__ import annotations
@@ -24,14 +24,13 @@ _SIGMET_ADAPTER = NOAAWeatherAdapter(ttl_sec=300)
 class UpperAirGridNode(DispatchNode):
     NODE_TYPE = "UpperAirGrid"
     TITLE = "4D 高空风温与 SIGMET"
-    SUBTITLE = "GFS 8-Level 4D + SIGMET"
+    SUBTITLE = "GFS 9-Level 4D · CAT · SIGMET"
     CATEGORY = "Environment"
-    STANDARD_REF = "WAFS 4D / Open-Meteo GFS / NOAA ISIGMET"
-    DESCRIPTION = "沿真实 ATS 航路采样点按各点 ETA 拉取 8 层等压面（850–150 hPa）4D 演进风温（覆盖爬升、巡航、阶梯爬升与下降段），并同步拉取全球实时国际 SIGMET 危险天气区。"
+    STANDARD_REF = "WAFS 4D / Open-Meteo 9L GFS / NOAA ISIGMET"
+    DESCRIPTION = "沿真实 ATS 航路按各点 ETA 拉取 9 层等压面（850–100 hPa）4D 风温、垂直风切变（CAT 晴空颠簸指数）与 WMO 对流层顶高度，并同步拉取全球实时国际 SIGMET 多边形。"
     SPEC_NOTES = [
-        "8 层等压面矢量插值：覆盖 FL050 爬升段至 FL445 高空急流，支持阶梯爬升候选层风场对比。",
-        "4D 时间演进：按每个航路点预计飞越时刻（Departure UTC + ETE）插值逐时 GFS 预报。",
-        "直连 NOAA AWC 国际 SIGMET 接口（isigmet），为下游 RouteNavlog 提供真实颠簸/结冰/雷暴多边形碰撞校核。",
+        "9 层等压面覆盖 FL050 至 FL530（含 100 hPa 平流层底），输出航路垂直风切变（kt/kft）与对流层顶 FL。",
+        "并发 What-If 场景通过上下文 external_snapshot 共享上游 GFS/SIGMET 拉取结果，避免重复外部请求放大。",
     ]
     WIDGET = "upper_air_panel"
     TIME_SENSITIVE = True
@@ -48,7 +47,7 @@ class UpperAirGridNode(DispatchNode):
             "type": "select",
             "default": "LIVE_GFS",
             "options": [
-                {"value": "LIVE_GFS", "label": "LIVE · Open-Meteo 8层 4D GFS + NOAA SIGMET"},
+                {"value": "LIVE_GFS", "label": "LIVE · Open-Meteo 9层 4D GFS + NOAA SIGMET"},
                 {"value": "MANUAL_CONSTANT", "label": "MANUAL · 固定风分量/ISA 温差"},
             ],
         },
@@ -67,6 +66,7 @@ class UpperAirGridNode(DispatchNode):
         ref_dt = ctx.get("reference_utc_dt") or utc_now()
         allow_live = bool(ctx.get("allow_live_fetch", True))
         force_refresh = bool(ctx.get("force_refresh_external", False))
+        ext_snap: Dict[str, Any] = ctx.get("external_snapshot", {})
 
         task = inputs["flight_task"]
         ac = inputs.get("aircraft")
@@ -82,7 +82,6 @@ class UpperAirGridNode(DispatchNode):
         if not enr_fixes:
             enr_fixes = ats["fixes"]
 
-        # Assign per-fix estimated ETA offset (minutes from reference_utc) for 4D space-time interpolation
         total_est_min = max(45.0, (ats["ats_dist_nm"] / 450.0) * 60.0 + 20.0)
         pts_4d = [
             {
@@ -94,7 +93,6 @@ class UpperAirGridNode(DispatchNode):
             }
             for f in enr_fixes
         ]
-        # Limit to max 8 sample coordinates for fast batched GFS query
         if len(pts_4d) > 8:
             step = max(1, len(pts_4d) // 7)
             pts_4d = pts_4d[::step][:8]
@@ -105,20 +103,29 @@ class UpperAirGridNode(DispatchNode):
         sigmets: List[Dict[str, Any]] = []
         sigmet_prov = None
         if mode == "LIVE_GFS" and include_sig:
-            sig_resp = _SIGMET_ADAPTER.fetch_active_sigmets(allow_live=allow_live, force_refresh=force_refresh)
+            if "noaa_sigmets" in ext_snap and not force_refresh:
+                sig_resp = ext_snap["noaa_sigmets"]
+            else:
+                sig_resp = _SIGMET_ADAPTER.fetch_active_sigmets(allow_live=allow_live, force_refresh=force_refresh)
+                ext_snap["noaa_sigmets"] = sig_resp
             sigmets = sig_resp.get("sigmets", [])
             sigmet_prov = sig_resp.get("provenance")
 
         if mode == "LIVE_GFS":
             step_cands = [c for c in (fl, fl + 20) if c <= max_fl]
-            resp = _GFS_ADAPTER.fetch_route_winds(
-                pts_4d,
-                fl,
-                ref_dt,
-                allow_live=allow_live,
-                force_refresh=force_refresh,
-                step_levels=step_cands,
-            )
+            gfs_snap_key = f"gfs9l:{fl}:{step_cands}:{[(round(p['lat'], 2), round(p['lon'], 2)) for p in pts_4d]}"
+            if gfs_snap_key in ext_snap and not force_refresh:
+                resp = ext_snap[gfs_snap_key]
+            else:
+                resp = _GFS_ADAPTER.fetch_route_winds(
+                    pts_4d,
+                    fl,
+                    ref_dt,
+                    allow_live=allow_live,
+                    force_refresh=force_refresh,
+                    step_levels=step_cands,
+                )
+                ext_snap[gfs_snap_key] = resp
             prov = resp["provenance"]
             samples = resp["samples"]
             if prov["status"] != "OK" or not samples:
@@ -131,6 +138,9 @@ class UpperAirGridNode(DispatchNode):
                     "descent_wind_comp_kt": 0.0,
                     "avg_oat_c": isa_temperature_c(fl * 100),
                     "avg_isa_dev_c": 0.0,
+                    "max_wind_shear_kt_kft": 0.0,
+                    "cat_risk": "UNKNOWN",
+                    "avg_tropopause_fl": 380,
                     "samples": [],
                     "climb_profile": [],
                     "descent_profile": [],
@@ -142,7 +152,7 @@ class UpperAirGridNode(DispatchNode):
                 return {
                     "upper_air": grid,
                     "_provenance": prov,
-                    "_kpi": [{"k": "SOURCE", "v": "GFS 4D"}, {"k": "STATUS", "v": "UNAVAILABLE"}],
+                    "_kpi": [{"k": "SOURCE", "v": "GFS 9L 4D"}, {"k": "STATUS", "v": "UNAVAILABLE"}],
                     "_ui": grid,
                     "_summary": f"[UNAVAILABLE] {prov['detail']}",
                 }
@@ -169,6 +179,9 @@ class UpperAirGridNode(DispatchNode):
             avg_comp = round(sum(s["wind_comp_kt"] for s in enriched) / len(enriched), 1)
             avg_oat = round(sum(s["oat_c"] for s in enriched) / len(enriched), 1)
             avg_isa = round(sum(s["isa_dev_c"] for s in enriched) / len(enriched), 1)
+            max_shear = round(max((float(s.get("wind_shear_kt_kft", 0.0)) for s in enriched), default=0.0), 2)
+            avg_trop = round(sum(int(s.get("tropopause_fl", 380)) for s in enriched) / len(enriched))
+            cat_risk = "HIGH" if max_shear >= 6.0 else ("MOD" if max_shear >= 4.0 else "LOW")
 
             grid = {
                 "data_status": "VALID",
@@ -180,6 +193,9 @@ class UpperAirGridNode(DispatchNode):
                 "descent_wind_comp_kt": descent_comp,
                 "avg_oat_c": avg_oat,
                 "avg_isa_dev_c": avg_isa,
+                "max_wind_shear_kt_kft": max_shear,
+                "cat_risk": cat_risk,
+                "avg_tropopause_fl": avg_trop,
                 "samples": enriched,
                 "climb_profile": climb_prof,
                 "descent_profile": descent_prof,
@@ -193,16 +209,15 @@ class UpperAirGridNode(DispatchNode):
                 "upper_air": grid,
                 "_provenance": prov,
                 "_kpi": [
-                    {"k": "SOURCE", "v": "4D GFS 8L"},
+                    {"k": "SOURCE", "v": "4D GFS 9L"},
                     {"k": "AVG WIND", "v": f"{avg_comp:+.0f} kt"},
-                    {"k": "CLB / DES", "v": f"{climb_comp:+.0f}/{descent_comp:+.0f}"},
+                    {"k": "CAT / TROP", "v": f"{cat_risk} · FL{avg_trop}"},
                     {"k": "SIGMETS", "v": f"{len(sigmets)} ACT"},
                 ],
                 "_ui": grid,
-                "_summary": f"4D GFS FL{fl} · Avg {avg_comp:+.1f}kt · OAT {avg_oat:+.1f}°C · {len(sigmets)} global SIGMETs",
+                "_summary": f"4D GFS 9L FL{fl} · Avg {avg_comp:+.1f}kt · Shear {max_shear}kt/kft ({cat_risk}) · Trop FL{avg_trop} · {len(sigmets)} SIGMETs",
             }
 
-        # Manual constant profile
         m_wind = float(params.get("manual_wind_kt") or 0)
         m_isa = float(params.get("manual_isa_dev_c") or 0)
         oat = round(isa_temperature_c(fl * 100) + m_isa, 1)
@@ -224,6 +239,9 @@ class UpperAirGridNode(DispatchNode):
             "descent_wind_comp_kt": round(m_wind * 0.5, 1),
             "avg_oat_c": oat,
             "avg_isa_dev_c": m_isa,
+            "max_wind_shear_kt_kft": 0.0,
+            "cat_risk": "LOW",
+            "avg_tropopause_fl": 380,
             "samples": [
                 {
                     "ident": f["ident"],
@@ -233,6 +251,8 @@ class UpperAirGridNode(DispatchNode):
                     "wind_comp_kt": m_wind,
                     "oat_c": oat,
                     "isa_dev_c": m_isa,
+                    "wind_shear_kt_kft": 0.0,
+                    "tropopause_fl": 380,
                 }
                 for f in pts_4d
             ],

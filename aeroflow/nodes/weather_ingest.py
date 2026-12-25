@@ -1,7 +1,6 @@
 """
-WeatherIngestNode — Live NOAA AWC / Strict Manual METAR + TAF ingestion with
-fail-closed freshness validation, TAF ETA±1h TEMPO/BECMG/PROB window evaluation,
-bidirectional active runway assignment, and Takeoff/Dual Alternate coverage.
+WeatherIngestNode v3.0 — Live NOAA AWC / Strict Manual METAR + Asymmetric TAF + RVR +
+VAA/TCA/SWXA advisory screening + exact boundary cache expiration + What-If snapshot sharing.
 """
 
 from __future__ import annotations
@@ -9,13 +8,13 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import Any, Dict, List, Optional
 
-from aeroflow.adapters.base import build_provenance, iso_utc, sha256_short, utc_now
+from aeroflow.adapters.base import build_provenance, iso_utc, parse_iso_utc, sha256_short, utc_now
 from aeroflow.adapters.noaa_awc import NOAAWeatherAdapter
 from aeroflow.engine.types import DispatchNode
 from aeroflow.physics.atmosphere import density_altitude_ft
 from aeroflow.physics.geodesy import haversine_nm
 from aeroflow.physics.metar import compute_runway_wind_components, parse_metar
-from aeroflow.physics.taf import evaluate_taf_window
+from aeroflow.physics.taf import evaluate_taf_window, screen_special_advisories
 
 _NOAA_ADAPTER = NOAAWeatherAdapter(ttl_sec=300)
 
@@ -23,14 +22,14 @@ _NOAA_ADAPTER = NOAAWeatherAdapter(ttl_sec=300)
 class WeatherIngestNode(DispatchNode):
     NODE_TYPE = "WeatherIngest"
     TITLE = "气象报文与跑道风"
-    SUBTITLE = "NOAA Live METAR / TAF"
+    SUBTITLE = "NOAA METAR · Asym TAF · RVR"
     CATEGORY = "Environment"
     STANDARD_REF = "ICAO Annex 3 / CCAR-121.619 / NOAA AWC"
-    DESCRIPTION = "拉取 NOAA AWC 全球实时 METAR/TAF 或严格校验手工报文。同时解析 TAF 中 FM/BECMG/TEMPO/PROB40 在 ETA±1h 窗口内的最劣能见度与云高，支持起飞/主/第二备降场。"
+    DESCRIPTION = "拉取 NOAA AWC 全球实时 METAR/TAF 或严格校验手工报文。支持多段 RVR、CCAR-121 非对称 BECMG（变坏起始生效/变好结束生效）、分角色 TEMPO/PROB、VAA/TCA/SWXA 特情筛查及精确时间窗边界缓存。"
     SPEC_NOTES = [
-        "LIVE_NOAA 模式同步拉取实时 METAR 与 TAF，完整记录观测时间与版本号，内置 Singleflight + 熔断保护。",
-        "TAF 窗口校验：按 CCAR-121.619/621 对目的地及备降场评估 ETA±1h 内 TEMPO/BECMG/PROB 最劣标准。",
-        "Fail-Closed 门禁：缺时间戳、四字码不匹配或超有效时长一律标记 INVALID/EXPIRED，下游强制 NO-GO。",
+        "非对称 TAF 窗口：BECMG 变坏自窗口起始即生效，变好仅在窗口结束后生效；区分目的地与备降场 PROB30 规则。",
+        "自动计算全站最早 METAR 过期时间与 TAF 状态跃迁边界并输出至引擎缓存，防止临界点命中脏缓存。",
+        "并发 What-If 场景通过上下文 external_snapshot 共享上游拉取结果，避免重复冲击外部气象源。",
     ]
     WIDGET = "wx_panel"
     TIME_SENSITIVE = True
@@ -51,10 +50,11 @@ class WeatherIngestNode(DispatchNode):
         {"name": "max_age_min", "label": "METAR 最大有效时长", "type": "number", "default": 90, "min": 15, "max": 360, "step": 15, "unit": "min"},
         {"name": "dep_metar", "label": "起飞场 METAR (MANUAL)", "type": "textarea", "default": "METAR ZBAA 241700Z 35012KT CAVOK 04/M06 Q1024 NOSIG"},
         {"name": "dest_metar", "label": "目的地 METAR (MANUAL)", "type": "textarea", "default": "METAR ZSSS 241700Z 02010KT 8000 SCT035 12/06 Q1018 NOSIG"},
-        {"name": "dest_taf", "label": "目的地 TAF (可选, ETA±1h TEMPO/BECMG)", "type": "textarea", "default": ""},
+        {"name": "dest_taf", "label": "目的地 TAF (可选, 非对称 BECMG/TEMPO)", "type": "textarea", "default": ""},
         {"name": "altn_metar", "label": "主备降场 METAR (ALTN 1)", "type": "textarea", "default": "METAR ZSHC 241700Z 07008KT CAVOK 13/05 Q1019 NOSIG"},
         {"name": "altn2_metar", "label": "第二备降场 METAR (ALTN 2, 可选)", "type": "textarea", "default": ""},
         {"name": "to_altn_metar", "label": "起飞备降场 METAR (T/O ALTN, 可选)", "type": "textarea", "default": ""},
+        {"name": "special_advisories", "label": "特情通告 (VAA / TCA / SWXA, 可选)", "type": "textarea", "default": ""},
     ]
 
     def execute(
@@ -67,12 +67,12 @@ class WeatherIngestNode(DispatchNode):
         ref_dt = ctx.get("reference_utc_dt") or utc_now()
         allow_live = bool(ctx.get("allow_live_fetch", True))
         force_refresh = bool(ctx.get("force_refresh_external", False))
+        ext_snap: Dict[str, Any] = ctx.get("external_snapshot", {})
 
         task = inputs.get("flight_task")
         mode = str(params.get("data_mode", "MANUAL")).upper()
         max_age = int(params.get("max_age_min") or 90)
 
-        # Estimate destination ETA for TAF ETA±1h compliance window
         est_eet_min = 120
         if task:
             gc = haversine_nm(task["dep"]["lat"], task["dep"]["lon"], task["dest"]["lat"], task["dest"]["lon"])
@@ -100,9 +100,14 @@ class WeatherIngestNode(DispatchNode):
             icaos = [apt["icao"] for _, _, apt, _, _ in roles if apt]
             if not icaos:
                 raise ValueError("LIVE_NOAA mode requires FlightSchedule connected to supply ICAO station codes.")
-            live_resp = _NOAA_ADAPTER.fetch_station_weather(
-                icaos, allow_live=allow_live, force_refresh=force_refresh
-            )
+            snap_key = f"noaa_wx:{','.join(sorted(set(icaos)))}"
+            if snap_key in ext_snap and not force_refresh:
+                live_resp = ext_snap[snap_key]
+            else:
+                live_resp = _NOAA_ADAPTER.fetch_station_weather(
+                    icaos, allow_live=allow_live, force_refresh=force_refresh
+                )
+                ext_snap[snap_key] = live_resp
             live_stations = live_resp["stations"]
             feed_prov = live_resp["provenance"]
 
@@ -110,6 +115,7 @@ class WeatherIngestNode(DispatchNode):
         invalid_roles: List[str] = []
         expired_roles: List[str] = []
         observed_times: List[str] = []
+        boundary_dts = []
 
         for key, label, apt, manual_raw, manual_taf in roles:
             expected_icao = apt["icao"] if apt else None
@@ -145,7 +151,11 @@ class WeatherIngestNode(DispatchNode):
                 provenance_meta=prov_meta,
             )
 
-            # Automatic active reciprocal runway end selection into surface wind
+            if parsed.get("expires_at_utc"):
+                exp_dt = parse_iso_utc(parsed["expires_at_utc"])
+                if exp_dt and exp_dt > ref_dt:
+                    boundary_dts.append(exp_dt)
+
             if apt:
                 active_rwy = apt["primary_rwy"]
                 if parsed["wind_components"]["tailwind_kt"] > 0 and apt.get("runways"):
@@ -166,26 +176,37 @@ class WeatherIngestNode(DispatchNode):
                 parsed["runway"] = active_rwy
                 parsed["density_alt_ft"] = density_altitude_ft(apt["elev_ft"], parsed["qnh_hpa"], parsed["temp_c"])
 
-            # Evaluate TAF temporal window (FM/BECMG/TEMPO/PROB40) against ETA ± 1h
+            # Asymmetric TAF evaluation with role-differentiated TEMPO/PROB30/BECMG rules
             eval_eta = ref_dt + timedelta(minutes=30) if key in ("dep", "to_altn") else dest_eta_dt
+            taf_role = "TO_ALTN" if key == "to_altn" else ("ALTN" if key in ("altn", "altn2") else "DEST")
+            eff_vis = parsed["lowest_rvr_m"] if (parsed.get("lowest_rvr_m") is not None and parsed["is_valid"]) else parsed["vis_m"]
             if raw_taf_str:
-                taf_eval = evaluate_taf_window(raw_taf_str, eta_utc=eval_eta, window_half_hours=1.0, expected_icao=expected_icao)
+                taf_eval = evaluate_taf_window(
+                    raw_taf_str,
+                    eta_utc=eval_eta,
+                    window_half_hours=1.0,
+                    expected_icao=expected_icao,
+                    role=taf_role,
+                )
                 parsed["taf"] = taf_info or {"raw": raw_taf_str}
                 parsed["taf_eval"] = taf_eval
-                # Effective dispatch minima at ETA take conservative worst-case of METAR & TAF ETA±1h window
+                if taf_eval.get("next_transition_utc"):
+                    tr_dt = parse_iso_utc(taf_eval["next_transition_utc"])
+                    if tr_dt and tr_dt > ref_dt:
+                        boundary_dts.append(tr_dt)
                 if taf_eval.get("available") and taf_eval.get("valid_for_eta") and parsed["is_valid"]:
-                    parsed["eta_vis_m"] = min(parsed["vis_m"], int(taf_eval["worst_vis_m"]))
+                    parsed["eta_vis_m"] = min(eff_vis, int(taf_eval["worst_vis_m"]))
                     parsed["eta_ceiling_m"] = min(parsed["ceiling_m"], int(taf_eval["worst_ceiling_m"]))
                     parsed["eta_has_ts"] = bool(parsed["has_thunderstorm"] or taf_eval.get("has_thunderstorm"))
                     parsed["eta_is_wet"] = bool(parsed["is_wet_runway"] or taf_eval.get("is_wet_runway"))
                 else:
-                    parsed["eta_vis_m"] = parsed["vis_m"]
+                    parsed["eta_vis_m"] = eff_vis
                     parsed["eta_ceiling_m"] = parsed["ceiling_m"]
                     parsed["eta_has_ts"] = parsed["has_thunderstorm"]
                     parsed["eta_is_wet"] = parsed["is_wet_runway"]
             else:
                 parsed["taf_eval"] = {"available": False, "valid_for_eta": False}
-                parsed["eta_vis_m"] = parsed["vis_m"]
+                parsed["eta_vis_m"] = eff_vis
                 parsed["eta_ceiling_m"] = parsed["ceiling_m"]
                 parsed["eta_has_ts"] = parsed["has_thunderstorm"]
                 parsed["eta_is_wet"] = parsed["is_wet_runway"]
@@ -199,6 +220,8 @@ class WeatherIngestNode(DispatchNode):
 
             bundle[key] = parsed
 
+        advisories = screen_special_advisories(str(params.get("special_advisories") or ""))
+
         overall_status = "VALID"
         if invalid_roles:
             overall_status = "INVALID"
@@ -208,6 +231,7 @@ class WeatherIngestNode(DispatchNode):
             overall_status = "UNAVAILABLE"
 
         oldest_obs = min(observed_times) if observed_times else None
+        earliest_boundary = min(boundary_dts) if boundary_dts else None
         raw_concat = "|".join(
             f"{bundle[k]['raw']}::{bundle[k].get('taf', {}).get('raw', '')}"
             for k in sorted(bundle.keys())
@@ -218,9 +242,10 @@ class WeatherIngestNode(DispatchNode):
             status=overall_status,
             fetched_at_utc=(feed_prov["fetched_at_utc"] if feed_prov else iso_utc(ref_dt)),
             observed_at_utc=oldest_obs,
+            expires_at_utc=iso_utc(earliest_boundary) if earliest_boundary else None,
             dataset_version=(feed_prov["dataset_version"] if feed_prov else f"MANUAL-WX-{sha256_short(raw_concat)[:8]}"),
             content_sha256=sha256_short(raw_concat),
-            detail="; ".join(invalid_roles + expired_roles) or f"{mode} · {len(roles)} stations validated (METAR+TAF)",
+            detail="; ".join(invalid_roles + expired_roles) or f"{mode} · {len(roles)} stations validated (METAR+AsymTAF+RVR)",
         )
 
         bundle["_meta"] = {
@@ -232,6 +257,7 @@ class WeatherIngestNode(DispatchNode):
             "reference_utc": iso_utc(ref_dt),
             "est_dest_eta_utc": iso_utc(dest_eta_dt),
             "max_age_min": max_age,
+            "advisories": advisories,
             "provenance": prov,
         }
 
@@ -240,6 +266,7 @@ class WeatherIngestNode(DispatchNode):
         return {
             "wx_data": bundle,
             "_provenance": prov,
+            "_cache_valid_until_utc": iso_utc(earliest_boundary) if earliest_boundary else None,
             "_kpi": [
                 {"k": "SOURCE", "v": "LIVE NOAA" if mode == "LIVE_NOAA" else "MANUAL"},
                 {"k": "VALIDITY", "v": overall_status},

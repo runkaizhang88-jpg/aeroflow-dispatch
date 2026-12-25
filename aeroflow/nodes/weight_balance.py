@@ -1,4 +1,4 @@
-"""WeightBalanceNode — Computes TOW/LW trim & CG envelope from canonical PayloadManifest, FuelPolicy, and optional RunwayPerf operational limits."""
+"""WeightBalanceNode v3.0 — Continuous Multi-Tank Dynamic CG (ZFW -> TOW -> MID -> LW), Gear Moment, Hold Limits & Coupled RunwayPerf Limits."""
 
 from __future__ import annotations
 
@@ -12,13 +12,13 @@ from aeroflow.physics.weight_balance import solve_flight_loadsheet
 class WeightBalanceNode(DispatchNode):
     NODE_TYPE = "WeightBalance"
     TITLE = "载重平衡与包线"
-    SUBTITLE = "Weight & Balance Trim"
+    SUBTITLE = "Dynamic CG · Holds · Trim"
     CATEGORY = "Performance & Fuel"
     STANDARD_REF = "CCAR-121.693 / IATA AHM 560"
-    DESCRIPTION = "消费与燃油解算一致的 PayloadManifest 舱单与油量，并叠加起降性能（RunwayPerf）场地/爬升/障碍物实际限重，解算重心包线与配平。"
+    DESCRIPTION = "消费唯一 PayloadManifest 舱单、燃油解算与起降性能（RunwayPerf）限重，校验中央油箱优先耗油、起落架收放力矩下的 ZFW -> TOW -> MID-CRUISE -> LW 全程空中重心包线与货舱限额。"
     SPEC_NOTES = [
-        "无独立旅客/货舱输入框：与 FuelPolicy 100% 共享 PayloadManifest 唯一真相源。",
-        "接入 RunwayPerf 后，TOW/LW 限重自动取 min(结构/MEL限重, 跑道场地/二段爬升/障碍物实际限重)。",
+        "与 FuelPolicy 100% 共享 PayloadManifest 唯一真相源，并参与双向闭环耦合求解（TOW ↔ RunwayPerf ↔ RouteNavlog）。",
+        "自动校验中央油箱耗尽拐点及空中巡航段重心偏移，确保全程不越出安全 %MAC 包线。",
     ]
     WIDGET = "cg_envelope"
 
@@ -85,6 +85,7 @@ class WeightBalanceNode(DispatchNode):
                 "points": [
                     {"label": "ZFW", "mac": sheet["zfw_mac"], "weight_kg": sheet["zfw_kg"], "ok": sheet["zfw_in_env"] and sheet["zfw_ok"], "color": "#38bdf8"},
                     {"label": "TOW", "mac": sheet["tow_mac"], "weight_kg": sheet["tow_kg"], "ok": sheet["tow_in_env"] and sheet["tow_ok"], "color": "#f59e0b"},
+                    {"label": "MID", "mac": sheet["mid_cruise_mac"], "weight_kg": sheet["mid_cruise_wt_kg"], "ok": sheet["inflight_cg_ok"], "color": "#a78bfa"},
                     {"label": "LW", "mac": sheet["lw_mac"], "weight_kg": sheet["lw_kg"], "ok": sheet["lw_in_env"] and sheet["lw_ok"], "color": "#10b981"},
                 ],
                 "limits": {
@@ -93,7 +94,12 @@ class WeightBalanceNode(DispatchNode):
                     "mlw": sheet["effective_mlw_kg"],
                 },
                 "underload_kg": sheet["underload_kg"],
+                "hold_limits_ok": sheet["hold_limits_ok"],
+                "inflight_cg_ok": sheet["inflight_cg_ok"],
                 "all_ok": sheet["all_ok"],
             },
-            "_summary": f"TOW {sheet['tow_kg']}/{sheet['effective_mtow_kg']}kg ({sheet['tow_mac']}%MAC) · Trim {sheet['stab_trim_units']}U · Underload {sheet['underload_kg']:+d}kg",
+            "_summary": (
+                f"TOW {sheet['tow_kg']}/{sheet['effective_mtow_kg']}kg ({sheet['tow_mac']}%->MID {sheet['mid_cruise_mac']}%->LW {sheet['lw_mac']}%) · "
+                f"Trim {sheet['stab_trim_units']}U · Underload {sheet['underload_kg']:+d}kg"
+            ),
         }

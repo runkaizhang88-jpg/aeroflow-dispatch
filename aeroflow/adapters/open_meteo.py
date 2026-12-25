@@ -46,14 +46,15 @@ PRESSURE_LEVELS: List[Tuple[int, int]] = [
     (340, 250),
     (387, 200),
     (445, 150),
+    (530, 100),
 ]
 
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 
 
 def _interp_pressure_level(hourly: Dict[str, List[Any]], hour_idx: int, target_fl: int) -> Dict[str, float]:
-    """Interpolate wind vector (u/v components) and OAT smoothly across 8 synoptic pressure levels."""
-    fl = max(50, min(445, int(target_fl)))
+    """Interpolate wind vector (u/v), OAT, vertical wind shear (CAT indicator), and tropopause FL across 9 levels."""
+    fl = max(50, min(530, int(target_fl)))
     available = [
         (pfl, hpa)
         for pfl, hpa in PRESSURE_LEVELS
@@ -96,10 +97,26 @@ def _interp_pressure_level(hourly: Dict[str, List[Any]], hour_idx: int, target_f
     spd = math.hypot(u, v)
     wdir = (math.degrees(math.atan2(u, v)) + 360.0) % 360.0
     temp = t1 + (t2 - t1) * frac
+
+    dfl_kft = max((high_fl - low_fl) / 10.0, 0.5)
+    shear_kt_kft = round(math.hypot(u2 - u1, v2 - v1) / dfl_kft, 2) if high_fl != low_fl else 0.0
+
+    tropopause_fl = 380
+    upper_lvls = [(pfl, level_vals(hpa)[0]) for pfl, hpa in available if pfl >= 235]
+    for i in range(len(upper_lvls) - 1):
+        fl_a, ta = upper_lvls[i]
+        fl_b, tb = upper_lvls[i + 1]
+        lapse_per_kft = (ta - tb) / max((fl_b - fl_a) / 10.0, 0.5)
+        if lapse_per_kft < 0.65:
+            tropopause_fl = fl_a
+            break
+
     return {
         "oat_c": round(temp, 1),
         "wind_dir_deg": round(wdir),
         "wind_speed_kt": round(spd, 1),
+        "wind_shear_kt_kft": shear_kt_kft,
+        "tropopause_fl": tropopause_fl,
     }
 
 
@@ -134,6 +151,11 @@ def _interp_4d(hourly: Dict[str, List[Any]], times_dt: List[datetime], target_dt
         "oat_c": round(va["oat_c"] + (vb["oat_c"] - va["oat_c"]) * tfrac, 1),
         "wind_dir_deg": round((math.degrees(math.atan2(u, v)) + 360.0) % 360.0),
         "wind_speed_kt": round(math.hypot(u, v), 1),
+        "wind_shear_kt_kft": round(
+            va.get("wind_shear_kt_kft", 0.0) + (vb.get("wind_shear_kt_kft", 0.0) - va.get("wind_shear_kt_kft", 0.0)) * tfrac,
+            2,
+        ),
+        "tropopause_fl": round(va.get("tropopause_fl", 380) + (vb.get("tropopause_fl", 380) - va.get("tropopause_fl", 380)) * tfrac),
     }
 
 
@@ -144,7 +166,7 @@ def project_wind_on_track(wind_dir_deg: float, wind_speed_kt: float, track_deg: 
 
 
 class OpenMeteoUpperAirAdapter:
-    PROVIDER = "open-meteo.com (GFS 8-Level 4D)"
+    PROVIDER = "open-meteo.com (GFS 9-Level 4D)"
 
     def __init__(self, ttl_sec: int = 900):
         self.ttl_sec = ttl_sec

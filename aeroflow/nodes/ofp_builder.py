@@ -1,4 +1,4 @@
-"""OFPBuilderNode — Compiles ARINC 633 OFP, multi-leg EFOB NAVLOG, vertical flight profile, ETP/RunwayPerf summary, and provenance ledger."""
+"""OFPBuilderNode v3.0 — Compiles ARINC 633 OFP, ICAO Doc 4444 FPL (Items 3-19), AFTN/ACARS Uplink, 2D Geo Map layers, Vertical Profile & Audit Ledger."""
 
 from __future__ import annotations
 
@@ -7,18 +7,19 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from aeroflow.engine.types import DispatchNode
+from aeroflow.physics.icao_fpl import generate_icao_fpl
 
 
 class OFPBuilderNode(DispatchNode):
     NODE_TYPE = "OFPBuilder"
-    TITLE = "OFP 放行单编译"
-    SUBTITLE = "OFP, Profile & Audit"
+    TITLE = "OFP 与 ICAO FPL 编译"
+    SUBTITLE = "ARINC 633 · FPL · AFTN/ACARS"
     CATEGORY = "Release & Analysis"
-    STANDARD_REF = "CCAR-121.697 / 121.663 / ARINC 633"
-    DESCRIPTION = "编译标准运行飞行计划（OFP）、逐航点燃油监控表（NAVLOG/EFOB）、纵剖面阶梯爬升/飘降数据与全链路溯源账本，供持久化归档与双签。"
+    STANDARD_REF = "CCAR-121.697 / ARINC 633 / ICAO Doc 4444"
+    DESCRIPTION = "编译工业级运行飞行计划（OFP）、逐航点真/磁航迹与 EFOB 领航日志、ICAO Doc 4444 FPL（编组 3–19）、AFTN/ACARS 上行报文及 2D 交互航图图层数据，支持 Ed25519 非对称双签归档与起飞后 Flight Following。"
     SPEC_NOTES = [
-        "输出完整纵剖面轨迹（高度、阶梯爬升点、MORA 地形地板、单发飘降升限与 ETP 标记）。",
-        "支持通过 /api/releases 写入 SQLite 持久化归档，并执行签派员 + 机长双签留痕。",
+        "自动生成标准 ICAO FPL（含 PBN/RVSM 动态映射、中国米制 S1070 高度层及 FIR 飞越 EET）、AFTN 报头与 ACARS 上行文本。",
+        "输出 2D 地理航图（ATS 航路、风羽、4D SIGMET/禁航区多边形、ETOPS/备降圈）及纵剖面轨迹供交互审阅。",
     ]
     WIDGET = "ofp_preview"
 
@@ -59,6 +60,7 @@ class OFPBuilderNode(DispatchNode):
         to_altn_icao = task["takeoff_altn"]["icao"] if task.get("takeoff_altn") else "NIL"
         etp = route.get("etp") or {}
         step = route.get("step_climb") or {}
+        airac = route.get("airac") or {"cycle": "2613", "status": "CURRENT"}
 
         navlog_enriched: List[Dict[str, Any]] = []
         efob = float(fuel["takeoff_fuel_kg"])
@@ -85,60 +87,66 @@ class OFPBuilderNode(DispatchNode):
             navlog_enriched.append(lg)
 
         nav_lines = [
-            "  FIX     AWY     FL    TRK  TAS   GS   WIND   MORA   DIST   REM   ETE   CUM   BURN   EFOB",
-            "  ----------------------------------------------------------------------------------------",
+            "  FIX     AWY     PT  FL    TT/MT    TAS   GS   WIND   MORA   DIST   REM   ETE   CUM   BURN   EFOB",
+            "  ------------------------------------------------------------------------------------------------",
         ]
         for lg in navlog_enriched:
             ch, cm = divmod(int(lg["cum_min"]), 60)
             nav_lines.append(
-                f"  {lg['fix']:<6}  {lg['airway']:<6}  {int(lg['fl']):>3}   {int(lg['trk']):03d}  "
+                f"  {lg['fix']:<6}  {lg['airway']:<6}  {lg.get('path_terminator', 'TF'):<2}  {int(lg['fl']):>3}  "
+                f"{int(lg['trk']):03d}/{int(lg.get('mag_trk', lg['trk'])):03d}  "
                 f"{int(lg['tas']):>3}  {int(lg['gs']):>3}  {int(lg['wind_comp']):>+4}  "
                 f"{int(lg.get('mora_ft', 8000))//100:>4}  "
                 f"{lg['leg_nm']:>5.1f} {lg['rem_nm']:>5.1f}  {int(lg['leg_min']):>3}m {ch:02d}:{cm:02d}  "
                 f"{int(lg['leg_burn_kg']):>5}  {int(lg['efob_kg']):>5}"
             )
 
-        rwy_line = (
-            f"  RWY PERF: DEP {rwy_perf['dep_surface']} MTOW {rwy_perf['operational_mtow_kg']}kg ({rwy_perf['to_limiting_factor']}) | "
-            f"DEST {rwy_perf['dest_surface']} MLW {rwy_perf['operational_mlw_kg']}kg ({rwy_perf['ldg_limiting_factor']})"
-            if rwy_perf
-            else "  RWY PERF: STRUCTURAL / MEL BASELINE (RunwayPerf node not attached)"
-        )
+        if rwy_perf:
+            flx = f"FLX {rwy_perf['flex_temp_c']}C" if rwy_perf.get("flex_temp_c") is not None else "TOGA"
+            rwy_line = (
+                f"  RWY PERF: RWYCC {rwy_perf['dep_rwycc']}/{rwy_perf['dest_rwycc']} · {rwy_perf['selected_flap']} ({flx}) · "
+                f"V1/VR/V2 {rwy_perf['v1_kt']}/{rwy_perf['vr_kt']}/{rwy_perf['v2_kt']}KT · "
+                f"MTOW {rwy_perf['operational_mtow_kg']}kg ({rwy_perf['to_limiting_factor']})"
+            )
+        else:
+            rwy_line = "  RWY PERF: STRUCTURAL / MEL BASELINE (RunwayPerf node not attached)"
 
+        fl_disp = route.get("flight_level_label") or f"FL{route['effective_fl']}"
         ofp_lines = [
-            "==========================================================================================",
-            f"  AEROFLOW OPERATIONAL FLIGHT PLAN & DISPATCH RELEASE v2.0   [{comp['decision']}]",
-            "==========================================================================================",
-            f"  FLT: {task['flight_no']:<10}  ACFT: {ac['code']} ({ac['registration']})  CI: {task['cost_index']:<3}  REF: {utc_now}",
+            "==================================================================================================",
+            f"  AEROFLOW OPERATIONAL FLIGHT PLAN & DISPATCH RELEASE v3.0   [{comp['decision']}]",
+            "==================================================================================================",
+            f"  FLT: {task['flight_no']:<10}  ACFT: {ac['code']} ({ac['registration']})  CI: {task['cost_index']:<3}  PF: {ac['effective'].get('performance_factor_pct', 0.0):+.1f}%  REF: {utc_now}",
             f"  DEP: {task['dep']['icao']}/{task['dep']['primary_rwy']}   DEST: {task['dest']['icao']}/{task['dest']['primary_rwy']}   ALTN1: {task['altn']['icao']}   ALTN2: {altn2_icao}   TO-ALTN: {to_altn_icao}",
-            f"  MEL: {mel_str:<26}  PBN: {task.get('pbn_spec', 'RNAV1')}  RVSM: {'YES' if ac['effective'].get('rvsm_capable', True) else 'NO'}  MANIFEST: #{wb['manifest_hash'][:8]}",
-            f"  ROUTE ({route.get('routing_mode', 'ATS')}): {route['airway_spec']}   DIST: {route['route_dist_nm']} NM   EET: {eh:02d}:{em:02d}",
-            f"  PROFILE: FL{route['effective_fl']} ({step.get('summary', 'CONST')})  M{route['cruise_mach']:.2f}  WIND {route['wind_comp_kt']:+.0f}KT  GS {route['cruise_gs_kt']}KT",
-            f"  ETP/OEI: {etp.get('etp_dist_from_dep_nm', 0)}NM ({etp.get('etp_divert_min', 0)}m)  DRIFT-DOWN FL{etp.get('oei_driftdown_ceiling_ft', 22000)//100}  MAX MORA {etp.get('max_enroute_mora_ft', 0)}FT",
+            f"  MEL/CDL: {mel_str:<22}  PBN: {task.get('pbn_spec', 'RNAV1')}  RVSM: {route.get('airspace_system', 'RVSM')}  AIRAC: {airac['cycle']}  MANIFEST: #{wb['manifest_hash'][:8]}",
+            f"  ROUTE ({route.get('routing_mode', 'ATS')}): {route['airway_spec']}   DIST: {route['route_dist_nm']} NM   EET: {eh:02d}:{em:02d}   FEE: ${route.get('overflight_fee_usd', 0):.0f}",
+            f"  PROFILE: {fl_disp} ({step.get('summary', 'CONST')})  M{route['cruise_mach']:.2f}  WIND {route['wind_comp_kt']:+.0f}KT  GS {route['cruise_gs_kt']}KT",
+            f"  ETP/CFS: {etp.get('etp_dist_from_dep_nm', 0)}NM ({etp.get('etp_divert_min', 0)}m) · CFS {etp.get('cfs_fuel_required_kg', 0)}KG ({etp.get('cfs_governing_scenario', 'OEI')}) · DRIFT FL{etp.get('oei_driftdown_ceiling_ft', 22000)//100}",
             rwy_line,
-            "------------------------------------------------------------------------------------------",
+            "--------------------------------------------------------------------------------------------------",
             "  FUEL SUMMARY (KG)                         WEIGHT & BALANCE SUMMARY (KG / %MAC)",
             f"  TRIP FUEL      : {fuel['trip_kg']:>6}  ({eh:02d}:{em:02d})         OEW   : {wb['oew_kg']:>6}   PAX  : {wb['total_pax']:>3}/{wb['max_seats']}",
             f"  CONTINGENCY    : {fuel['contingency_kg']:>6}  ({fuel['policy_code'][:10]})  PLD   : {wb['payload_kg']:>6}   CARGO: {wb['cargo_total_kg']:>5}",
             f"  ALTERNATE      : {fuel['alternate_kg']:>6}  ({fuel['governing_altn_icao']:<4} {fuel['governing_altn_eet_min']:>2}m)     ZFW   : {wb['zfw_kg']:>6} / {wb['mzfw_kg']} ({wb['zfw_mac']:>5.2f}%)",
             f"  FINAL RESERVE  : {fuel['final_reserve_kg']:>6}  (30m)           TOW   : {wb['tow_kg']:>6} / {wb['effective_mtow_kg']} ({wb['tow_mac']:>5.2f}%)",
-            f"  MIN DISPATCH   : {fuel['min_takeoff_fuel_kg']:>6}                  LW    : {wb['lw_kg']:>6} / {wb['effective_mlw_kg']} ({wb['lw_mac']:>5.2f}%)",
-            f"  EXTRA FUEL     : {fuel['extra_kg']:>6}                  TRIM  : {wb['stab_trim_units']:>4.1f}U   UNDERLOAD: {wb['underload_kg']:>+6}",
-            f"  TAKEOFF FUEL   : {fuel['takeoff_fuel_kg']:>6}  (END {end_h:02d}:{end_m:02d})     LIMITING STAGE : {wb['limiting_weight']}",
-            f"  TAXI FUEL      : {fuel['taxi_kg']:>6}                  BURN FACTOR    : x{fuel['total_burn_multiplier']:.3f} ({fuel['convergence_iterations']} IT)",
-            f"  BLOCK FUEL     : {fuel['block_fuel_kg']:>6}  (MAX {fuel['max_fuel_kg']})",
-            "------------------------------------------------------------------------------------------",
+            f"  MIN DISPATCH   : {fuel['min_takeoff_fuel_kg']:>6}                  MID   : {wb.get('mid_cruise_wt_kg', wb['lw_kg']):>6}          ({wb.get('mid_cruise_mac', wb['tow_mac']):>5.2f}%)",
+            f"  EXTRA FUEL     : {fuel['extra_kg']:>6}                  LW    : {wb['lw_kg']:>6} / {wb['effective_mlw_kg']} ({wb['lw_mac']:>5.2f}%)",
+            f"  TAKEOFF FUEL   : {fuel['takeoff_fuel_kg']:>6}  (END {end_h:02d}:{end_m:02d})     TRIM  : {wb['stab_trim_units']:>4.1f}U   UNDERLOAD: {wb['underload_kg']:>+6}",
+            f"  TAXI / APU     : {fuel['taxi_kg']:>6}                  LIMITING STAGE : {wb['limiting_weight']}",
+            f"  BLOCK FUEL     : {fuel['block_fuel_kg']:>6}  (MAX {fuel['max_fuel_kg']})     BURN FACTOR    : x{fuel['total_burn_multiplier']:.3f} ({fuel['convergence_iterations']} IT)",
+            "--------------------------------------------------------------------------------------------------",
             *nav_lines,
-            "------------------------------------------------------------------------------------------",
+            "--------------------------------------------------------------------------------------------------",
             f"  RELEASE AUTH   : {comp['dispatcher_id']}   |   PIC: {params.get('pic_name', 'PIC')}",
             f"  REMARKS        : {params.get('remarks', '-')}",
-            "==========================================================================================",
+            "==================================================================================================",
         ]
         ofp_text = "\n".join(ofp_lines)
 
-        ofp_obj = {
+        ofp_obj: Dict[str, Any] = {
             "flight_no": task["flight_no"],
             "generated_utc": utc_now,
+            "reference_utc": utc_now,
             "decision": comp["decision"],
             "verdict": comp["verdict"],
             "dep_icao": task["dep"]["icao"],
@@ -147,6 +155,10 @@ class OFPBuilderNode(DispatchNode):
             "altn2_icao": task["altn2"]["icao"] if task.get("altn2") else None,
             "takeoff_altn_icao": task["takeoff_altn"]["icao"] if task.get("takeoff_altn") else None,
             "governing_altn_icao": fuel["governing_altn_icao"],
+            "dep": task["dep"],
+            "dest": task["dest"],
+            "altn": task["altn"],
+            "altn2": task.get("altn2"),
             "aircraft_code": ac["code"],
             "registration": ac["registration"],
             "manifest_hash": wb["manifest_hash"],
@@ -156,28 +168,55 @@ class OFPBuilderNode(DispatchNode):
             "sid": route.get("sid"),
             "star": route.get("star"),
             "pbn_spec": task.get("pbn_spec", "RNAV1"),
+            "pbn_specs": ac["effective"].get("pbn_specs", ["RNAV5", "RNAV1", "RNP1"]),
             "rvsm_capable": ac["effective"].get("rvsm_capable", True),
+            "airspace_system": route.get("airspace_system"),
+            "assigned_meters": route.get("assigned_meters"),
+            "flight_level_label": route.get("flight_level_label"),
+            "metric_to_imperial_transition": route.get("metric_to_imperial_transition", False),
+            "overflight_fee_usd": route.get("overflight_fee_usd", 0.0),
+            "firs_crossed": route.get("firs_crossed", []),
+            "avoidance_applied": route.get("avoidance_applied", False),
+            "airac": airac,
             "cost_index": task["cost_index"],
             "cruise_mach": route["cruise_mach"],
+            "cruise_tas_kt": route["cruise_tas_kt"],
             "effective_fl": route["effective_fl"],
             "step_climb": step,
             "etp": etp,
             "hazards": route.get("hazards"),
+            "sigmets_for_map": route.get("sigmets_for_map", []),
+            "restricted_for_map": route.get("restricted_for_map", []),
             "rwy_perf": rwy_perf,
             "redispatch_enabled": fuel.get("redispatch_enabled", False),
             "redispatch_saved_kg": fuel.get("redispatch_saved_kg", 0),
+            "tankering": fuel.get("tankering"),
             "eet_min": route["eet_min"],
+            "endurance_min": fuel["endurance_min"],
             "route_dist_nm": route["route_dist_nm"],
             "block_fuel_kg": fuel["block_fuel_kg"],
             "trip_fuel_kg": fuel["trip_kg"],
+            "zfw_kg": wb["zfw_kg"],
+            "tow_kg": wb["tow_kg"],
+            "lw_kg": wb["lw_kg"],
+            "total_pax": wb["total_pax"],
             "underload_kg": wb["underload_kg"],
             "tow_mac": wb["tow_mac"],
+            "mid_cruise_mac": wb.get("mid_cruise_mac", wb["tow_mac"]),
             "stab_trim_units": wb["stab_trim_units"],
+            "coupled_convergence": wb.get("coupled_convergence"),
             "active_mels": [m["id"] for m in ac["active_mels"]],
             "checks": comp["checks"],
             "navlog": navlog_enriched,
             "ofp_text": ofp_text,
         }
+
+        # Compile ICAO Doc 4444 Flight Plan (Items 3-19) & AFTN / ACARS uplink
+        fpl_bundle = generate_icao_fpl(ofp_obj)
+        ofp_obj["icao_fpl"] = fpl_bundle["icao_fpl"]
+        ofp_obj["aftn_message"] = fpl_bundle["aftn_message"]
+        ofp_obj["acars_uplink"] = fpl_bundle["acars_uplink"]
+        ofp_obj["fpl_items"] = fpl_bundle["items"]
 
         return {
             "ofp_release": ofp_obj,
@@ -188,5 +227,5 @@ class OFPBuilderNode(DispatchNode):
                 {"k": "EFOB DEST", "v": f"{navlog_enriched[-1]['efob_kg']} kg"},
             ],
             "_ui": ofp_obj,
-            "_summary": f"{task['flight_no']} [{comp['decision']}] · BLOCK {fuel['block_fuel_kg']}kg · EET {eh:02d}:{em:02d}",
+            "_summary": f"{task['flight_no']} [{comp['decision']}] · BLOCK {fuel['block_fuel_kg']}kg · EET {eh:02d}:{em:02d} · FPL/ACARS READY",
         }

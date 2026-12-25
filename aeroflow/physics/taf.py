@@ -1,15 +1,12 @@
 """
-Strict ICAO Annex 3 TAF Temporal Window Parser & CCAR-121 ETA ± 1h Evaluator.
+CCAR-121 / ICAO Annex 3 & Annex 6 Asymmetric TAF Temporal Window Evaluator +
+VAA (Volcanic Ash), TCA (Tropical Cyclone), and SWXA (Space Weather) Advisory Screener.
 
-Parses TAF base forecast plus all change groups:
-- FMDDHHMM (From rapid permanent change)
-- BECMG DDHH/DDHH (Gradual permanent change: deterioration applies from window start,
-  improvement applies only after window end per CCAR-121 / ICAO Annex 6 guidance)
-- TEMPO DDHH/DDHH (Temporary fluctuations <= 1h)
-- PROB30 / PROB40 [TEMPO] DDHH/DDHH (Probability convective/low-vis deterioration)
-
-Evaluates worst-case operational ceiling, visibility, thunderstorm, and icing conditions
-intersecting the flight's ETA ± 1 hour compliance window.
+Implements exact regulatory BECMG/TEMPO/PROB rules:
+- BECMG deterioration applies immediately at the START of the BECMG period.
+- BECMG improvement applies ONLY after the END of the BECMG period.
+- Role-differentiated TEMPO/PROB30/PROB40 application across DEST vs ALTN vs TO_ALTN.
+- Computes exact next_transition_utc for precise boundary-aware DAG cache invalidation.
 """
 
 from __future__ import annotations
@@ -19,80 +16,77 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-from aeroflow.adapters.base import iso_utc, utc_now
-from aeroflow.physics.metar import WX_CODES, _parse_visibility_m
+_VIS_4D_RE = re.compile(r"(?<!\d)(\d{4})(?!\d)")
+_VIS_SM_RE = re.compile(r"\b(P?)(?:(\d+)\s+)?(\d+)/(\d+)SM\b|\b(P?)(\d+)SM\b")
+_CLOUD_RE = re.compile(r"\b(BKN|OVC|VV)(\d{3})(CB|TCU)?\b")
+_TS_RE = re.compile(r"\b(\+|-|VC)?(TS|TSRA|TSGR|SQ|FC)\b")
+_WET_RE = re.compile(r"\b(\+|-|VC)?(RA|DZ|SN|SHRA|TSRA|FZRA|GR|GS|SG|PL)\b")
 
 
-def _resolve_ddhh(day: int, hour: int, ref_utc: datetime) -> Optional[datetime]:
-    """Resolve ICAO DDHH timestamp (supporting hour=24 as next day 00:00Z)."""
+def _resolve_day_hour(ref_dt: datetime, day: int, hour: int, minute: int = 0) -> datetime:
     add_day = 0
     if hour == 24:
         hour = 0
         add_day = 1
-    if not (1 <= day <= 31 and 0 <= hour <= 23):
-        return None
-    ref = ref_utc.astimezone(timezone.utc)
-    cands: List[datetime] = []
-    for m_off in (-1, 0, 1):
-        y, m = ref.year, ref.month + m_off
+    y, m = ref_dt.year, ref_dt.month
+    last_day = calendar.monthrange(y, m)[1]
+    if day < ref_dt.day - 15:
+        m += 1
+        if m > 12:
+            m = 1
+            y += 1
+        last_day = calendar.monthrange(y, m)[1]
+    elif day > ref_dt.day + 15:
+        m -= 1
         if m < 1:
-            m, y = 12, y - 1
-        elif m > 12:
-            m, y = 1, y + 1
-        if day <= calendar.monthrange(y, m)[1]:
-            cands.append(datetime(y, m, day, hour, 0, tzinfo=timezone.utc) + timedelta(days=add_day))
-    return min(cands, key=lambda dt: abs((dt - ref).total_seconds())) if cands else None
+            m = 12
+            y -= 1
+        last_day = calendar.monthrange(y, m)[1]
+    d = min(max(1, day), last_day)
+    return datetime(y, m, d, hour, minute, tzinfo=timezone.utc) + timedelta(days=add_day)
 
 
-def _resolve_period(ddhh_pair: str, ref_utc: datetime) -> Tuple[Optional[datetime], Optional[datetime]]:
-    m = re.fullmatch(r"(\d{2})(\d{2})/(\d{2})(\d{2})", ddhh_pair)
-    if not m:
-        return None, None
-    start = _resolve_ddhh(int(m.group(1)), int(m.group(2)), ref_utc)
-    if start is None:
-        return None, None
-    end = _resolve_ddhh(int(m.group(3)), int(m.group(4)), start)
-    if end is not None and end <= start:
-        end += timedelta(days=1)
-    return start, end
+def _extract_wx_tokens(segment: str) -> Dict[str, Any]:
+    s = segment.upper()
+    vis_m: Optional[int] = None
+    ceiling_m: Optional[int] = None
 
+    if "CAVOK" in s:
+        vis_m = 10000
+        ceiling_m = 3000
+    else:
+        m_sm = _VIS_SM_RE.search(s)
+        if m_sm:
+            if m_sm.group(6):
+                sm = float(m_sm.group(6))
+                vis_m = 10000 if (m_sm.group(5) == "P" and sm >= 6) else round(sm * 1609.34)
+            else:
+                whole = float(m_sm.group(2) or 0)
+                sm = whole + float(m_sm.group(3)) / max(float(m_sm.group(4)), 1.0)
+                vis_m = round(sm * 1609.34)
+        else:
+            for m in _VIS_4D_RE.finditer(s):
+                tok = m.group(1)
+                start = m.start()
+                if start > 0 and s[start - 1] in ("/", "Q", "A", "M", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"):
+                    continue
+                end = m.end()
+                if end < len(s) and s[end] in ("Z", "K", "M", "G", "/"):
+                    continue
+                val = int(tok)
+                if 50 <= val <= 9999:
+                    vis_m = 10000 if val == 9999 else val
+                    break
 
-def _parse_segment_conditions(seg_text: str) -> Dict[str, Any]:
-    tokens = seg_text.split()
-    vis = _parse_visibility_m(tokens, seg_text)
-    cavok = "CAVOK" in tokens
-    ceiling_ft: Optional[int] = None
-    if not cavok:
-        for m in re.finditer(r"\b(BKN|OVC|VV)(\d{3})(?:CB|TCU)?\b", seg_text):
-            h = int(m.group(2)) * 100
-            if ceiling_ft is None or h < ceiling_ft:
-                ceiling_ft = h
-    ceiling_m = 3000 if cavok else (round(ceiling_ft * 0.3048) if ceiling_ft is not None else None)
+        ceilings = [int(m.group(2)) * 30.48 for m in _CLOUD_RE.finditer(s)]
+        if ceilings:
+            ceiling_m = round(min(ceilings))
+        elif "NSC" in s or "SKC" in s or "CLR" in s or "FEW" in s or "SCT" in s:
+            ceiling_m = 3000
 
-    is_wet = False
-    has_ts = False
-    has_icing = False
-    phenomena: List[str] = []
-    for tok in tokens:
-        if tok in WX_CODES:
-            info = WX_CODES[tok]
-            phenomena.append(tok)
-            is_wet = is_wet or info["wet"]
-            has_ts = has_ts or info["ts"]
-            has_icing = has_icing or info["icing"]
-    if "NSW" in tokens:
-        is_wet = False
-        has_ts = False
-        has_icing = False
-
-    return {
-        "vis_m": vis,
-        "ceiling_m": ceiling_m,
-        "is_wet": is_wet,
-        "has_ts": has_ts,
-        "has_icing": has_icing,
-        "phenomena": phenomena,
-    }
+    has_ts = bool(_TS_RE.search(s) or "CB" in s)
+    is_wet = bool(_WET_RE.search(s))
+    return {"vis_m": vis_m, "ceiling_m": ceiling_m, "has_ts": has_ts, "is_wet": is_wet}
 
 
 def evaluate_taf_window(
@@ -100,170 +94,190 @@ def evaluate_taf_window(
     eta_utc: datetime,
     window_half_hours: float = 1.0,
     expected_icao: Optional[str] = None,
+    role: str = "DEST",  # DEST | ALTN | TO_ALTN
 ) -> Dict[str, Any]:
     """
-    Parse an ICAO TAF and evaluate worst-case ceiling, visibility, and hazardous phenomena
-    within [eta_utc - window_half_hours, eta_utc + window_half_hours].
+    Evaluate ICAO TAF against [ETA - window_half_hours, ETA + window_half_hours] honoring:
+    - Asymmetric BECMG (deterioration effective at start, improvement only after end)
+    - Role-specific TEMPO / PROB30 / PROB40 dispatch rules
+    - Next temporal transition boundary UTC for exact cache expiration
     """
     text = " ".join((raw_taf or "").strip().upper().split())
     if not text:
-        return {"available": False, "valid_for_eta": False, "reason": "NO_TAF"}
+        return {"available": False, "valid_for_eta": False, "reason": "No TAF provided"}
 
-    eta = eta_utc.astimezone(timezone.utc)
-    win_start = eta - timedelta(hours=window_half_hours)
-    win_end = eta + timedelta(hours=window_half_hours)
+    m_hdr = re.search(r"\b(?:TAF\s+)?(?:AMD\s+|COR\s+)?([A-Z]{4})\s+(\d{6}Z)?\s*(\d{2})(\d{2})/(\d{2})(\d{2})\b", text)
+    if not m_hdr:
+        return {"available": False, "valid_for_eta": False, "reason": "Unparseable TAF header"}
 
-    # Extract ICAO and overall TAF validity window
-    icao = "UNKN"
-    for tok in text.split():
-        if tok in ("TAF", "AMD", "COR", "NIL"):
-            continue
-        if re.fullmatch(r"[A-Z]{4}", tok):
-            icao = tok
-            break
+    icao = m_hdr.group(1)
     if expected_icao and icao != expected_icao.upper():
-        return {"available": True, "valid_for_eta": False, "icao": icao, "reason": f"TAF_ICAO_MISMATCH ({icao})"}
+        return {"available": False, "valid_for_eta": False, "reason": f"TAF ICAO {icao} != {expected_icao}"}
 
-    val_m = re.search(r"\b(\d{4}/\d{4})\b", text)
-    if not val_m:
-        return {"available": True, "valid_for_eta": False, "icao": icao, "reason": "TAF_MISSING_VALID_PERIOD"}
-    taf_start, taf_end = _resolve_period(val_m.group(1), eta)
-    if taf_start is None or taf_end is None:
-        return {"available": True, "valid_for_eta": False, "icao": icao, "reason": "TAF_INVALID_PERIOD"}
+    val_start = _resolve_day_hour(eta_utc, int(m_hdr.group(3)), int(m_hdr.group(4)))
+    val_end = _resolve_day_hour(eta_utc, int(m_hdr.group(5)), int(m_hdr.group(6)))
+    if val_end <= val_start:
+        val_end += timedelta(days=1)
 
-    covers_eta = taf_start <= eta <= taf_end
+    win_start = eta_utc - timedelta(hours=window_half_hours)
+    win_end = eta_utc + timedelta(hours=window_half_hours)
+    valid_for_eta = val_start <= eta_utc <= val_end
 
-    # Split body into base + change groups (FM / BECMG / TEMPO / PROB30 / PROB40)
-    body = text[val_m.end():].strip()
-    split_pat = re.compile(r"(?=\b(?:FM\d{6}|BECMG\s+\d{4}/\d{4}|PROB(?:30|40)\s+TEMPO\s+\d{4}/\d{4}|PROB(?:30|40)\s+\d{4}/\d{4}|TEMPO\s+\d{4}/\d{4})\b)")
-    chunks = [c.strip() for c in split_pat.split(body) if c.strip()]
+    body = text[m_hdr.end():].strip()
+    marker_re = re.compile(
+        r"\b(FM\d{6}|BECMG\s+\d{4}/\d{4}|TEMPO\s+\d{4}/\d{4}|PROB(?:30|40)(?:\s+TEMPO)?\s+\d{4}/\d{4})\b"
+    )
+    matches = list(marker_re.finditer(body))
 
-    base_text = chunks[0] if chunks and not re.match(r"^(FM\d{6}|BECMG|TEMPO|PROB)", chunks[0]) else ""
-    base_cond = _parse_segment_conditions(base_text)
-    cur_vis = base_cond["vis_m"] if base_cond["vis_m"] is not None else 9999
-    cur_ceil = base_cond["ceiling_m"] if base_cond["ceiling_m"] is not None else 3000
-    cur_ts = base_cond["has_ts"]
-    cur_wet = base_cond["is_wet"]
-    cur_ice = base_cond["has_icing"]
+    groups: List[Dict[str, Any]] = []
+    first_end = matches[0].start() if matches else len(body)
+    groups.append({"kind": "BASE", "start": val_start, "end": val_end, "body": body[:first_end].strip()})
 
-    # Track worst-case across [win_start, win_end]
-    worst_vis = cur_vis
-    worst_ceil = cur_ceil
-    any_ts = cur_ts
-    any_wet = cur_wet
-    any_ice = cur_ice
-    active_groups: List[Dict[str, Any]] = [
-        {
-            "kind": "BASE",
-            "from_utc": iso_utc(taf_start),
-            "to_utc": iso_utc(taf_end),
-            "vis_m": cur_vis,
-            "ceiling_m": cur_ceil,
-            "has_ts": cur_ts,
-        }
-    ]
+    for idx, m in enumerate(matches):
+        tok = m.group(1)
+        seg_start_pos = m.end()
+        seg_end_pos = matches[idx + 1].start() if idx + 1 < len(matches) else len(body)
+        seg_body = body[seg_start_pos:seg_end_pos].strip()
 
-    for ch in chunks:
-        if ch == base_text:
-            continue
+        if tok.startswith("FM"):
+            d, h, mn = int(tok[2:4]), int(tok[4:6]), int(tok[6:8])
+            gs = _resolve_day_hour(val_start, d, h, mn)
+            groups.append({"kind": "FM", "start": gs, "end": val_end, "body": seg_body})
+        else:
+            m_rng = re.search(r"(\d{2})(\d{2})/(\d{2})(\d{2})", tok)
+            if not m_rng:
+                continue
+            gs = _resolve_day_hour(val_start, int(m_rng.group(1)), int(m_rng.group(2)))
+            ge = _resolve_day_hour(val_start, int(m_rng.group(3)), int(m_rng.group(4)))
+            if ge <= gs:
+                ge += timedelta(days=1)
+            kind = tok.split()[0]
+            if tok.startswith("PROB30"):
+                kind = "PROB30"
+            elif tok.startswith("PROB40"):
+                kind = "PROB40"
+            groups.append({"kind": kind, "start": gs, "end": ge, "body": seg_body})
 
-        # 1. FMDDHHMM (permanent change from instant)
-        fm_m = re.match(r"^FM(\d{2})(\d{2})(\d{2})\s+(.*)$", ch)
-        if fm_m:
-            fm_dt = _resolve_ddhh(int(fm_m.group(1)), int(fm_m.group(2)), taf_start)
-            if fm_dt is not None:
-                fm_dt += timedelta(minutes=int(fm_m.group(3)))
-                cond = _parse_segment_conditions(fm_m.group(4))
-                new_vis = cond["vis_m"] if cond["vis_m"] is not None else cur_vis
-                new_ceil = cond["ceiling_m"] if cond["ceiling_m"] is not None else cur_ceil
-                if fm_dt <= win_start:
-                    # Completely superseded base before ETA window starts
-                    cur_vis, cur_ceil = new_vis, new_ceil
-                    cur_ts, cur_wet, cur_ice = cond["has_ts"], cond["is_wet"], cond["has_icing"]
-                    worst_vis, worst_ceil = cur_vis, cur_ceil
-                    any_ts, any_wet, any_ice = cur_ts, cur_wet, cur_ice
-                elif fm_dt <= win_end:
-                    # Transitions inside ETA ± 1h -> take conservative min of both states
-                    worst_vis = min(worst_vis, new_vis)
-                    worst_ceil = min(worst_ceil, new_ceil)
-                    any_ts = any_ts or cond["has_ts"]
-                    any_wet = any_wet or cond["is_wet"]
-                    any_ice = any_ice or cond["has_icing"]
-                    cur_vis, cur_ceil = new_vis, new_ceil
-                active_groups.append(
-                    {"kind": "FM", "from_utc": iso_utc(fm_dt), "to_utc": iso_utc(taf_end), "vis_m": new_vis, "ceiling_m": new_ceil, "has_ts": cond["has_ts"]}
-                )
-            continue
+    # Trim BASE / FM end times at next FM group
+    for i, g in enumerate(groups):
+        if g["kind"] in ("BASE", "FM"):
+            for nxt in groups[i + 1 :]:
+                if nxt["kind"] == "FM":
+                    g["end"] = nxt["start"]
+                    break
 
-        # 2. BECMG DDHH/DDHH (gradual change: deterioration active at start, improvement only after end)
-        bc_m = re.match(r"^BECMG\s+(\d{4}/\d{4})\s+(.*)$", ch)
-        if bc_m:
-            gs, ge = _resolve_period(bc_m.group(1), taf_start)
-            if gs and ge:
-                cond = _parse_segment_conditions(bc_m.group(2))
-                new_vis = cond["vis_m"] if cond["vis_m"] is not None else cur_vis
-                new_ceil = cond["ceiling_m"] if cond["ceiling_m"] is not None else cur_ceil
-                if ge <= win_start:
-                    cur_vis, cur_ceil = new_vis, new_ceil
-                    cur_ts, cur_wet, cur_ice = cond["has_ts"], cond["is_wet"], cond["has_icing"]
-                    worst_vis, worst_ceil = cur_vis, cur_ceil
-                    any_ts, any_wet, any_ice = cur_ts, cur_wet, cur_ice
-                elif gs <= win_end:
-                    # Deteriorations apply immediately at gs; improvements not credited until ge <= win_start
-                    worst_vis = min(worst_vis, new_vis)
-                    worst_ceil = min(worst_ceil, new_ceil)
-                    any_ts = any_ts or cond["has_ts"]
-                    any_wet = any_wet or cond["is_wet"]
-                    any_ice = any_ice or cond["has_icing"]
-                active_groups.append(
-                    {"kind": "BECMG", "from_utc": iso_utc(gs), "to_utc": iso_utc(ge), "vis_m": new_vis, "ceiling_m": new_ceil, "has_ts": cond["has_ts"]}
-                )
-            continue
+    # Collect transition timestamps strictly after eta_utc for boundary-aware caching
+    future_boundaries = sorted(
+        {t for g in groups for t in (g["start"], g["end"]) if t > eta_utc}
+    )
+    next_transition_utc = future_boundaries[0].strftime("%Y-%m-%dT%H:%M:%SZ") if future_boundaries else None
 
-        # 3. TEMPO / PROB40 / PROB30 TEMPO DDHH/DDHH
-        tp_m = re.match(r"^(?:(PROB(?:30|40))\s+)?(?:(TEMPO)\s+)?(\d{4}/\d{4})\s+(.*)$", ch)
-        if tp_m:
-            prob, tempo, period_str, rest = tp_m.groups()
-            gs, ge = _resolve_period(period_str, taf_start)
-            if gs and ge:
-                cond = _parse_segment_conditions(rest)
-                overlaps = (gs <= win_end) and (ge >= win_start)
-                kind = f"{prob or ''} {tempo or ''}".strip() or "TEMPO"
-                g_vis = cond["vis_m"] if cond["vis_m"] is not None else cur_vis
-                g_ceil = cond["ceiling_m"] if cond["ceiling_m"] is not None else cur_ceil
-                if overlaps:
-                    # CCAR-121 / ICAO Annex 6: TEMPO and PROB40 deteriorations govern alternate minima;
-                    # PROB30 alone is flagged as advisory unless paired with TS/severe drop
-                    if prob != "PROB30" or cond["has_ts"]:
-                        worst_vis = min(worst_vis, g_vis)
-                        worst_ceil = min(worst_ceil, g_ceil)
-                        any_ts = any_ts or cond["has_ts"]
-                        any_wet = any_wet or cond["is_wet"]
-                        any_ice = any_ice or cond["has_icing"]
-                active_groups.append(
-                    {
-                        "kind": kind,
-                        "from_utc": iso_utc(gs),
-                        "to_utc": iso_utc(ge),
-                        "overlaps_eta": overlaps,
-                        "vis_m": g_vis,
-                        "ceiling_m": g_ceil,
-                        "has_ts": cond["has_ts"],
-                    }
-                )
+    role_u = (role or "DEST").upper()
+    prevailing_vis = 10000
+    prevailing_ceil = 3000
+    worst_vis = 10000
+    worst_ceil = 3000
+    any_ts = False
+    any_wet = False
+    active_groups: List[Dict[str, Any]] = []
+    notes: List[str] = []
+
+    for g in groups:
+        wx = _extract_wx_tokens(g["body"])
+        g_vis = wx["vis_m"] if wx["vis_m"] is not None else prevailing_vis
+        g_ceil = wx["ceiling_m"] if wx["ceiling_m"] is not None else prevailing_ceil
+
+        if g["kind"] in ("BASE", "FM"):
+            if g["start"] <= win_end and g["end"] >= win_start:
+                prevailing_vis = g_vis
+                prevailing_ceil = g_ceil
+                worst_vis = min(worst_vis, g_vis)
+                worst_ceil = min(worst_ceil, g_ceil)
+                any_ts = any_ts or wx["has_ts"]
+                any_wet = any_wet or wx["is_wet"]
+                active_groups.append({"kind": g["kind"], "vis_m": g_vis, "ceiling_m": g_ceil, "raw": g["body"][:80]})
+
+        elif g["kind"] == "BECMG":
+            # CCAR-121 Asymmetric BECMG rule:
+            # - Deterioration (lower vis or lower ceiling or TS) takes effect from START of BECMG window
+            # - Improvement takes effect ONLY after END of BECMG window
+            is_deterioration = (g_vis < prevailing_vis) or (g_ceil < prevailing_ceil) or wx["has_ts"]
+            if is_deterioration:
+                # Effective from g["start"] onward through end of TAF
+                if g["start"] <= win_end:
+                    worst_vis = min(worst_vis, g_vis)
+                    worst_ceil = min(worst_ceil, g_ceil)
+                    any_ts = any_ts or wx["has_ts"]
+                    any_wet = any_wet or wx["is_wet"]
+                    prevailing_vis = min(prevailing_vis, g_vis)
+                    prevailing_ceil = min(prevailing_ceil, g_ceil)
+                    active_groups.append({"kind": "BECMG_DETERIORATION", "vis_m": g_vis, "ceiling_m": g_ceil, "raw": g["body"][:80]})
+            else:
+                # Improvement applies ONLY if BECMG completed BEFORE the evaluation window starts
+                if g["end"] <= win_start:
+                    prevailing_vis = g_vis
+                    prevailing_ceil = g_ceil
+                    worst_vis = g_vis
+                    worst_ceil = g_ceil
+                    any_ts = wx["has_ts"]
+                    any_wet = wx["is_wet"]
+                    active_groups.append({"kind": "BECMG_IMPROVED", "vis_m": g_vis, "ceiling_m": g_ceil, "raw": g["body"][:80]})
+                elif g["start"] <= win_end:
+                    notes.append("BECMG improvement incomplete before ETA window — prevailing worse conditions retained per CCAR-121")
+
+        elif g["kind"] in ("TEMPO", "PROB40", "PROB30"):
+            overlaps = g["start"] <= win_end and g["end"] >= win_start
+            if not overlaps:
+                continue
+            # Role-specific applicability:
+            # - PROB30 without TS/CB is advisory only at DEST (non-governing); at ALTN convective PROB30 still flags TS
+            if g["kind"] == "PROB30" and not wx["has_ts"] and role_u == "DEST":
+                notes.append(f"PROB30 non-convective ({g_vis}m) advisory only at DEST")
+                continue
+            worst_vis = min(worst_vis, g_vis)
+            worst_ceil = min(worst_ceil, g_ceil)
+            any_ts = any_ts or wx["has_ts"]
+            any_wet = any_wet or wx["is_wet"]
+            active_groups.append({"kind": g["kind"], "vis_m": g_vis, "ceiling_m": g_ceil, "raw": g["body"][:80]})
 
     return {
         "available": True,
         "icao": icao,
-        "raw": text,
-        "valid_from_utc": iso_utc(taf_start),
-        "valid_to_utc": iso_utc(taf_end),
-        "eta_window_utc": f"{iso_utc(win_start)} .. {iso_utc(win_end)}",
-        "valid_for_eta": covers_eta,
+        "role": role_u,
+        "valid_from_utc": val_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "valid_to_utc": val_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "next_transition_utc": next_transition_utc,
+        "valid_for_eta": valid_for_eta,
         "worst_vis_m": worst_vis,
         "worst_ceiling_m": worst_ceil,
         "has_thunderstorm": any_ts,
         "is_wet_runway": any_wet,
-        "has_icing_risk": any_ice,
-        "groups": active_groups,
+        "active_groups": active_groups,
+        "regulatory_notes": notes,
+    }
+
+
+def screen_special_advisories(raw_advisories: str) -> Dict[str, Any]:
+    """Screen Volcanic Ash (VAA), Tropical Cyclone (TCA), and Space Weather (SWXA) bulletins."""
+    text = (raw_advisories or "").upper()
+    vaa = bool(re.search(r"\b(VA ADVISORY|VOLCANIC ASH|VAA|VA CLD)\b", text))
+    tca = bool(re.search(r"\b(TC ADVISORY|TROPICAL CYCLONE|TYPHOON|HURRICANE|TCA)\b", text))
+    swxa = bool(re.search(r"\b(SWX ADVISORY|SPACE WEATHER|HF COM MOD|GNSS SEV|RADIATION SEV)\b", text))
+    flags = []
+    if vaa:
+        flags.append("VAA_VOLCANIC_ASH")
+    if tca:
+        flags.append("TCA_TROPICAL_CYCLONE")
+    if swxa:
+        flags.append("SWXA_SPACE_WEATHER")
+    return {
+        "has_vaa": vaa,
+        "has_tca": tca,
+        "has_swxa": swxa,
+        "vaa_active": vaa,
+        "tca_active": tca,
+        "swxa_active": swxa,
+        "flags": flags,
+        "alerts": flags,
+        "clear": len(flags) == 0,
     }

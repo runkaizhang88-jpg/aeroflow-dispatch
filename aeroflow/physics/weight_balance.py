@@ -1,8 +1,10 @@
 """
-Single-Source-of-Truth Weight & Balance solver:
-1. solve_payload_manifest(): Computes deterministic ZFW, ZFW Index, ZFW %MAC, and manifest_hash.
-2. solve_flight_loadsheet(): Combines the exact payload manifest with iterative fuel plan
-   so FuelPolicy and WeightBalance share identical ZFW/Payload truth.
+Single-Source-of-Truth Weight & Balance solver (v3.0):
+1. solve_payload_manifest(): Canonical ZFW, Cabin Zones, Cargo Hold / ULD structural limits,
+   tail-specific DOW/DOI adjustments, and manifest_hash.
+2. solve_flight_loadsheet(): Multi-tank fuel burn sequence (Center Tank -> Trim Tank -> Wing Tanks),
+   landing gear retraction moment, and continuous in-flight CG envelope verification
+   (ZFW -> TOW -> MID_CRUISE -> LW).
 """
 
 from __future__ import annotations
@@ -53,8 +55,9 @@ def solve_payload_manifest(
     cargo_fwd_kg: float,
     cargo_aft_kg: float,
     baggage_adjust_kg: float = 0.0,
+    cargo_bulk_kg: float = 0.0,
 ) -> Dict[str, Any]:
-    """Compute canonical ZFW and ZFW CG manifest shared by both FuelPolicy and WeightBalance."""
+    """Compute canonical ZFW, hold/ULD structural limits, and ZFW CG manifest shared by FuelPolicy and WeightBalance."""
     lim = aircraft["limits"]
     eff = aircraft["effective"]
     wb = aircraft["weight_balance"]
@@ -62,11 +65,25 @@ def solve_payload_manifest(
 
     total_pax = pax_fwd + pax_mid + pax_aft
     pax_unit = float(wb["pax_weight_kg"])
-    cargo_total = cargo_fwd_kg + cargo_aft_kg + baggage_adjust_kg
+    aft_hold_total = cargo_aft_kg + baggage_adjust_kg
+    cargo_total = cargo_fwd_kg + aft_hold_total + cargo_bulk_kg
     payload_kg = total_pax * pax_unit + cargo_total
 
-    oew = float(lim["oew_kg"])
+    # Honor tail-specific DOW / DOI adjustments when provided by AircraftConfig
+    oew = float(eff.get("oew_kg", lim["oew_kg"]))
+    doi = float(eff.get("doi", wb["doi"]))
     zfw = oew + payload_kg
+
+    # Compartment / ULD floor-load structural limits
+    is_widebody = float(lim["mtow_kg"]) > 150000
+    fwd_hold_max = float(wb.get("fwd_hold_max_kg", 18000 if is_widebody else 4500))
+    aft_hold_max = float(wb.get("aft_hold_max_kg", 16000 if is_widebody else 4200))
+    bulk_hold_max = float(wb.get("bulk_hold_max_kg", 3500 if is_widebody else 1200))
+    hold_limits_ok = (
+        cargo_fwd_kg <= fwd_hold_max
+        and aft_hold_total <= aft_hold_max
+        and cargo_bulk_kg <= bulk_hold_max
+    )
 
     ref = float(wb["ref_arm_m"])
     k_val = float(wb["k_constant"])
@@ -74,13 +91,15 @@ def solve_payload_manifest(
     def d_idx(weight: float, arm: float) -> float:
         return weight * (arm - ref) / k_val
 
+    bulk_arm = float(st.get("bulk_cargo_arm_m", float(st["aft_cargo_arm_m"]) + 2.8))
     zfw_idx = (
-        float(wb["doi"])
+        doi
         + d_idx(pax_fwd * pax_unit, float(st["fwd_cabin_arm_m"]))
         + d_idx(pax_mid * pax_unit, float(st["mid_cabin_arm_m"]))
         + d_idx(pax_aft * pax_unit, float(st["aft_cabin_arm_m"]))
         + d_idx(cargo_fwd_kg, float(st["fwd_cargo_arm_m"]))
-        + d_idx(cargo_aft_kg + baggage_adjust_kg, float(st["aft_cargo_arm_m"]))
+        + d_idx(aft_hold_total, float(st["aft_cargo_arm_m"]))
+        + d_idx(cargo_bulk_kg, bulk_arm)
     )
     zfw_mac = _idx_to_mac(zfw_idx, zfw, wb)
     zfw_in_env = point_in_cg_envelope(zfw_mac, zfw, wb["envelope_polygon"])
@@ -91,14 +110,20 @@ def solve_payload_manifest(
         "aircraft_code": aircraft["code"],
         "registration": aircraft.get("registration", ""),
         "oew_kg": round(oew),
+        "doi": round(doi, 2),
         "pax_fwd": pax_fwd,
         "pax_mid": pax_mid,
         "pax_aft": pax_aft,
         "total_pax": total_pax,
         "max_seats": int(aircraft["seats"]),
         "cargo_fwd_kg": round(cargo_fwd_kg),
-        "cargo_aft_kg": round(cargo_aft_kg + baggage_adjust_kg),
+        "cargo_aft_kg": round(aft_hold_total),
+        "cargo_bulk_kg": round(cargo_bulk_kg),
         "cargo_total_kg": round(cargo_total),
+        "fwd_hold_max_kg": round(fwd_hold_max),
+        "aft_hold_max_kg": round(aft_hold_max),
+        "bulk_hold_max_kg": round(bulk_hold_max),
+        "hold_limits_ok": hold_limits_ok,
         "payload_kg": round(payload_kg),
         "zfw_kg": round(zfw),
         "mzfw_kg": round(eff["mzfw_kg"]),
@@ -120,7 +145,10 @@ def solve_flight_loadsheet(
     takeoff_fuel_kg: float,
     trip_fuel_kg: float,
 ) -> Dict[str, Any]:
-    """Compute TOW/LW mass & CG envelope directly from the canonical payload manifest."""
+    """
+    Compute TOW, Mid-Cruise (post-center-tank burn + gear retracted), and LW mass & CG envelope
+    continuously from the canonical payload manifest.
+    """
     eff = aircraft["effective"]
     wb = aircraft["weight_balance"]
     st = wb["stations"]
@@ -132,9 +160,11 @@ def solve_flight_loadsheet(
 
     ref = float(wb["ref_arm_m"])
     k_val = float(wb["k_constant"])
+    wing_cap = float(st["wing_tank_cap_kg"])
+    gear_retract_idx = float(wb.get("gear_retract_index_delta", -0.35))
 
     def fuel_idx(fuel_kg: float) -> float:
-        wing_cap = float(st["wing_tank_cap_kg"])
+        # Realistic fuel burn sequence: Center tank burns FIRST, then Main Wing tanks
         wf = min(fuel_kg, wing_cap)
         cf = max(0.0, fuel_kg - wing_cap)
         return (wf * (float(st["wing_fuel_arm_m"]) - ref) + cf * (float(st["center_fuel_arm_m"]) - ref)) / k_val
@@ -143,10 +173,33 @@ def solve_flight_loadsheet(
     rem_fuel = max(0.0, takeoff_fuel_kg - trip_fuel_kg)
     lw_idx = zfw_idx + fuel_idx(rem_fuel)
 
+    # In-flight CG trajectory sampling (25%, 50%, 75% trip burn + exact center-tank-empty point, gear retracted)
+    poly = wb["envelope_polygon"]
+    inflight_samples: List[Dict[str, Any]] = []
+    inflight_cg_ok = True
+    center_fuel_init = max(0.0, takeoff_fuel_kg - wing_cap)
+    sample_burns = [trip_fuel_kg * 0.25, trip_fuel_kg * 0.50, trip_fuel_kg * 0.75]
+    if 0 < center_fuel_init < trip_fuel_kg:
+        sample_burns.append(center_fuel_init)
+
+    mid_cruise_mac = 0.0
+    mid_cruise_wt = 0.0
+    for b in sorted(set(round(x, 1) for x in sample_burns)):
+        f_rem = max(0.0, takeoff_fuel_kg - b)
+        w_cur = zfw + f_rem
+        idx_cur = zfw_idx + fuel_idx(f_rem) + gear_retract_idx
+        mac_cur = _idx_to_mac(idx_cur, w_cur, wb)
+        ok_cur = point_in_cg_envelope(mac_cur, w_cur, poly)
+        if not ok_cur:
+            inflight_cg_ok = False
+        inflight_samples.append({"burned_kg": round(b), "weight_kg": round(w_cur), "mac": mac_cur, "in_env": ok_cur})
+        if abs(b - trip_fuel_kg * 0.50) < 5.0 or mid_cruise_wt == 0.0:
+            mid_cruise_mac = mac_cur
+            mid_cruise_wt = round(w_cur)
+
     tow_mac = _idx_to_mac(tow_idx, tow, wb)
     lw_mac = _idx_to_mac(lw_idx, lw, wb)
 
-    poly = wb["envelope_polygon"]
     zfw_in = bool(manifest["zfw_in_env"])
     tow_in = point_in_cg_envelope(tow_mac, tow, poly)
     lw_in = point_in_cg_envelope(lw_mac, lw, poly)
@@ -155,7 +208,8 @@ def solve_flight_loadsheet(
     tow_ok = tow <= eff["mtow_kg"]
     lw_ok = lw <= eff["mlw_kg"]
     seats_ok = bool(manifest["seats_ok"])
-    cg_ok = zfw_in and tow_in and lw_in
+    hold_limits_ok = bool(manifest.get("hold_limits_ok", True))
+    cg_ok = zfw_in and tow_in and lw_in and inflight_cg_ok
 
     underload_kg = round(min(eff["mzfw_kg"] - zfw, eff["mtow_kg"] - tow, eff["mlw_kg"] - lw))
     limiting_stage = min(
@@ -169,6 +223,7 @@ def solve_flight_loadsheet(
         "total_pax": manifest["total_pax"],
         "max_seats": manifest["max_seats"],
         "seats_ok": seats_ok,
+        "hold_limits_ok": hold_limits_ok,
         "cargo_total_kg": manifest["cargo_total_kg"],
         "payload_kg": manifest["payload_kg"],
         "oew_kg": manifest["oew_kg"],
@@ -187,7 +242,11 @@ def solve_flight_loadsheet(
         "lw_index": round(lw_idx, 2),
         "zfw_mac": manifest["zfw_mac"],
         "tow_mac": tow_mac,
+        "mid_cruise_mac": mid_cruise_mac,
+        "mid_cruise_wt_kg": mid_cruise_wt,
         "lw_mac": lw_mac,
+        "inflight_cg_trajectory": inflight_samples,
+        "inflight_cg_ok": inflight_cg_ok,
         "stab_trim_units": stab_trim_units,
         "zfw_ok": zfw_ok,
         "tow_ok": tow_ok,
@@ -196,7 +255,7 @@ def solve_flight_loadsheet(
         "tow_in_env": tow_in,
         "lw_in_env": lw_in,
         "cg_ok": cg_ok,
-        "all_ok": zfw_ok and tow_ok and lw_ok and cg_ok and seats_ok,
+        "all_ok": zfw_ok and tow_ok and lw_ok and cg_ok and seats_ok and hold_limits_ok,
     }
 
 
@@ -211,7 +270,7 @@ def solve_weight_balance(
     cargo_fwd_kg: float,
     cargo_aft_kg: float,
 ) -> Dict[str, Any]:
-    """Convenience combined wrapper preserving backward compatibility for direct physics callers."""
+    """Convenience combined wrapper preserving backward compatibility."""
     manifest = solve_payload_manifest(
         aircraft=aircraft,
         pax_fwd=pax_fwd,
