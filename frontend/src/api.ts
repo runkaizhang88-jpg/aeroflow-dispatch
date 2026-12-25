@@ -1,0 +1,151 @@
+/* ==========================================================================
+   AeroFlow Dispatch Studio — Typed API Client (RBAC, Persistence, Resilience)
+   ========================================================================== */
+
+import { showAuthModal, state } from "./state";
+import type {
+  AuditEventRecord,
+  ExecuteResponse,
+  HealthResponse,
+  NodeSchema,
+  OFPReleaseUI,
+  PersistedReleaseFull,
+  PersistedReleaseSummary,
+  PrincipalInfo,
+  ProvenanceEntry,
+  ProviderResilienceTelemetry,
+  SocketMeta,
+  WorkflowDefinition,
+  WorkflowSummaryItem,
+} from "./types";
+
+export async function apiRequest<T>(path: string, opts: RequestInit = {}): Promise<T> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...((opts.headers as Record<string, string>) || {}),
+  };
+  if (state.apiKey) {
+    headers["Authorization"] = `Bearer ${state.apiKey}`;
+  }
+  const resp = await fetch(path, { ...opts, headers });
+  const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+  if (resp.status === 401) {
+    state.apiKey = "";
+    sessionStorage.removeItem("aeroflow_api_key");
+    showAuthModal(String(data.detail || "API Key / RBAC 令牌验证失败，请重新输入。"), false);
+    throw new Error(String(data.detail || "Unauthorized (401)"));
+  }
+  if (!resp.ok) {
+    throw new Error(String(data.detail || `HTTP ${resp.status}`));
+  }
+  return data as T;
+}
+
+export async function fetchHealth(): Promise<HealthResponse> {
+  const resp = await fetch("/api/health");
+  return (await resp.json()) as HealthResponse;
+}
+
+export async function fetchPrincipal(): Promise<PrincipalInfo> {
+  return apiRequest<PrincipalInfo>("/api/auth/me");
+}
+
+export async function fetchSchemas(reload = false): Promise<{
+  socket_types: Record<string, SocketMeta>;
+  categories: string[];
+  nodes: NodeSchema[];
+}> {
+  return reload
+    ? apiRequest("/api/nodes/reload", { method: "POST" })
+    : apiRequest("/api/nodes");
+}
+
+export async function fetchWorkflowList(): Promise<{ workflows: WorkflowSummaryItem[] }> {
+  return apiRequest("/api/workflows");
+}
+
+export async function fetchWorkflowById(id: string): Promise<WorkflowDefinition> {
+  return apiRequest(`/api/workflows/${encodeURIComponent(id)}`);
+}
+
+export async function executeWorkflowApi(
+  workflow: WorkflowDefinition,
+  forceRecompute = false,
+  forceRefreshExternal = false
+): Promise<ExecuteResponse> {
+  return apiRequest<ExecuteResponse>("/api/execute", {
+    method: "POST",
+    body: JSON.stringify({
+      workflow,
+      force_recompute: forceRecompute,
+      force_refresh_external: forceRefreshExternal,
+    }),
+  });
+}
+
+export async function autoLayoutApi(
+  nodes: WorkflowDefinition["nodes"],
+  edges: WorkflowDefinition["edges"]
+): Promise<Record<string, { x: number; y: number }>> {
+  return apiRequest("/api/layout", {
+    method: "POST",
+    body: JSON.stringify({ nodes, edges }),
+  });
+}
+
+export async function clearCacheApi(): Promise<{ ok: boolean }> {
+  return apiRequest("/api/cache/clear", { method: "POST" });
+}
+
+export async function syncAirportsApi(): Promise<{ ok: boolean; meta: Record<string, unknown> }> {
+  return apiRequest("/api/data/sync/airports", { method: "POST", body: JSON.stringify({}) });
+}
+
+export async function syncNavaidsApi(): Promise<{ ok: boolean; meta: Record<string, unknown> }> {
+  return apiRequest("/api/data/sync/navaids", { method: "POST", body: JSON.stringify({}) });
+}
+
+export async function fetchResilienceStatus(): Promise<{ providers: Record<string, ProviderResilienceTelemetry> }> {
+  return apiRequest("/api/resilience/status");
+}
+
+export async function saveReleaseApi(payload: {
+  workflow: WorkflowDefinition;
+  ofp_release: OFPReleaseUI;
+  provenance_ledger: ProvenanceEntry[];
+  audit_hash: string;
+  reference_utc?: string | null;
+}): Promise<{ ok: boolean; release: PersistedReleaseSummary }> {
+  return apiRequest("/api/releases", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function listReleasesApi(limit = 50): Promise<{ releases: PersistedReleaseSummary[] }> {
+  return apiRequest(`/api/releases?limit=${limit}`);
+}
+
+export async function getReleaseApi(releaseId: string): Promise<{ release: PersistedReleaseFull }> {
+  return apiRequest(`/api/releases/${encodeURIComponent(releaseId)}`);
+}
+
+export async function signoffReleaseApi(
+  releaseId: string,
+  payload: {
+    role: "DISPATCHER" | "CAPTAIN";
+    expected_audit_hash: string;
+    signer_name?: string;
+    license_no?: string;
+    remarks?: string;
+  }
+): Promise<{ ok: boolean; release: PersistedReleaseFull }> {
+  return apiRequest(`/api/releases/${encodeURIComponent(releaseId)}/signoff`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function listAuditEventsApi(limit = 80): Promise<{ events: AuditEventRecord[] }> {
+  return apiRequest(`/api/audit/events?limit=${limit}`);
+}

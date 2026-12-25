@@ -1,0 +1,191 @@
+{
+  "name": "跨洋远程放行 · B787-9 阶梯爬升 + 二次放行 + ETOPS-180 + 起飞备降 (ZBAA -> KLAX)",
+  "description": "宽体机远程干线综合场景：演示 NOPAC ATS 航路、阶梯爬升（FL350->FL370）、CCAR-121.631 二次放行（Redispatch）、ETOPS-180 等时点与低能见度起飞备降（CCAR-121.617）。",
+  "reference_utc": "2026-12-24T17:30:00Z",
+  "nodes": [
+    {
+      "id": "sched",
+      "type": "FlightSchedule",
+      "position": { "x": 40, "y": 40 },
+      "params": {
+        "flight_no": "AFL889",
+        "dep_icao": "ZBAA",
+        "dest_icao": "KLAX",
+        "altn_icao": "KSFO",
+        "altn2_icao": "NONE",
+        "takeoff_altn_icao": "ZBAD",
+        "redispatch_dest_icao": "PANC",
+        "cruise_fl": 350,
+        "cost_index": 45,
+        "pbn_spec": "RNP4",
+        "etops_rule_min": "180",
+        "isa_dev_c": -2,
+        "wind_comp_kt": 35,
+        "route_factor": 1.05
+      }
+    },
+    {
+      "id": "ac",
+      "type": "AircraftConfig",
+      "position": { "x": 40, "y": 255 },
+      "params": {
+        "aircraft_code": "B787-9",
+        "registration": "B-20A8",
+        "oew_adjust_kg": 0
+      }
+    },
+    {
+      "id": "wx",
+      "type": "WeatherIngest",
+      "position": { "x": 40, "y": 470 },
+      "params": {
+        "data_mode": "MANUAL",
+        "max_age_min": 90,
+        "dep_metar": "METAR ZBAA 241700Z 35006KT 0450 R36R/0600N FG VV001 M02/M03 Q1024 NOSIG",
+        "dest_metar": "METAR KLAX 241700Z 25010KT 10SM FEW025 18/11 A3005",
+        "dest_taf": "TAF KLAX 241500Z 2416/2522 25012KT P6SM SCT025 TEMPO 2502/2506 4SM BR BKN015",
+        "altn_metar": "METAR KSFO 241700Z 28012KT 10SM SCT030 15/09 A3008",
+        "to_altn_metar": "METAR ZBAD 241700Z 34008KT 8000 FEW030 M01/M05 Q1024 NOSIG"
+      }
+    },
+    {
+      "id": "ntm",
+      "type": "NOTAMFilter",
+      "position": { "x": 40, "y": 860 },
+      "params": {
+        "feed_status": "VERIFIED",
+        "raw_notams": "A4011/26 NOTAMN Q) ZBPE/QFAXX/IV/NBO/A/000/999 A) ZBAA B) 2612010000 C) PERM E) LVP CAT III TAKEOFF PROCEDURES IN FORCE\nA4102/26 NOTAMN Q) KZLA/QFAXX/IV/NBO/A/000/999 A) KLAX B) 2612010000 C) PERM E) RWY 25L/07R NORMAL OPS"
+      }
+    },
+    {
+      "id": "mel",
+      "type": "MELDeviation",
+      "position": { "x": 360, "y": 255 },
+      "params": {
+        "enabled": false,
+        "mel_id": "MEL-49-11-01",
+        "extra_burn_pct": 0
+      }
+    },
+    {
+      "id": "altn",
+      "type": "AlternatePolicy",
+      "position": { "x": 360, "y": 580 },
+      "params": {
+        "company_always_altn": true,
+        "force_two_alternates": false,
+        "high_minima_pic": false
+      }
+    },
+    {
+      "id": "route",
+      "type": "RouteNavlog",
+      "position": { "x": 700, "y": 40 },
+      "params": {
+        "airway_spec": "A326 A593 R220 NOPAC J501 Q1",
+        "enable_step_climb": true
+      }
+    },
+    {
+      "id": "manifest",
+      "type": "PayloadManifest",
+      "position": { "x": 700, "y": 445 },
+      "params": {
+        "pax_fwd": 58,
+        "pax_mid": 60,
+        "pax_aft": 58,
+        "cargo_fwd_kg": 5500,
+        "cargo_aft_kg": 5500,
+        "baggage_adjust_kg": 3500
+      }
+    },
+    {
+      "id": "rwy",
+      "type": "RunwayPerf",
+      "position": { "x": 1100, "y": 40 },
+      "params": {
+        "dep_surface": "DRY",
+        "dest_surface": "DRY",
+        "dep_slope_pct": 0.0,
+        "obstacle_height_ft": 0,
+        "obstacle_dist_m": 4000
+      }
+    },
+    {
+      "id": "fuel",
+      "type": "FuelPolicy",
+      "position": { "x": 1100, "y": 445 },
+      "params": {
+        "contingency_policy": "5pct",
+        "enable_redispatch": true,
+        "redispatch_dp_frac": 0.65,
+        "extra_fuel_kg": 1500,
+        "taxi_extra_min": 10
+      }
+    },
+    {
+      "id": "wb",
+      "type": "WeightBalance",
+      "position": { "x": 1500, "y": 40 },
+      "params": {}
+    },
+    {
+      "id": "gate",
+      "type": "ReleaseGate",
+      "position": { "x": 1500, "y": 460 },
+      "params": {
+        "dispatcher_id": "OCC-DSP-0889",
+        "require_live_weather": false,
+        "block_on_sigmet": false
+      }
+    },
+    {
+      "id": "ofp",
+      "type": "OFPBuilder",
+      "position": { "x": 1900, "y": 270 },
+      "params": {
+        "pic_name": "CAPT. W. ZHAO",
+        "remarks": "B787-9 TRANSPACIFIC ETOPS-180 STEP-CLIMB & CCAR-121.631 REDISPATCH RELEASE"
+      }
+    }
+  ],
+  "edges": [
+    { "id": "e1", "source": "sched", "source_port": "flight_task", "target": "wx", "target_port": "flight_task" },
+    { "id": "e2", "source": "sched", "source_port": "flight_task", "target": "ntm", "target_port": "flight_task" },
+    { "id": "e3", "source": "ac", "source_port": "aircraft", "target": "mel", "target_port": "aircraft" },
+    { "id": "e6", "source": "mel", "source_port": "aircraft", "target": "manifest", "target_port": "aircraft" },
+    { "id": "e7", "source": "sched", "source_port": "flight_task", "target": "altn", "target_port": "flight_task" },
+    { "id": "e8", "source": "wx", "source_port": "wx_data", "target": "altn", "target_port": "wx_data" },
+    { "id": "e9", "source": "ntm", "source_port": "notam_data", "target": "altn", "target_port": "notam_data" },
+    { "id": "e10", "source": "sched", "source_port": "flight_task", "target": "route", "target_port": "flight_task" },
+    { "id": "e11", "source": "mel", "source_port": "aircraft", "target": "route", "target_port": "aircraft" },
+    { "id": "e13r", "source": "sched", "source_port": "flight_task", "target": "rwy", "target_port": "flight_task" },
+    { "id": "e14r", "source": "mel", "source_port": "aircraft", "target": "rwy", "target_port": "aircraft" },
+    { "id": "e15r", "source": "wx", "source_port": "wx_data", "target": "rwy", "target_port": "wx_data" },
+    { "id": "e16r", "source": "ntm", "source_port": "notam_data", "target": "rwy", "target_port": "notam_data" },
+    { "id": "e13", "source": "mel", "source_port": "aircraft", "target": "fuel", "target_port": "aircraft" },
+    { "id": "e14", "source": "manifest", "source_port": "payload_manifest", "target": "fuel", "target_port": "payload_manifest" },
+    { "id": "e15", "source": "route", "source_port": "route_nav", "target": "fuel", "target_port": "route_nav" },
+    { "id": "e16", "source": "altn", "source_port": "altn_policy", "target": "fuel", "target_port": "altn_policy" },
+    { "id": "e17", "source": "mel", "source_port": "aircraft", "target": "wb", "target_port": "aircraft" },
+    { "id": "e18", "source": "manifest", "source_port": "payload_manifest", "target": "wb", "target_port": "payload_manifest" },
+    { "id": "e19", "source": "fuel", "source_port": "fuel_plan", "target": "wb", "target_port": "fuel_plan" },
+    { "id": "e19r", "source": "rwy", "source_port": "rwy_perf", "target": "wb", "target_port": "rwy_perf" },
+    { "id": "e20", "source": "sched", "source_port": "flight_task", "target": "gate", "target_port": "flight_task" },
+    { "id": "e21", "source": "mel", "source_port": "aircraft", "target": "gate", "target_port": "aircraft" },
+    { "id": "e22", "source": "wx", "source_port": "wx_data", "target": "gate", "target_port": "wx_data" },
+    { "id": "e23", "source": "ntm", "source_port": "notam_data", "target": "gate", "target_port": "notam_data" },
+    { "id": "e24", "source": "route", "source_port": "route_nav", "target": "gate", "target_port": "route_nav" },
+    { "id": "e25", "source": "altn", "source_port": "altn_policy", "target": "gate", "target_port": "altn_policy" },
+    { "id": "e25r", "source": "rwy", "source_port": "rwy_perf", "target": "gate", "target_port": "rwy_perf" },
+    { "id": "e26", "source": "fuel", "source_port": "fuel_plan", "target": "gate", "target_port": "fuel_plan" },
+    { "id": "e27", "source": "wb", "source_port": "loadsheet", "target": "gate", "target_port": "loadsheet" },
+    { "id": "e28", "source": "sched", "source_port": "flight_task", "target": "ofp", "target_port": "flight_task" },
+    { "id": "e29", "source": "mel", "source_port": "aircraft", "target": "ofp", "target_port": "aircraft" },
+    { "id": "e30", "source": "route", "source_port": "route_nav", "target": "ofp", "target_port": "route_nav" },
+    { "id": "e30r", "source": "rwy", "source_port": "rwy_perf", "target": "ofp", "target_port": "rwy_perf" },
+    { "id": "e31", "source": "fuel", "source_port": "fuel_plan", "target": "ofp", "target_port": "fuel_plan" },
+    { "id": "e32", "source": "wb", "source_port": "loadsheet", "target": "ofp", "target_port": "loadsheet" },
+    { "id": "e33", "source": "gate", "source_port": "compliance", "target": "ofp", "target_port": "compliance" }
+  ]
+}

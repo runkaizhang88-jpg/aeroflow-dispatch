@@ -1,4 +1,4 @@
-"""AlternatePolicyNode — CCAR-121 / ICAO Annex 6 Single & Dual Alternate Policy Engine."""
+"""AlternatePolicyNode — CCAR-121.617 Takeoff Alternate + CCAR-121.621/625 Single/Dual Alternate + TAF ETA±1h Evaluator."""
 
 from __future__ import annotations
 
@@ -47,8 +47,9 @@ def _evaluate_alternate_station(
         }
 
     wx_valid = bool(wx_station.get("is_valid", False))
-    actual_ceil = int(wx_station["ceiling_m"])
-    actual_vis = int(wx_station["vis_m"])
+    # Use conservative worst-case of METAR & TAF ETA±1h window
+    actual_ceil = int(wx_station.get("eta_ceiling_m", wx_station["ceiling_m"]))
+    actual_vis = int(wx_station.get("eta_vis_m", wx_station["vis_m"]))
     weather_ok = wx_valid and (actual_ceil >= min_ceil) and (actual_vis >= min_vis)
     legal = weather_ok and not rwy_closed
 
@@ -58,7 +59,7 @@ def _evaluate_alternate_station(
     if not wx_valid:
         reasons.append(f"气象{wx_station['data_status']}")
     elif not weather_ok:
-        reasons.append(f"实况{actual_ceil}m/{actual_vis}m < 标准{min_ceil}m/{min_vis}m")
+        reasons.append(f"ETA±1h最劣{actual_ceil}m/{actual_vis}m < 标准{min_ceil}m/{min_vis}m")
 
     return {
         "icao": apt["icao"],
@@ -80,16 +81,15 @@ def _evaluate_alternate_station(
 
 class AlternatePolicyNode(DispatchNode):
     NODE_TYPE = "AlternatePolicy"
-    TITLE = "备降场政策评估"
-    SUBTITLE = "CCAR-121 Single/Dual Altn"
+    TITLE = "起飞与双备降政策"
+    SUBTITLE = "CCAR-121.617 / 621 / 625"
     CATEGORY = "Navigation & Policy"
-    STANDARD_REF = "CCAR-121.621 / 121.625 / 121.659"
-    DESCRIPTION = "执行 CCAR-121 单/双备降规则判定：目的地低于着陆标准或触发双备降条件时，强制核验 ALTN 1 与 ALTN 2 双双达标并按最远备降场计算法定备降油。"
+    STANDARD_REF = "CCAR-121.617 / 121.621 / 121.625 / 121.659"
+    DESCRIPTION = "综合 METAR 与 TAF(ETA±1h TEMPO/BECMG/PROB) 最劣天气，执行 CCAR-121.617 起飞备降场门禁及 CCAR-121.621 单/双目的地备降硬门禁，自动指定最远控制备降场。"
     SPEC_NOTES = [
-        "1-2-3 免选规则：目的地气象有效且 ETA±1h 云高 ≥ 600 m、能见度 ≥ 4800 m、无雷暴及 ILS 正常时可免选。",
-        "双备降触发（CCAR-121.621）：目的地低于着陆最低标准，或目的地存在雷暴且预报接近临界标准，或策略勾选强制双备降。",
-        "双备降硬门禁：需同时指定两个互不相同的有效备降场，且两场气象有效、未过期、跑道开放并达到各自备降最低标准。",
-        "最远备降计油（CCAR-121.659）：双备降生效时自动指定距离更远的备降场作为 FuelPolicy 控制备降场。",
+        "CCAR-121.617 起飞备降：若起飞机场低于着陆标准（无法立即返航着陆），强制核验 1 小时单发静风航程内（≤400 NM）有效起飞备降场。",
+        "TAF 窗口融合：目的地及备降场按 ETA±1h 内 METAR 与 TAF (FM/BECMG/TEMPO/PROB40) 最劣云高/能见度判定。",
+        "双备降硬门禁：目的地低于着陆标准或临界雷暴/ILS降级时，强制 ALTN 1 与 ALTN 2 双双达标并按最远者计油。",
     ]
 
     INPUTS = [
@@ -115,34 +115,73 @@ class AlternatePolicyNode(DispatchNode):
         notam = inputs.get("notam_data") or {"by_airport": {}}
         by_apt = notam.get("by_airport", {})
 
+        dep_apt = task["dep"]
         dest_apt = task["dest"]
         altn1_apt = task["altn"]
         altn2_apt = task.get("altn2")
+        to_altn_apt = task.get("takeoff_altn")
 
+        dep_wx = wx["dep"]
         dest_wx = wx["dest"]
         altn1_wx = wx.get("altn")
         altn2_wx = wx.get("altn2")
+        to_altn_wx = wx.get("to_altn")
 
-        dest_notam = by_apt.get(dest_apt["icao"], {})
-        dest_ils_out = bool(dest_notam.get("ils_unserviceable", False))
         high_pic = bool(params.get("high_minima_pic", False))
         always_altn = bool(params.get("company_always_altn", True))
         force_dual = bool(params.get("force_two_alternates", False))
 
+        # 1. CCAR-121.617 Takeoff Alternate Check
+        dep_notam = by_apt.get(dep_apt["icao"], {})
+        dep_ils_out = bool(dep_notam.get("ils_unserviceable", False))
+        dep_min_ceil = int(dep_apt["landing_min_ceiling_m"]) + (30 if high_pic else 0) + (60 if dep_ils_out else 0)
+        dep_min_vis = int(dep_apt["landing_min_vis_m"]) + (800 if high_pic else 0) + (800 if dep_ils_out else 0)
+        dep_wx_valid = bool(dep_wx.get("is_valid", False))
+        dep_meets_return_ldg = dep_wx_valid and (dep_wx["ceiling_m"] >= dep_min_ceil) and (dep_wx["vis_m"] >= dep_min_vis)
+        takeoff_altn_required = not dep_meets_return_ldg
+
+        to_altn_legal = True
+        to_altn_dist_nm = 0.0
+        to_altn_reason = "NOT REQUIRED (DEP >= Return Minima)"
+        if takeoff_altn_required:
+            if to_altn_apt is None:
+                to_altn_legal = False
+                to_altn_reason = f"起飞场 {dep_apt['icao']} 低于返航着陆标准 ({dep_min_ceil}m/{dep_min_vis}m)，但未指定起飞备降场 (T/O ALTN)"
+            else:
+                to_altn_dist_nm = round(haversine_nm(dep_apt["lat"], dep_apt["lon"], to_altn_apt["lat"], to_altn_apt["lon"]), 1)
+                to_eval = _evaluate_alternate_station(to_altn_apt, to_altn_wx, by_apt.get(to_altn_apt["icao"], {}))
+                within_1hr_oei = to_altn_dist_nm <= 400.0
+                to_altn_legal = to_eval["legal"] and within_1hr_oei
+                if to_altn_legal:
+                    to_altn_reason = f"T/O ALTN {to_altn_apt['icao']} LEGAL ({to_altn_dist_nm} NM <= 400 NM)"
+                else:
+                    errs = []
+                    if not within_1hr_oei:
+                        errs.append(f"距离 {to_altn_dist_nm}NM > 1h单发航程 400NM")
+                    if not to_eval["legal"]:
+                        errs.append(to_eval["reason"])
+                    to_altn_reason = f"T/O ALTN {to_altn_apt['icao']} 违规: {'; '.join(errs)}"
+
+        # 2. Destination & Single/Dual Alternate Check (incorporating TAF ETA±1h worst-case)
+        dest_notam = by_apt.get(dest_apt["icao"], {})
+        dest_ils_out = bool(dest_notam.get("ils_unserviceable", False))
         dest_min_ceil = int(dest_apt["landing_min_ceiling_m"]) + (30 if high_pic else 0) + (60 if dest_ils_out else 0)
         dest_min_vis = int(dest_apt["landing_min_vis_m"]) + (800 if high_pic else 0) + (800 if dest_ils_out else 0)
+
         dest_wx_valid = bool(dest_wx.get("is_valid", False))
-        dest_meets_landing = dest_wx_valid and (dest_wx["ceiling_m"] >= dest_min_ceil) and (dest_wx["vis_m"] >= dest_min_vis)
+        dest_eff_ceil = int(dest_wx.get("eta_ceiling_m", dest_wx["ceiling_m"]))
+        dest_eff_vis = int(dest_wx.get("eta_vis_m", dest_wx["vis_m"]))
+        dest_eff_ts = bool(dest_wx.get("eta_has_ts", dest_wx["has_thunderstorm"]))
+        dest_meets_landing = dest_wx_valid and (dest_eff_ceil >= dest_min_ceil) and (dest_eff_vis >= dest_min_vis)
 
         exempt_123 = (
             dest_wx_valid
-            and dest_wx["ceiling_m"] >= 600
-            and dest_wx["vis_m"] >= 4800
-            and not dest_wx["has_thunderstorm"]
+            and dest_eff_ceil >= 600
+            and dest_eff_vis >= 4800
+            and not dest_eff_ts
             and not dest_ils_out
         )
-        # Dual alternate required if destination below landing minima, or marginal TS+ILS downgrade, or policy-forced
-        marginal_ts = dest_wx["has_thunderstorm"] and (dest_wx["vis_m"] < max(2400, dest_min_vis * 2) or dest_ils_out)
+        marginal_ts = dest_eff_ts and (dest_eff_vis < max(2400, dest_min_vis * 2) or dest_ils_out)
         two_alternates_required = bool(force_dual or (not dest_meets_landing) or marginal_ts)
         alternate_required = True if (two_alternates_required or always_altn or not exempt_123) else False
 
@@ -167,7 +206,6 @@ class AlternatePolicyNode(DispatchNode):
                 "reason": "未指定第二备降机场 (ALTN 2)",
             }
 
-        # Determine governing (furthest required) alternate for CCAR-121.659 fuel calculation
         governing_slot = "NONE"
         governing_icao = "NONE"
         if alternate_required:
@@ -204,10 +242,18 @@ class AlternatePolicyNode(DispatchNode):
             "dest_icao": dest_apt["icao"],
             "altn_icao": altn1_apt["icao"],
             "altn2_icao": altn2_apt["icao"] if altn2_apt else None,
+            "takeoff_altn_icao": to_altn_apt["icao"] if to_altn_apt else None,
+            "takeoff_altn_required": takeoff_altn_required,
+            "takeoff_altn_legal": to_altn_legal,
+            "takeoff_altn_dist_nm": to_altn_dist_nm,
+            "takeoff_altn_reason": to_altn_reason,
             "dest_ils_degraded": dest_ils_out,
             "altn_ils_degraded": altn1_eval["ils_degraded"] or altn2_eval["ils_degraded"],
             "dest_min_ceiling_m": dest_min_ceil,
             "dest_min_vis_m": dest_min_vis,
+            "dest_eff_ceiling_m": dest_eff_ceil,
+            "dest_eff_vis_m": dest_eff_vis,
+            "dest_taf_evaluated": bool(dest_wx.get("taf_eval", {}).get("valid_for_eta")),
             "dest_meets_landing": dest_meets_landing,
             "exempt_123": exempt_123,
             "alternate_required": alternate_required,
@@ -229,10 +275,10 @@ class AlternatePolicyNode(DispatchNode):
         return {
             "altn_policy": policy,
             "_kpi": [
-                {"k": "REQ", "v": "2x ALTN" if two_alternates_required else ("1x ALTN" if alternate_required else "EXEMPT")},
+                {"k": "DEST ALTN", "v": "2x ALTN" if two_alternates_required else ("1x ALTN" if alternate_required else "EXEMPT")},
                 {"k": "FUEL ALTN", "v": governing_icao},
-                {"k": "GATE", "v": "LEGAL" if policy_legal else "FAIL"},
-                {"k": "ALTN1 MIN", "v": f"{altn1_eval['min_ceiling_m']}m/{altn1_eval['min_vis_m']}m"},
+                {"k": "T/O ALTN", "v": ("LEGAL" if to_altn_legal else "FAIL") if takeoff_altn_required else "NOT REQ"},
+                {"k": "GATE", "v": "LEGAL" if (policy_legal and to_altn_legal) else "FAIL"},
             ],
-            "_summary": policy_reason,
+            "_summary": f"{policy_reason}" + (f" | {to_altn_reason}" if takeoff_altn_required else ""),
         }

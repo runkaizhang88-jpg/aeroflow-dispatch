@@ -1,19 +1,30 @@
 """
-Open-Meteo GFS Upper-Air Pressure-Level Wind & Temperature Aloft Adapter.
+Open-Meteo GFS 4D Multi-Level Upper-Air Wind & Temperature Aloft Adapter.
 
-Maps standard Flight Levels to synoptic pressure surfaces:
+Supports 8 synoptic pressure surfaces spanning Climb, Cruise, Step-Climb, and Descent:
+- 850 hPa (~FL050 /  5,000 ft)
+- 700 hPa (~FL100 / 10,000 ft)
+- 500 hPa (~FL180 / 18,000 ft)
 - 400 hPa (~FL235 / 23,500 ft)
 - 300 hPa (~FL300 / 30,000 ft)
 - 250 hPa (~FL340 / 34,000 ft)
 - 200 hPa (~FL387 / 38,700 ft)
+- 150 hPa (~FL445 / 44,500 ft)
+
+Performs 4D space-time interpolation:
+- Vertical (u, v) vector & OAT interpolation to exact Flight Level (FL050–FL445)
+- Temporal linear interpolation along each waypoint's exact ETA UTC (departure_utc + cum_min)
+- Supports configurable commercial/self-hosted endpoint (AEROFLOW_OPEN_METEO_URL & API key)
+- Protected by Singleflight coalescing, Circuit Breaker, and Rate Limiter.
 """
 
 from __future__ import annotations
 
 import json
 import math
-from datetime import datetime, timezone
-from typing import Any, Dict, List, Tuple
+import os
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Tuple
 
 from aeroflow.adapters.base import (
     DiskTTLCache,
@@ -24,20 +35,32 @@ from aeroflow.adapters.base import (
     sha256_short,
     utc_now,
 )
+from aeroflow.adapters.resilience import OPEN_METEO_GUARD
 
 PRESSURE_LEVELS: List[Tuple[int, int]] = [
+    (50, 850),
+    (100, 700),
+    (180, 500),
     (235, 400),
     (300, 300),
     (340, 250),
     (387, 200),
+    (445, 150),
 ]
 
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 
 
 def _interp_pressure_level(hourly: Dict[str, List[Any]], hour_idx: int, target_fl: int) -> Dict[str, float]:
-    """Interpolate wind vector (u/v components) and OAT smoothly across standard pressure levels."""
-    fl = max(180, min(410, int(target_fl)))
+    """Interpolate wind vector (u/v components) and OAT smoothly across 8 synoptic pressure levels."""
+    fl = max(50, min(445, int(target_fl)))
+    available = [
+        (pfl, hpa)
+        for pfl, hpa in PRESSURE_LEVELS
+        if f"temperature_{hpa}hPa" in hourly and f"wind_speed_{hpa}hPa" in hourly
+    ]
+    if not available:
+        raise ValueError("No pressure-level variables found in upper-air payload.")
 
     def level_vals(hpa: int) -> Tuple[float, float, float]:
         temp = float(hourly[f"temperature_{hpa}hPa"][hour_idx])
@@ -45,22 +68,27 @@ def _interp_pressure_level(hourly: Dict[str, List[Any]], hour_idx: int, target_f
         wdir = float(hourly[f"wind_direction_{hpa}hPa"][hour_idx])
         return temp, spd, wdir
 
-    # Bracket FL between two pressure levels
-    low_fl, low_hpa = PRESSURE_LEVELS[0]
-    high_fl, high_hpa = PRESSURE_LEVELS[-1]
-    for i in range(len(PRESSURE_LEVELS) - 1):
-        fl_a, hpa_a = PRESSURE_LEVELS[i]
-        fl_b, hpa_b = PRESSURE_LEVELS[i + 1]
-        if fl <= fl_b or i == len(PRESSURE_LEVELS) - 2:
-            low_fl, low_hpa = fl_a, hpa_a
-            high_fl, high_hpa = fl_b, hpa_b
-            break
+    low_fl, low_hpa = available[0]
+    high_fl, high_hpa = available[-1]
+    if fl <= available[0][0]:
+        low_fl, low_hpa = available[0]
+        high_fl, high_hpa = available[0]
+    elif fl >= available[-1][0]:
+        low_fl, low_hpa = available[-1]
+        high_fl, high_hpa = available[-1]
+    else:
+        for i in range(len(available) - 1):
+            fl_a, hpa_a = available[i]
+            fl_b, hpa_b = available[i + 1]
+            if fl <= fl_b:
+                low_fl, low_hpa = fl_a, hpa_a
+                high_fl, high_hpa = fl_b, hpa_b
+                break
 
-    frac = max(0.0, min(1.0, (fl - low_fl) / max(high_fl - low_fl, 1)))
+    frac = 0.0 if high_fl == low_fl else max(0.0, min(1.0, (fl - low_fl) / (high_fl - low_fl)))
     t1, s1, d1 = level_vals(low_hpa)
     t2, s2, d2 = level_vals(high_hpa)
 
-    # Vector interpolation on (u, v) to avoid 359° -> 001° wraparound bugs
     u1, v1 = s1 * math.sin(math.radians(d1)), s1 * math.cos(math.radians(d1))
     u2, v2 = s2 * math.sin(math.radians(d2)), s2 * math.cos(math.radians(d2))
     u = u1 + (u2 - u1) * frac
@@ -75,22 +103,52 @@ def _interp_pressure_level(hourly: Dict[str, List[Any]], hour_idx: int, target_f
     }
 
 
+def _interp_4d(hourly: Dict[str, List[Any]], times_dt: List[datetime], target_dt: datetime, target_fl: int) -> Dict[str, float]:
+    """Interpolate both in time (between forecast hours) and vertically across pressure levels."""
+    if len(times_dt) == 1 or target_dt <= times_dt[0]:
+        return _interp_pressure_level(hourly, 0, target_fl)
+    if target_dt >= times_dt[-1]:
+        return _interp_pressure_level(hourly, len(times_dt) - 1, target_fl)
+
+    idx_a = 0
+    for i in range(len(times_dt) - 1):
+        if times_dt[i] <= target_dt <= times_dt[i + 1]:
+            idx_a = i
+            break
+    idx_b = min(idx_a + 1, len(times_dt) - 1)
+    span = max((times_dt[idx_b] - times_dt[idx_a]).total_seconds(), 1.0)
+    tfrac = max(0.0, min(1.0, (target_dt - times_dt[idx_a]).total_seconds() / span))
+
+    va = _interp_pressure_level(hourly, idx_a, target_fl)
+    if tfrac < 0.01 or idx_a == idx_b:
+        return va
+    vb = _interp_pressure_level(hourly, idx_b, target_fl)
+
+    u1 = va["wind_speed_kt"] * math.sin(math.radians(va["wind_dir_deg"]))
+    v1 = va["wind_speed_kt"] * math.cos(math.radians(va["wind_dir_deg"]))
+    u2 = vb["wind_speed_kt"] * math.sin(math.radians(vb["wind_dir_deg"]))
+    v2 = vb["wind_speed_kt"] * math.cos(math.radians(vb["wind_dir_deg"]))
+    u = u1 + (u2 - u1) * tfrac
+    v = v1 + (v2 - v1) * tfrac
+    return {
+        "oat_c": round(va["oat_c"] + (vb["oat_c"] - va["oat_c"]) * tfrac, 1),
+        "wind_dir_deg": round((math.degrees(math.atan2(u, v)) + 360.0) % 360.0),
+        "wind_speed_kt": round(math.hypot(u, v), 1),
+    }
+
+
 def project_wind_on_track(wind_dir_deg: float, wind_speed_kt: float, track_deg: float) -> float:
-    """
-    Return signed enroute wind component along track (+tailwind / -headwind) in knots.
-    Meteorological wind_dir is the direction wind blows FROM.
-    """
+    """Return signed enroute wind component along track (+tailwind / -headwind) in knots."""
     diff_rad = math.radians(wind_dir_deg - track_deg)
-    # Headwind when wind blows FROM track direction (diff=0 -> cos=1 -> negative comp)
     return round(-wind_speed_kt * math.cos(diff_rad), 1)
 
 
 class OpenMeteoUpperAirAdapter:
-    PROVIDER = "open-meteo.com (GFS)"
+    PROVIDER = "open-meteo.com (GFS 8-Level 4D)"
 
     def __init__(self, ttl_sec: int = 900):
         self.ttl_sec = ttl_sec
-        self.cache = DiskTTLCache("open_meteo_gfs")
+        self.cache = DiskTTLCache("open_meteo_gfs_4d")
 
     def fetch_route_winds(
         self,
@@ -99,11 +157,18 @@ class OpenMeteoUpperAirAdapter:
         reference_utc: datetime,
         allow_live: bool = True,
         force_refresh: bool = False,
+        step_levels: Optional[List[int]] = None,
     ) -> Dict[str, Any]:
-        """Fetch real GFS pressure-level winds & OAT for sampled route coordinates."""
+        """
+        Fetch 8-level 4D GFS winds & OAT for sampled route coordinates, evaluating each
+        waypoint at its individual ETA (`reference_utc + eta_offset_min`), plus climb/descent
+        vertical columns and alternate FL step-climb candidates.
+        """
         if not points:
             return {
                 "samples": [],
+                "climb_profile": [],
+                "descent_profile": [],
                 "provenance": build_provenance(
                     provider=self.PROVIDER, mode="EMPTY", status="INVALID", fetched_at_utc=iso_utc(utc_now())
                 ),
@@ -111,29 +176,37 @@ class OpenMeteoUpperAirAdapter:
 
         rounded = [(round(float(p["lat"]), 2), round(float(p["lon"]), 2)) for p in points]
         hour_bucket = reference_utc.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:00")
-        cache_key = f"fl{cruise_fl}|{hour_bucket}|{rounded}"
+        eval_fls = sorted({int(cruise_fl), *[int(f) for f in (step_levels or []) if 180 <= int(f) <= 430]})
+        cache_key = f"4d|fl{eval_fls}|{hour_bucket}|{rounded}"
 
         if not force_refresh:
             cached = self.cache.get(cache_key, self.ttl_sec)
             if cached is not None:
+                p = cached["payload"]
                 return {
-                    "samples": cached["payload"]["samples"],
-                    "forecast_time_utc": cached["payload"]["forecast_time_utc"],
+                    "samples": p["samples"],
+                    "climb_profile": p.get("climb_profile", []),
+                    "descent_profile": p.get("descent_profile", []),
+                    "levels_by_fl": p.get("levels_by_fl", {}),
+                    "forecast_time_utc": p["forecast_time_utc"],
                     "provenance": build_provenance(
                         provider=self.PROVIDER,
                         mode="CACHED_LIVE",
                         status="OK",
                         fetched_at_utc=cached["fetched_at_utc"],
-                        observed_at_utc=cached["payload"]["forecast_time_utc"],
+                        observed_at_utc=p["forecast_time_utc"],
                         dataset_version=cached["dataset_version"],
                         content_sha256=cached["content_sha256"],
-                        detail=f"Cached GFS upper-air profile at FL{cruise_fl}",
+                        detail=f"Cached 4D GFS 8-level profile ({len(p['samples'])} fixes @ FL{cruise_fl})",
                     ),
                 }
 
         if not allow_live:
             return {
                 "samples": [],
+                "climb_profile": [],
+                "descent_profile": [],
+                "levels_by_fl": {},
                 "forecast_time_utc": None,
                 "provenance": build_provenance(
                     provider=self.PROVIDER,
@@ -145,58 +218,86 @@ class OpenMeteoUpperAirAdapter:
                 ),
             }
 
-        try:
+        def _do_fetch() -> Dict[str, Any]:
+            base_url = os.environ.get("AEROFLOW_OPEN_METEO_URL", OPEN_METEO_URL).strip()
+            api_key = os.environ.get("AEROFLOW_OPEN_METEO_API_KEY", "").strip()
             lats = ",".join(str(lat) for lat, _ in rounded)
             lons = ",".join(str(lon) for _, lon in rounded)
             vars_csv = ",".join(
                 f"temperature_{h}hPa,wind_speed_{h}hPa,wind_direction_{h}hPa" for _, h in PRESSURE_LEVELS
             )
             url = (
-                f"{OPEN_METEO_URL}?latitude={lats}&longitude={lons}"
+                f"{base_url}?latitude={lats}&longitude={lons}"
                 f"&hourly={vars_csv}&wind_speed_unit=kn&forecast_days=2&timezone=GMT"
             )
-            raw = http_get_text(url, timeout_sec=8.0)
+            if api_key:
+                url += f"&apikey={api_key}"
+
+            raw = http_get_text(url, timeout_sec=12.0)
             parsed = json.loads(raw)
             items = parsed if isinstance(parsed, list) else [parsed]
 
             samples: List[Dict[str, Any]] = []
+            levels_by_fl: Dict[str, List[Dict[str, Any]]] = {str(fl): [] for fl in eval_fls}
+            climb_profile: List[Dict[str, Any]] = []
+            descent_profile: List[Dict[str, Any]] = []
             forecast_time_iso = iso_utc(reference_utc) or ""
+
             for idx, item in enumerate(items):
                 hourly = item.get("hourly", {})
-                times = hourly.get("time", [])
-                if not times:
+                times_raw = hourly.get("time", [])
+                if not times_raw:
                     raise ValueError("Empty hourly forecast returned by Open-Meteo")
-
-                # Find forecast hour closest to reference_utc
-                best_i = 0
-                best_delta = float("inf")
-                for ti, ts in enumerate(times):
-                    dt = parse_iso_utc(ts + "Z")
-                    if dt:
-                        d = abs((dt - reference_utc).total_seconds())
-                        if d < best_delta:
-                            best_delta = d
-                            best_i = ti
-                forecast_time_iso = times[best_i] + ":00Z" if len(times[best_i]) == 16 else times[best_i] + "Z"
-                interp = _interp_pressure_level(hourly, best_i, cruise_fl)
+                times_dt = [
+                    parse_iso_utc(ts + "Z") or reference_utc
+                    for ts in times_raw
+                ]
                 src_pt = points[idx] if idx < len(points) else {}
-                samples.append(
-                    {
-                        "ident": src_pt.get("ident", f"PT{idx}"),
-                        "lat": rounded[idx][0],
-                        "lon": rounded[idx][1],
-                        "fl": cruise_fl,
-                        **interp,
-                    }
-                )
+                eta_min = float(src_pt.get("eta_offset_min", idx * 25.0))
+                pt_dt = reference_utc.astimezone(timezone.utc) + timedelta(minutes=eta_min)
+                if idx == 0:
+                    forecast_time_iso = iso_utc(pt_dt) or forecast_time_iso
+
+                pt_fl = int(src_pt.get("fl") or cruise_fl)
+                interp = _interp_4d(hourly, times_dt, pt_dt, pt_fl)
+                sample = {
+                    "ident": src_pt.get("ident", f"PT{idx}"),
+                    "lat": rounded[idx][0],
+                    "lon": rounded[idx][1],
+                    "fl": pt_fl,
+                    "eta_utc": iso_utc(pt_dt),
+                    **interp,
+                }
+                samples.append(sample)
+
+                for cand_fl in eval_fls:
+                    c_interp = _interp_4d(hourly, times_dt, pt_dt, cand_fl)
+                    levels_by_fl[str(cand_fl)].append(
+                        {"ident": sample["ident"], "fl": cand_fl, **c_interp}
+                    )
+
+                # Capture full vertical climb column at first point (TOC) and descent column at last point (TOD)
+                if idx == 0:
+                    for clb_fl in (100, 180, 240, 300):
+                        if clb_fl <= cruise_fl:
+                            climb_profile.append({"fl": clb_fl, **_interp_4d(hourly, times_dt, pt_dt, clb_fl)})
+                if idx == len(items) - 1:
+                    for des_fl in (300, 240, 180, 100):
+                        if des_fl <= cruise_fl:
+                            descent_profile.append({"fl": des_fl, **_interp_4d(hourly, times_dt, pt_dt, des_fl)})
 
             fetched = iso_utc(utc_now()) or ""
-            payload = {"samples": samples, "forecast_time_utc": forecast_time_iso}
-            ver = f"GFS-{forecast_time_iso}-{sha256_short(payload)[:8]}"
+            payload = {
+                "samples": samples,
+                "climb_profile": climb_profile,
+                "descent_profile": descent_profile,
+                "levels_by_fl": levels_by_fl,
+                "forecast_time_utc": forecast_time_iso,
+            }
+            ver = f"GFS4D-{forecast_time_iso}-{sha256_short(payload)[:8]}"
             rec = self.cache.put(cache_key, payload, fetched, ver)
             return {
-                "samples": samples,
-                "forecast_time_utc": forecast_time_iso,
+                **payload,
                 "provenance": build_provenance(
                     provider=self.PROVIDER,
                     mode="LIVE",
@@ -205,12 +306,18 @@ class OpenMeteoUpperAirAdapter:
                     observed_at_utc=forecast_time_iso,
                     dataset_version=ver,
                     content_sha256=rec["content_sha256"],
-                    detail=f"Live GFS pressure-level winds fetched ({len(samples)} route points @ FL{cruise_fl})",
+                    detail=f"Live 4D GFS 8-level winds fetched ({len(samples)} fixes, climb/cruise/descent)",
                 ),
             }
+
+        try:
+            return OPEN_METEO_GUARD.execute(cache_key, _do_fetch)
         except Exception as exc:
             return {
                 "samples": [],
+                "climb_profile": [],
+                "descent_profile": [],
+                "levels_by_fl": {},
                 "forecast_time_utc": None,
                 "provenance": build_provenance(
                     provider=self.PROVIDER,

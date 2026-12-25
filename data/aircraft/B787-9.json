@@ -1,0 +1,70 @@
+{
+  "code": "B787-9",
+  "name": "Boeing 787-9 Dreamliner (GEnx-1B74)",
+  "wake_category": "H",
+  "seats": 290,
+  "limits": {
+    "oew_kg": 128850,
+    "mzfw_kg": 181437,
+    "mtow_kg": 254011,
+    "mlw_kg": 192776,
+    "max_fuel_kg": 101500,
+    "max_cruise_fl": 430,
+    "opt_cruise_fl": 370,
+    "min_runway_m": 2800,
+    "max_crosswind_dry_kt": 35,
+    "max_crosswind_wet_kt": 27,
+    "max_tailwind_kt": 15,
+    "oei_ceiling_ft": 25000,
+    "oei_tas_kt": 385,
+    "rvsm_certified": true,
+    "pbn_specs": ["RNAV5", "RNAV1", "RNP4", "RNP1", "RNP_APCH"],
+    "etops_certified_min": 180
+  },
+  "performance": {
+    "mach_lrc": 0.84,
+    "mach_high_speed": 0.86,
+    "cruise_fuel_burn_kg_hr": 5450,
+    "ref_cruise_mass_kg": 205000,
+    "burn_sensitivity_per_1000kg": 0.0085,
+    "fl_burn_penalty_per_1000ft": 0.012,
+    "climb_fuel_kg": 3950,
+    "climb_dist_nm": 155,
+    "climb_time_min": 25,
+    "descent_fuel_kg": 720,
+    "descent_dist_nm": 115,
+    "descent_time_min": 22,
+    "holding_fuel_kg_hr": 4400,
+    "taxi_fuel_kg": 420,
+    "ref_toda_m": 2850,
+    "ref_lda_m": 1950,
+    "climb_grad_2seg_ref_pct": 3.8
+  },
+  "weight_balance": {
+    "doi": 45.0,
+    "ref_arm_m": 31.2,
+    "lemac_m": 29.1,
+    "mac_m": 6.27,
+    "k_constant": 2500.0,
+    "c_constant": 50.0,
+    "pax_weight_kg": 78.0,
+    "stations": {
+      "fwd_cabin_arm_m": 18.5,
+      "mid_cabin_arm_m": 31.0,
+      "aft_cabin_arm_m": 44.5,
+      "fwd_cargo_arm_m": 20.8,
+      "aft_cargo_arm_m": 41.2,
+      "wing_fuel_arm_m": 30.8,
+      "center_fuel_arm_m": 29.9,
+      "wing_tank_cap_kg": 35000
+    },
+    "envelope_polygon": [
+      { "mac": 14.0, "weight_kg": 125000 },
+      { "mac": 14.0, "weight_kg": 180000 },
+      { "mac": 18.0, "weight_kg": 254011 },
+      { "mac": 34.0, "weight_kg": 254011 },
+      { "mac": 37.0, "weight_kg": 192776 },
+      { "mac": 37.0, "weight_kg": 125000 }
+    ]
+  }
+}

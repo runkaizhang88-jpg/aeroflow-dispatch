@@ -18,12 +18,12 @@
       <div class="topbar-group">
         <div class="brand">
           <span class="brand-icon" aria-hidden="true">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
               <path d="M21 16v-2l-8-5V3.5a1.5 1.5 0 0 0-3 0V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5l8 2.5z"/>
             </svg>
           </span>
           <h1 class="brand-name">AeroFlow</h1>
-          <span class="brand-ver" id="brand-ver">v1.1</span>
+          <span class="brand-ver" id="brand-ver">v2.0</span>
         </div>
 
         <span class="sep-v"></span>
@@ -33,11 +33,11 @@
 
       <div class="topbar-group">
         <button id="btn-run" class="btn btn-primary" title="增量执行工作流 (Ctrl+Enter)">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
           <span>执行</span>
         </button>
         <button id="btn-force-run" class="btn btn-secondary" title="清空缓存并全量重算">全量</button>
-        <button id="btn-refresh-live" class="btn btn-secondary" title="强制刷新 NOAA METAR/TAF 与 GFS 高空风温外部实况并重算">刷新实况</button>
+        <button id="btn-refresh-live" class="btn btn-secondary" title="强制刷新 NOAA METAR/TAF/SIGMET 与 8 层 4D GFS 实况并重算">刷新实况</button>
         <label class="toggle-inline" title="参数变更时自动触发增量重算">
           <input type="checkbox" id="chk-auto-run" />
           <span>自动</span>
@@ -45,16 +45,17 @@
 
         <span class="sep-v"></span>
 
-        <button id="btn-open-ofp" class="btn btn-secondary" title="打开全屏 OFP、多航段 NAVLOG 与数据审计视图">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>
-          </svg>
-          <span>OFP / 审计</span>
+        <button id="btn-open-ofp" class="btn btn-secondary" title="打开 OFP、纵剖面图、多航段 NAVLOG 与数据审计视图">
+          <span>OFP / 纵剖面</span>
+        </button>
+        <button id="btn-open-releases" class="btn btn-secondary" title="打开持久化版本归档与 CCAR-121.663 签派员/机长双签账本">
+          <span>归档 / 双签</span>
         </button>
       </div>
 
       <div class="topbar-group">
         <div id="telemetry-pill" class="telemetry-pill" aria-live="polite">IDLE</div>
+        <button id="rbac-badge" class="rbac-chip" type="button" title="当前 RBAC 角色，点击切换鉴权令牌">ADMIN</button>
 
         <span class="sep-v"></span>
 
@@ -138,27 +139,28 @@
     <!-- Command Palette Modal (Ctrl+K / Double-Click Canvas) -->
     <div id="palette-backdrop" class="modal-backdrop" hidden>
       <div class="palette-box" role="dialog" aria-label="快速添加节点">
-        <input id="palette-input" class="palette-input" type="text" placeholder="输入节点名称或关键词（例如 MEL / NOTAM / GFS / Payload / W&B）..." autocomplete="off" />
+        <input id="palette-input" class="palette-input" type="text" placeholder="输入节点名称或关键词（例如 RunwayPerf / MEL / NOTAM / GFS / W&amp;B）..." autocomplete="off" />
         <div id="palette-list" class="palette-list"></div>
       </div>
     </div>
 
-    <!-- Full-Width Operational Flight Plan, NAVLOG & Data Provenance Drawer -->
+    <!-- Full-Width Operational Flight Plan, Vertical Profile, NAVLOG & Data Provenance Drawer -->
     <div id="ofp-backdrop" class="modal-backdrop" hidden>
-      <div class="ofp-modal" role="dialog" aria-label="OFP 放行单与审计视图">
+      <div class="ofp-modal" role="dialog" aria-label="OFP 放行单与纵剖面审计视图">
         <div class="ofp-modal-head">
           <div class="ofp-modal-title-group">
             <span id="ofp-modal-badge" class="verdict-chip GO">GO</span>
-            <h2 id="ofp-modal-title">Operational Flight Plan & NAVLOG</h2>
+            <h2 id="ofp-modal-title">Operational Flight Plan &amp; Vertical Profile</h2>
           </div>
           <div class="ofp-modal-actions">
             <div class="ofp-view-tabs">
-              <button class="ofp-tab is-active" data-view="structured">结构化航段 & NAVLOG</button>
-              <button class="ofp-tab" data-view="provenance">来源与版本审计</button>
+              <button class="ofp-tab is-active" data-view="structured">纵剖面 &amp; NAVLOG</button>
+              <button class="ofp-tab" data-view="provenance">来源与熔断审计</button>
               <button class="ofp-tab" data-view="raw">标准报文 OFP</button>
             </div>
-            <button id="btn-copy-ofp" class="btn btn-secondary">复制 OFP</button>
-            <button id="btn-export-ofp" class="btn btn-primary">导出审计包</button>
+            <button id="btn-save-release" class="btn btn-primary" title="将当前版本持久化写入 SQLite WAL 以供双签">归档放行单</button>
+            <button id="btn-copy-ofp" class="btn btn-secondary">复制</button>
+            <button id="btn-export-ofp" class="btn btn-secondary">导出</button>
             <button id="btn-close-ofp" class="btn btn-ghost" aria-label="关闭">关闭</button>
           </div>
         </div>
@@ -166,18 +168,40 @@
       </div>
     </div>
 
-    <!-- API Key Authentication Modal (Active when AEROFLOW_API_KEY / production auth is enabled) -->
+    <!-- Persistent Versioned Releases & CCAR-121.663 Joint-Responsibility Dual Sign-Off Modal -->
+    <div id="releases-backdrop" class="modal-backdrop" hidden>
+      <div class="ofp-modal" role="dialog" aria-label="放行版本归档与共同责任双签">
+        <div class="ofp-modal-head">
+          <div class="ofp-modal-title-group">
+            <span class="verdict-chip GO">SQLite WAL</span>
+            <h2>版本归档与共同责任双签 (CCAR-121.663)</h2>
+          </div>
+          <div class="ofp-modal-actions">
+            <div class="ofp-view-tabs">
+              <button class="ofp-tab rel-tab is-active" data-rel-tab="releases">已归档版本 &amp; 双签</button>
+              <button class="ofp-tab rel-tab" data-rel-tab="audit">全局审计日志</button>
+            </div>
+            <button id="btn-refresh-releases" class="btn btn-secondary">刷新</button>
+            <button id="btn-close-releases" class="btn btn-ghost" aria-label="关闭">关闭</button>
+          </div>
+        </div>
+        <div id="releases-modal-body" class="ofp-modal-body"></div>
+      </div>
+    </div>
+
+    <!-- RBAC / API Key Authentication Modal -->
     <div id="auth-backdrop" class="modal-backdrop" hidden>
-      <div class="auth-box" role="dialog" aria-label="服务接口鉴权认证">
+      <div class="auth-box" role="dialog" aria-label="RBAC 身份与接口鉴权认证">
         <div class="auth-head">
-          <h3>API 访问鉴权认证</h3>
-          <p>当前签派引擎已启用 API Key 保护，请输入服务端配置的访问令牌（存储于当前会话 sessionStorage）。</p>
+          <h3>RBAC 角色与 API 访问鉴权</h3>
+          <p>请输入服务端配置的访问令牌（支持 ADMIN / DISPATCHER / CAPTAIN / VIEWER 角色隔离，仅存于当前浏览器会话 sessionStorage）。</p>
         </div>
         <form id="auth-form" class="auth-form">
-          <label class="prop-label" for="auth-key-input"><span>API Key / Bearer Token</span></label>
-          <input id="auth-key-input" class="field-input" type="password" placeholder="输入 AEROFLOW_API_KEY..." autocomplete="off" required />
+          <label class="prop-label" for="auth-key-input"><span>API Key / RBAC Bearer Token</span></label>
+          <input id="auth-key-input" class="field-input" type="password" placeholder="输入令牌..." autocomplete="off" required />
           <div id="auth-error" class="auth-error" hidden></div>
-          <div class="auth-actions">
+          <div class="auth-actions" style="gap:8px">
+            <button type="button" id="btn-cancel-auth" class="btn btn-ghost" hidden>取消</button>
             <button type="submit" class="btn btn-primary">验证并连接</button>
           </div>
         </form>
@@ -185,6 +209,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/dist/app.js"></script>
 </body>
 </html>

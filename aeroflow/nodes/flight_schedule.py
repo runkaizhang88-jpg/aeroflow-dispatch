@@ -1,4 +1,4 @@
-"""FlightScheduleNode — Defines flight leg, primary & secondary alternates, FL, Cost Index, and airport provenance."""
+"""FlightScheduleNode — Defines flight leg, Takeoff Alternate, ALTN1/ALTN2, Redispatch DEST1, ETOPS rule, PBN, and airport provenance."""
 
 from __future__ import annotations
 
@@ -14,11 +14,11 @@ class FlightScheduleNode(DispatchNode):
     TITLE = "航班计划"
     SUBTITLE = "Flight Schedule"
     CATEGORY = "Inputs"
-    STANDARD_REF = "ICAO Doc 9976 / CCAR-121.621"
-    DESCRIPTION = "定义起降机场、主/第二备降机场（支持双备降运行）、巡航高度层、成本指数（Cost Index）及航路基准参数，自动注入公开机场跑道库版本审计。"
+    STANDARD_REF = "ICAO Doc 9976 / CCAR-121.617 / 121.621 / 121.631"
+    DESCRIPTION = "定义起降机场、起飞备降场（T/O ALTN）、主/第二目的地备降场（ALTN1/ALTN2）、二次放行初始目的地（DEST1）、ETOPS 时限与 PBN 导航规范。"
     SPEC_NOTES = [
-        "机场与跑道坐标、标高及磁航向直接来自同步后的 OurAirports 公开数据库，版本哈希自动纳入 DAG 缓存签名。",
-        "支持指定第二备降机场（ALTN 2）；当目的地气象低于着陆标准或触发双备降规则时，下游门禁强制校验双备降完整性。",
+        "支持 CCAR-121.617 起飞备降场（当起飞场低于着陆标准时强制核验 1 小时单发航程内有效起飞备降场）。",
+        "支持 CCAR-121.631 二次放行（Redispatch）初始目的地设定及 ETOPS 延程规则。",
     ]
     INPUTS = []
     OUTPUTS = [{"name": "flight_task", "type": "FLIGHT_TASK", "label": "航班计划"}]
@@ -29,15 +29,40 @@ class FlightScheduleNode(DispatchNode):
     def get_params(self) -> List[Dict[str, Any]]:
         airports, _ = load_airports_with_meta()
         opts = [{"value": k, "label": f"{k} · {v['city']}"} for k, v in airports.items()]
-        altn2_opts = [{"value": "NONE", "label": "NONE · 不指定第二备降场"}] + opts
+        opt_none = [{"value": "NONE", "label": "NONE · 未指定"}] + opts
         return [
             {"name": "flight_no", "label": "航班号 (Callsign)", "type": "string", "default": "AFL102"},
             {"name": "dep_icao", "label": "起飞机场 (DEP)", "type": "select", "default": "ZBAA", "options": opts},
             {"name": "dest_icao", "label": "目的地机场 (DEST)", "type": "select", "default": "ZSSS", "options": opts},
             {"name": "altn_icao", "label": "主备降机场 (ALTN 1)", "type": "select", "default": "ZSHC", "options": opts},
-            {"name": "altn2_icao", "label": "第二备降机场 (ALTN 2)", "type": "select", "default": "NONE", "options": altn2_opts},
-            {"name": "cruise_fl", "label": "计划巡航高度层", "type": "number", "default": 350, "min": 150, "max": 410, "step": 10, "unit": "FL"},
+            {"name": "altn2_icao", "label": "第二备降机场 (ALTN 2)", "type": "select", "default": "NONE", "options": opt_none},
+            {"name": "takeoff_altn_icao", "label": "起飞备降机场 (T/O ALTN)", "type": "select", "default": "NONE", "options": opt_none},
+            {"name": "redispatch_dest_icao", "label": "二次放行初始场 (DEST 1, 可选)", "type": "select", "default": "NONE", "options": opt_none},
+            {"name": "cruise_fl", "label": "计划巡航高度层", "type": "number", "default": 350, "min": 150, "max": 430, "step": 10, "unit": "FL"},
             {"name": "cost_index", "label": "成本指数 (CI)", "type": "number", "default": 35, "min": 0, "max": 100, "step": 5, "unit": "CI"},
+            {
+                "name": "pbn_spec",
+                "label": "航路 PBN 导航规范",
+                "type": "select",
+                "default": "RNAV1",
+                "options": [
+                    {"value": "RNAV5", "label": "RNAV 5 (基础区域导航)"},
+                    {"value": "RNAV1", "label": "RNAV 1 (终端区/干线)"},
+                    {"value": "RNP1", "label": "RNP 1 (高密度终端/高原)"},
+                    {"value": "RNP4", "label": "RNP 4 (洋区/远程)"},
+                ],
+            },
+            {
+                "name": "etops_rule_min",
+                "label": "ETOPS 延程运行规则",
+                "type": "select",
+                "default": "0",
+                "options": [
+                    {"value": "0", "label": "NON-ETOPS (≤60m)"},
+                    {"value": "120", "label": "ETOPS-120"},
+                    {"value": "180", "label": "ETOPS-180"},
+                ],
+            },
             {"name": "isa_dev_c", "label": "默认 ISA 温差（无高空网格时）", "type": "number", "default": 0, "min": -20, "max": 25, "step": 1, "unit": "°C"},
             {"name": "wind_comp_kt", "label": "默认航路风（无高空网格时）", "type": "number", "default": -15, "min": -120, "max": 120, "step": 5, "unit": "kt"},
             {"name": "route_factor", "label": "航路非直线系数", "type": "number", "default": 1.07, "min": 1.0, "max": 1.35, "step": 0.01, "unit": "x"},
@@ -54,6 +79,8 @@ class FlightScheduleNode(DispatchNode):
         dest_code = str(params["dest_icao"]).upper()
         altn_code = str(params["altn_icao"]).upper()
         altn2_code = str(params.get("altn2_icao") or "NONE").upper()
+        to_altn_code = str(params.get("takeoff_altn_icao") or "NONE").upper()
+        redisp_code = str(params.get("redispatch_dest_icao") or "NONE").upper()
 
         if dep_code == dest_code:
             raise ValueError("Departure and destination aerodromes must differ.")
@@ -61,14 +88,20 @@ class FlightScheduleNode(DispatchNode):
             raise ValueError("Destination and primary alternate aerodromes must differ.")
         if altn2_code != "NONE" and altn2_code in (dest_code, altn_code):
             raise ValueError("Second alternate (ALTN 2) must differ from DEST and ALTN 1.")
+        if to_altn_code != "NONE" and to_altn_code == dep_code:
+            raise ValueError("Takeoff alternate (T/O ALTN) must differ from DEP.")
 
         fl = int(params["cruise_fl"])
         ci = int(params["cost_index"])
         isa_dev = float(params["isa_dev_c"])
         wind_kt = float(params["wind_comp_kt"])
         route_factor = float(params["route_factor"])
+        pbn_spec = str(params.get("pbn_spec") or "RNAV1").upper()
+        etops_rule = int(params.get("etops_rule_min") or 0)
 
         altn2 = airports[altn2_code] if altn2_code != "NONE" and altn2_code in airports else None
+        to_altn = airports[to_altn_code] if to_altn_code != "NONE" and to_altn_code in airports else None
+        redisp_dest = airports[redisp_code] if redisp_code != "NONE" and redisp_code in airports else None
 
         task = {
             "flight_no": str(params["flight_no"]).strip().upper() or "AFL000",
@@ -76,9 +109,13 @@ class FlightScheduleNode(DispatchNode):
             "dest": airports[dest_code],
             "altn": airports[altn_code],
             "altn2": altn2,
+            "takeoff_altn": to_altn,
+            "redispatch_dest": redisp_dest,
             "cruise_fl": fl,
             "cruise_alt_ft": fl * 100,
             "cost_index": ci,
+            "pbn_spec": pbn_spec,
+            "etops_rule_min": etops_rule,
             "isa_dev_c": isa_dev,
             "wind_comp_kt": wind_kt,
             "route_factor": route_factor,
@@ -103,7 +140,7 @@ class FlightScheduleNode(DispatchNode):
                 {"k": "LEG", "v": f"{dep_code}-{dest_code}"},
                 {"k": "ALTN", "v": altn_txt},
                 {"k": "FL / CI", "v": f"FL{fl} / {ci}"},
-                {"k": "DB VER", "v": str(apt_meta.get("dataset_version", "LOCAL"))[-8:]},
+                {"k": "PBN", "v": f"{pbn_spec}" + (f" · E{etops_rule}" if etops_rule else "")},
             ],
-            "_summary": f"{task['flight_no']} · {dep_code}->{dest_code} (ALTN {altn_txt}) · FL{fl} · CI {ci}",
+            "_summary": f"{task['flight_no']} · {dep_code}->{dest_code} (ALTN {altn_txt}) · FL{fl} · {pbn_spec}",
         }

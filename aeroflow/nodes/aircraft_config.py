@@ -1,4 +1,4 @@
-"""AircraftConfigNode — Loads certified airframe baseline with SHA-256 dataset versioning."""
+"""AircraftConfigNode — Loads airframe baseline with RVSM/PBN/ETOPS capabilities and SHA-256 versioning."""
 
 from __future__ import annotations
 
@@ -15,10 +15,11 @@ class AircraftConfigNode(DispatchNode):
     TITLE = "航空器构型"
     SUBTITLE = "Airframe Baseline"
     CATEGORY = "Inputs"
-    STANDARD_REF = "FCOM / AFM Performance & W&B Envelope"
-    DESCRIPTION = "加载机型结构限重、马赫性能、侧风包线与重心包线，并将机型配置 SHA-256 版本写入缓存签名与放行审计链。"
+    STANDARD_REF = "FCOM / AFM Performance, RVSM & PBN"
+    DESCRIPTION = "加载机型结构限重、马赫性能、侧风包线、重心包线以及 RVSM / PBN / ETOPS 审定资质，并将 SHA-256 版本写入缓存签名。"
     SPEC_NOTES = [
         "修改 data/aircraft/*.json 会自动改变版本哈希并精准失效下游缓存。",
+        "内置 RVSM、PBN (RNAV5/RNAV1/RNP1/RNP4) 及 ETOPS 构型基线，供 MELDeviation 动态扣减。",
     ]
     INPUTS = []
     OUTPUTS = [{"name": "aircraft", "type": "AIRCRAFT", "label": "航空器构型"}]
@@ -52,7 +53,9 @@ class AircraftConfigNode(DispatchNode):
         ac["limits"]["oew_kg"] = round(ac["limits"]["oew_kg"] + oew_adj, 1)
         lim = ac["limits"]
 
+        default_pbn = list(lim.get("pbn_specs") or ["RNAV5", "RNAV1", "RNP1", "RNP4", "RNP_APCH"])
         ac["effective"] = {
+            "oew_kg": float(lim["oew_kg"]),
             "mtow_kg": float(lim["mtow_kg"]),
             "mlw_kg": float(lim["mlw_kg"]),
             "mzfw_kg": float(lim["mzfw_kg"]),
@@ -63,9 +66,14 @@ class AircraftConfigNode(DispatchNode):
             "max_tailwind_kt": float(lim["max_tailwind_kt"]),
             "cruise_burn_multiplier": 1.0,
             "taxi_fuel_add_kg": 0.0,
+            "field_length_factor": 1.0,
             "forbid_wet_runway": False,
             "forbid_icing": False,
             "forbid_thunderstorm": False,
+            "forbid_etops": False,
+            "rvsm_capable": bool(lim.get("rvsm_certified", True)),
+            "pbn_specs": default_pbn,
+            "etops_certified_min": int(lim.get("etops_certified_min", 120)),
         }
         ac["active_mels"] = []
 
@@ -76,7 +84,7 @@ class AircraftConfigNode(DispatchNode):
             fetched_at_utc=(context or {}).get("reference_utc") or iso_utc(utc_now()),
             dataset_version=meta["dataset_version"],
             content_sha256=meta["content_sha256"],
-            detail=f"{code} ({reg})",
+            detail=f"{code} ({reg}) RVSM/PBN baseline",
         )
 
         return {
@@ -86,7 +94,7 @@ class AircraftConfigNode(DispatchNode):
                 {"k": "TYPE", "v": code},
                 {"k": "REG", "v": reg},
                 {"k": "MTOW", "v": f"{int(lim['mtow_kg'])} kg"},
-                {"k": "OEW", "v": f"{int(lim['oew_kg'])} kg"},
+                {"k": "RVSM/ETOPS", "v": f"{'RVSM' if ac['effective']['rvsm_capable'] else 'NO'}/{ac['effective']['etops_certified_min']}m"},
             ],
-            "_summary": f"{code} ({reg}) · MTOW {int(lim['mtow_kg'])} kg · FULL AIRWORTHY",
+            "_summary": f"{code} ({reg}) · MTOW {int(lim['mtow_kg'])} kg · RVSM/PBN FULL",
         }

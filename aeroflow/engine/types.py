@@ -17,6 +17,7 @@ SOCKET_TYPES: Dict[str, Dict[str, str]] = {
     "NOTAM_DATA": {"label": "NOTAM", "label_zh": "航行通告", "color": "#f97316"},
     "ROUTE_NAV": {"label": "Navlog", "label_zh": "航路领航", "color": "#60a5fa"},
     "ALTN_POLICY": {"label": "Alternate", "label_zh": "备降政策", "color": "#fb923c"},
+    "RWY_PERF": {"label": "Runway Perf", "label_zh": "起降性能", "color": "#f43f5e"},
     "FUEL_PLAN": {"label": "Fuel", "label_zh": "燃油解算", "color": "#eab308"},
     "LOADSHEET": {"label": "W&B", "label_zh": "载重平衡", "color": "#10b981"},
     "COMPLIANCE": {"label": "Release Gate", "label_zh": "放行审定", "color": "#ef4444"},

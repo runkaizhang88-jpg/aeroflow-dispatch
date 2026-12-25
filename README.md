@@ -1,162 +1,103 @@
 # AeroFlow Dispatch
 
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-38bdf8.svg)](https://www.python.org/)
-[![FastAPI](https://img.shields.io/badge/Engine-FastAPI-10b981.svg)](https://fastapi.tiangolo.com/)
-[![Standard](https://img.shields.io/badge/Compliance-CCAR--121%20%2F%20ICAO%20Annex%206-f59e0b.svg)](#safety-invariants--regulatory-coverage)
-[![License: MIT](https://img.shields.io/badge/License-MIT-cbd5e1.svg)](LICENSE)
+**Industrial Modular DAG Flight Dispatch & Operational Flight Planning (OFP) Workstation (`v2.0.0`)**
 
-**AeroFlow Dispatch** is a modular, directed-acyclic-graph (DAG) flight dispatch and operational flight planning (OFP) workstation engineered around fail-closed compliance gating, single-source weight truth, live public aviation data adapters with full provenance auditing, and provenance-aware incremental caching.
+AeroFlow Dispatch is a deterministic, directed-acyclic-graph (DAG) flight planning and dispatch release engine aligned with **CCAR-121 / ICAO Annex 6 / ARINC 424 / ARINC 633**. Every operational discipline—airframe limits, stackable MEL deviations, live NOAA METAR/TAF/SIGMET ingestion, 8-level 4D GFS winds aloft, ICAO Q-code NOTAM screening, Dijkstra ATS airway routing, ETP/OEI drift-down, takeoff & landing runway performance, step-climb & redispatch fuel optimization, unified payload & CG envelope verification, and 14-point fail-closed compliance gating—runs as an isolated, hot-reloadable plugin node with provenance-bound caching and SQLite WAL dual sign-off persistence.
 
-![AeroFlow Dispatch Studio](docs/screenshots/studio_overview.png)
+![AeroFlow Dispatch Studio v2.0](docs/screenshots/studio_overview.png)
 
 ---
 
-## Core Architecture
+## Core Engineering Capabilities (`v2.0.0`)
 
-Conventional flight dispatch systems couple weather parsing, performance curves, and regulatory checks inside opaque form pipelines. **AeroFlow Dispatch** decomposes operational flight planning into 14 single-responsibility, hot-reloadable DAG modules with deterministic audit trails:
+### 1. Aviation Physics & Flight Profile Modeling
+- **ATS Airway Network & Procedures (`RouteNavlog`)**: Dijkstra shortest-path routing across published trunk waypoints, VOR/DME fixes, ATS airways (`W40`, `A461`, `B208`, `W45`, `G212`, `B213`, `A326`, `A593`, `R220`, `NOPAC`, `J501`, `Q1`), SID/STAR constraints, and MORA terrain floors.
+- **ETP, ETOPS & OEI Drift-Down**: Antimeridian-safe wind-adjusted Equal Time Point (ETP) calculation across adequate enroute diversion pairs, ETOPS-120/180 time verification, Critical Fuel Scenario (CFS) check, and One-Engine-Inoperative (OEI) drift-down ceiling clearance (`>= MORA + 2000 ft`).
+- **8-Level 4D Winds Aloft & Live SIGMET Intersections (`UpperAirGrid`)**: Samples 8 synoptic pressure levels (`850 / 700 / 500 / 400 / 300 / 250 / 200 / 150 hPa`) interpolated in 4D `(lat, lon, FL, ETA)` covering climb, cruise, step-climb, and descent phases, paired with live NOAA International SIGMET & restricted airspace 2D polygon-segment collision detection.
+- **Takeoff & Landing Runway Performance (`RunwayPerf`)**: Computes operational MTOW (`min(Structural, MEL, Field Length, 2nd-Segment OEI Climb Gradient, Obstacle Clearance)`) and operational MLW (`min(Structural, MEL, Landing Field Length, Approach Climb)`) across `DRY`, `WET`, `COMPACTED_SNOW`, and `STANDING_WATER` surfaces with density altitude, slope, and NOTAM LDA overrides.
+- **Step-Climb & Cost Index Fuel Optimization (`FuelPolicy`)**: Evaluates optimal `+2000 ft` step-climb altitude transitions using multi-level 4D winds, iteratively solves weight-dependent fuel burn to convergence, and shares a single canonical ZFW & `manifest_hash` from `PayloadManifest` with `WeightBalance`.
 
-| Subsystem | Design & Capability |
-| :--- | :--- |
-| **Strongly-Typed DAG Kernel** | Kahn topological sort, cycle detection, and strict aviation socket typing (`FLIGHT_TASK`, `AIRCRAFT`, `PAYLOAD_MANIFEST`, `WX_DATA`, `UPPER_AIR`, `NOTAM_DATA`, `ROUTE_NAV`, `ALTN_POLICY`, `FUEL_PLAN`, `LOADSHEET`, `COMPLIANCE`, `OFP_RELEASE`, `DIFF_REPORT`). |
-| **Fail-Closed Safety Gates** | 11-point deterministic `ReleaseGate`: invalid, malformed, ICAO-mismatched, missing, or expired METAR/NOTAM/Upper-Air inputs never default to `CAVOK` and strictly force `NO-GO` (`DATA-VAL`). |
-| **Single Weight Source of Truth** | Dedicated `PayloadManifest` node computes canonical ZFW, index, %MAC, and `manifest_hash` shared identically by `FuelPolicy` (iterative weight-to-burn convergence) and `WeightBalance` (`DATA-SYNC` verified). |
-| **Dual Alternate Hard Gate** | Enforces CCAR-121.621/625/659 single and dual alternate policy: when destination is below landing minima or under marginal storm/ILS downgrade, requires two distinct, open, weather-valid alternates (`ALTN 1` + `ALTN 2`) and calculates fuel to the furthest governing alternate. |
-| **Live Public Aviation Adapters** | Connects directly to NOAA/NWS Aviation Weather Center (live METAR/TAF), Open-Meteo GFS (live `400/300/250/200 hPa` upper-air winds & OAT), and OurAirports (real global aerodrome & bidirectional runway geometry). |
-| **Provenance-Aware Merkle Cache** | Per-node cache signatures fold node type, plugin file mtime, params, upstream digests, dataset SHA-256 versions, 1-minute UTC freshness buckets, external refresh epochs, and post-execution provenance digests into the audit hash. |
-| **Hardened Deployment & Auth** | Loopback-only default bind (`127.0.0.1`), explicit CORS allowlist (no wildcard `*`), timing-safe `Authorization: Bearer` / `X-API-Key` authentication, security headers, graph payload limits (`HTTP 413`), and production fail-fast startup validation. |
+### 2. CCAR-121 / ICAO Annex 6 Regulatory Compliance
+- **14-Point Fail-Closed Release Gate (`ReleaseGate`)**: Invalid, malformed, ICAO-mismatched, expired, or unavailable weather/NOTAM/upper-air feeds strictly block release (`DATA-VAL FAIL -> NO-GO`).
+- **Strict ICAO TAF Temporal Windows**: Parses `FM`, `BECMG`, `TEMPO`, `PROB30`, and `PROB40` groups and evaluates worst-case minima across `ETA ± 1h` for destination and alternates.
+- **ICAO Annex 15 Q-Code NOTAM Screening**: Decodes Q-lines (`QMRLC`, `QICXX`, `QILAS`, `QRTCA`, etc.), automatically filters expired windows against `reference_utc`, and propagates ILS outages, runway closures, and LDA reductions into minima and runway performance.
+- **Full Operational Scenarios**:
+  - **CCAR-121.617** Takeoff Alternate enforcement when departure minima fall below landing minimums.
+  - **CCAR-121.621 / 121.625** 1-2-3 Rule, single/dual alternate activation, and governing furthest-alternate fuel calculation.
+  - **CCAR-121.631** Redispatch / Reclearance contingency optimization on long-haul missions.
+  - **RVSM (`FL290–FL410`) & PBN (`RNAV5 / RNAV1 / RNP1 / RNP4`)** capability validation coupled with MEL degradation (`MEL-34-11-01`, `MEL-34-36-01`).
 
-```mermaid
-flowchart LR
-  S["FlightSchedule (OurAirports)"] --> W["WeatherIngest (NOAA Live / Strict METAR)"]
-  S --> U["UpperAirGrid (Open-Meteo GFS)"]
-  S --> N["NOTAMFilter (AIS Screening)"]
-  S --> A["AlternatePolicy (Single / Dual ALTN)"]
-  S --> R["RouteNavlog (Spherical NAVLOG)"]
-  W --> A
-  N --> A
-  U --> R
-  AC["AircraftConfig"] --> M["MELDeviation (Stackable)"]
-  M --> PM["PayloadManifest (Canonical ZFW)"]
-  M --> U
-  M --> R
-  M --> F["FuelPolicy (Iterative)"]
-  PM --> F
-  R --> F
-  A --> F
-  M --> WB["WeightBalance (%MAC)"]
-  PM --> WB
-  F --> WB
-  S & M & W & N & R & A & F & WB --> G["ReleaseGate (11-Point Fail-Closed)"]
-  S & M & R & F & WB & G --> O["OFPBuilder (OFP, NAVLOG & Provenance)"]
-  O --> D["ScenarioDiff (What-If)"]
-```
+### 3. Production Architecture, RBAC & Resilience
+- **SQLite WAL Persistence (`aeroflow/storage/db.py`)**: Persists immutable versioned OFP releases, atomic `dataset_snapshots` (eliminating local JSON write races and supporting read-only container root filesystems), and an append-only `audit_events` log under `AEROFLOW_DATA_DIR`.
+- **RBAC & CCAR-121.663 Joint-Responsibility Dual Sign-Off**: Role-based authentication (`ADMIN | DISPATCHER | CAPTAIN | VIEWER`) enforces strict separation of duties and sequential dual sign-off (`DISPATCHER` -> `CAPTAIN`) cryptographically bound via SHA-256 to the exact DAG `audit_hash`. `NO-GO` releases are hard-blocked from sign-off.
+- **External Provider Resilience (`aeroflow/adapters/resilience.py`)**: Per-provider **Singleflight** request coalescing, **Circuit Breaker** (`CLOSED / OPEN / HALF_OPEN`), and **Token-Bucket Rate Limiter**, plus configurable commercial/self-hosted endpoints (`AEROFLOW_OPEN_METEO_URL`, `AEROFLOW_OPEN_METEO_API_KEY`, `AEROFLOW_NOTAM_API_URL`).
+
+### 4. Strict TypeScript Workbench & Containerized Delivery
+- **Modular Strict TypeScript Frontend (`frontend/src/*.ts`)**: Type-checked via `tsc --noEmit` (`strict: true`) and bundled with `esbuild` to `web/dist/app.js`. Includes an SVG **Vertical Flight Profile Chart** (Cruise, Step-Climb, OEI Drift-Down, MORA floor, ETP marker), `RunwayPerf` card, Provider Resilience telemetry panel, and Versioned Releases & Dual Sign-Off drawer.
+- **Multi-Stage Hardened Docker Image**: Non-root `aeroflow` user, read-only container rootfs (`read_only: true` in `docker-compose.yml`), persistent `/var/lib/aeroflow` volume, and `/api/health` liveness check.
 
 ---
 
-## Real Public Data Sources & Provenance
+## Modular Plugin Inventory (15 Nodes)
 
-Every external and reference dataset flows through `aeroflow/adapters/` and is stamped with `provider`, `mode`, `status`, `observed_at_utc`, `fetched_at_utc`, `dataset_version`, and `content_sha256` inside the OFP Provenance Ledger and DAG cache signature.
+| Category | Node Type | Role |
+| :--- | :--- | :--- |
+| **Inputs** | `AircraftConfig`, `FlightSchedule`, `PayloadManifest` | Airframe limits (B737-800, A320-214, C919-STD, B787-9), mission task (ALTN2, T/O ALTN, Redispatch, PBN), unified ZFW/CG manifest |
+| **Modifiers** | `MELDeviation` | Stackable ATA MEL penalties (ceiling, burn, MTOW/MLW, wet-runway ban, Non-RVSM, Non-RNP1, ETOPS ban) |
+| **Environment** | `WeatherIngest`, `UpperAirGrid`, `NOTAMFilter` | Live NOAA METAR/TAF + ETA±1h windows, 8-level 4D GFS + live NOAA ISIGMETs, ICAO Q-code NOTAM & pluggable AIS API |
+| **Navigation & Policy** | `AlternatePolicy`, `RouteNavlog` | CCAR-121.617/621/625 alternate gates, Dijkstra ATS airway routing, Step-Climb, ETP/OEI drift-down, SIGMET/restricted polygon check |
+| **Performance & Fuel** | `RunwayPerf`, `FuelPolicy`, `WeightBalance` | Field-length/2nd-seg/obstacle/contaminated MTOW & MLW, iterative fuel + Redispatch, dynamic CG envelope & trim |
+| **Release & Analysis** | `ReleaseGate`, `OFPBuilder`, `ScenarioDiff` | 14-point fail-closed gate, ARINC 633 OFP + vertical profile + NAVLOG, parallel What-If delta comparison |
 
-| Source | License / Terms | Data Type | Update Cadence & Reliability Policy |
+---
+
+## Live Public Data Sources & Attribution
+
+| Data Category | Provider | License / Terms | Operational Role |
 | :--- | :--- | :--- | :--- |
-| **NOAA / NWS Aviation Weather Center**<br>`https://aviationweather.gov/api/data/` | U.S. Government Work (**Public Domain**) | Real-time global **METAR / SPECI** & **TAF** bulletins with official observation timestamps | Batched single-request polling with custom User-Agent & 300 s cache TTL; never fabricates weather on outage (`UNAVAILABLE` / `EXPIRED` -> `NO-GO`). |
-| **Open-Meteo Weather API (GFS)**<br>`https://api.open-meteo.com/v1/forecast` | **CC BY 4.0** (Attribution required; non-commercial free tier up to 10k req/day; commercial/self-hosted supported) | Global synoptic **400 / 300 / 250 / 200 hPa** upper-air winds (kt) & temperatures aloft (°C) | 6-hourly NWP assimilation; `(u, v)` vector interpolation to cruise FL & track wind projection (`+tailwind / -headwind`). |
-| **OurAirports Open Data**<br>`https://ourairports.com/data/` | **Public Domain** | Global aerodrome WGS-84 coordinates, elevations, bidirectional runway ends (`LE/HE`), true headings, lengths, surfaces | Synced locally to `data/airports/airports.json` with SHA-256 version digest; on-demand resync via `POST /api/data/sync/airports`. |
-| **Reference Airframe / MEL / NOTAM** | Repository MIT Reference Baselines | Representative airframe envelopes (`B737-800`, `A320-214`, `C919-STD`), ATA MEL catalog, and ICAO Annex 15 NOTAM screening (`B)/C)` windows) | Version-hashed in `data/`; modularly replaceable with certified airline AFM/FCOM, ARINC 424, and authorized AIS/FAA NOTAM feeds. |
+| Surface METAR, TAF & International SIGMETs | **NOAA / NWS Aviation Weather Center** (`aviationweather.gov`) | U.S. Government Public Domain | Real-time terminal minima, ETA±1h forecasts, convective/turbulence/icing SIGMET polygons |
+| 8-Level 4D Pressure-Level Winds & OAT | **Open-Meteo** (`open-meteo.com`, NOAA GFS model) | **CC BY 4.0** (free tier non-commercial `<= 10k req/day`; commercial/self-hosted configurable via `AEROFLOW_OPEN_METEO_URL`) | Climb, cruise, step-climb, and descent wind/temperature profiles |
+| Aerodrome, Runway & Navaid Geometry | **OurAirports** (`ourairports.com`) | Public Domain | Global hub coordinates, runway lengths/headings, VOR/DME navaid snapshots (atomic SQLite sync) |
+| NOTAM Feed | **ICAO Q-Code Parser + Pluggable FAA/AIS Adapter** | Configurable API (`AEROFLOW_NOTAM_API_URL`) | Fail-closed when unconfigured; decodes ICAO Q-lines & validity windows |
+
+> **Operational Disclaimer**: AeroFlow Dispatch uses open-access public aviation datasets and engineering performance models for research, simulation, and workflow prototyping. It is **not** a certified Flight Planning System (FPS) or legal dispatch release authority.
 
 ---
 
 ## Quick Start
 
-### 1. Install Dependencies (Python 3.10+)
-
+### Local Development
 ```bash
 pip install -r requirements.txt
-```
-
-### 2. Launch Dispatch Studio
-
-```bash
 python3 run.py
 ```
+Open the server URL (`http://127.0.0.1:8765` by default). To rebuild the strict TypeScript frontend after modifying `frontend/src/*.ts`:
+```bash
+cd frontend
+npm ci
+npm run check
+```
 
-By default, the server binds strictly to `127.0.0.1:8765` with explicit loopback CORS origins. Open `http://127.0.0.1:8765` in a browser (no frontend build step required).
+### Production Container Deployment (Docker Compose)
+```bash
+cp .env.example .env
+# Edit .env to configure AEROFLOW_USERS_JSON (RBAC roles) or AEROFLOW_API_KEY, and AEROFLOW_CORS_ORIGINS
+docker compose up --build -d
+```
 
-### 3. Run Verification Suite
+---
+
+## Verification & Commercial OFP Benchmarks
+
+Run the full 29-test automated suite (physics, 15-node DAG invariants, CCAR-121 rules, RBAC separation of duties, CCAR-121.663 dual sign-off, Singleflight/CircuitBreaker resilience, and commercial OFP reference benchmarks across `B737-800`, `A320-214`, `C919-STD`, and `B787-9`):
 
 ```bash
-python3 -m unittest discover -s tests -v
+AEROFLOW_ALLOW_LIVE_FETCH=false python3 -m unittest discover -s tests -v
+cd frontend && npm run check
 ```
 
 ---
 
-## Production Configuration & Security Hardening
+## License
 
-Configure runtime security posture via environment variables (`aeroflow/config.py`):
-
-| Variable | Default | Description |
-| :--- | :--- | :--- |
-| `AEROFLOW_ENV` | `development` | Set to `production` to enforce strict API authentication, disable `/docs`, and block insecure CORS. |
-| `AEROFLOW_HOST` | `127.0.0.1` | Bind address. Keep loopback behind a TLS reverse proxy (Nginx/Caddy/Envoy) in production. |
-| `AEROFLOW_PORT` | `8765` | Listening port (falls back to `PORT` if set). |
-| `AEROFLOW_AUTH_MODE` | `auto` | `auto` (required in production or whenever `AEROFLOW_API_KEY` is set), `required`, or `disabled` (blocked in production). |
-| `AEROFLOW_API_KEY` | `""` | Shared secret verified in constant time via `Authorization: Bearer <key>` or `X-API-Key: <key>` (must be ≥ 16 chars in production). |
-| `AEROFLOW_CORS_ORIGINS` | `http://127.0.0.1:8765,http://localhost:8765` | Comma-separated explicit allowed origins (wildcard `*` is rejected in production). |
-| `AEROFLOW_ALLOW_LIVE_FETCH` | `true` | Set to `false` for fully air-gapped / deterministic offline execution. |
-| `AEROFLOW_MAX_NODES` / `AEROFLOW_MAX_EDGES` | `200` / `500` | Request graph size caps (`HTTP 413` on overflow). |
-
-Example hardened startup:
-
-```bash
-AEROFLOW_ENV=production \
-AEROFLOW_API_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')" \
-AEROFLOW_CORS_ORIGINS="https://dispatch.example.com" \
-python3 run.py
-```
-
----
-
-## Safety Invariants & Regulatory Coverage
-
-- **Fail-Closed Data Integrity (`DATA-VAL`)**: Rejects empty, malformed, ICAO-mismatched, missing-timestamp, future-skewed, or stale METARs (`age > max_age_min`), unavailable NOTAM feeds, and unavailable live upper-air grids.
-- **Single Weight Coupling (`DATA-SYNC`)**: `PayloadManifest` feeds both `FuelPolicy` and `WeightBalance`; `ReleaseGate` verifies identical `manifest_hash` and `zfw_kg`.
-- **Single & Dual Alternate Policy (`CCAR-121.621 / 121.625 / 121.659`)**: Evaluates 1-2-3 exemption, 1-facility (`+120 m / +1600 m`) vs 2-facility (`+60 m / +800 m`) minima, NOTAM ILS/runway closures, dual alternate designation (`ALTN 1` + `ALTN 2`), and furthest governing alternate fuel.
-- **Fuel Policy (`CCAR-121.659 / AC-121-FS-136 / ICAO Annex 6`)**: Fixed-point weight-adjusted calculation of Taxi, Trip, Contingency (`10%` or `5%` with 5-minute floor), Alternate, 30-minute Final Reserve, and Extra fuel.
-- **Weight & Balance (`CCAR-121.693 / IATA AHM 560`)**: Zone/hold Index-to-%MAC trim, stabilizer trim recommendation, structural/MEL limiting weight detection, and CG polygon verification across `ZFW`, `TOW`, and `LW`.
-
----
-
-## Repository Layout
-
-```text
-aeroflow-dispatch/
-├── aeroflow/
-│   ├── adapters/        # Live public data adapters (NOAA AWC, Open-Meteo GFS, OurAirports) + TTL cache
-│   ├── api/             # Hardened FastAPI app factory, Bearer/X-API-Key auth, security headers
-│   ├── engine/          # DAG kernel: typed sockets, plugin registry, provenance-cached runner, auto-layout
-│   ├── physics/         # ISA atmosphere, geodesy, strict METAR/wind vectoring, iterative burn, W&B
-│   ├── nodes/           # 14 single-responsibility pluggable dispatch modules
-│   ├── config.py        # Runtime security & deployment settings
-│   └── data_store.py    # Version-hashed dataset loaders
-├── data/
-│   ├── aircraft/        # Airframe performance & CG envelopes (B737-800, A320-214, C919-STD)
-│   ├── airports/        # Synced OurAirports global commercial hubs & runway geometry
-│   └── mel/             # ATA-structured MEL dispatch deviation catalog
-├── workflows/           # 4 built-in workflows (Live NOAA+GFS, deterministic trunk, dual-ALTN storm, What-If)
-├── web/                 # Zero-build studio UI (HTML, Vanilla CSS, Vanilla JS, OFP/Provenance/Auth modals)
-├── tests/               # Physics, DAG safety invariants, security/auth/CORS, and adapter tests
-├── run.py               # Server entrypoint
-└── pyproject.toml       # Project metadata
-```
-
----
-
-## Data Attribution, Disclaimer & License
-
-- **NOAA / NWS Aviation Weather Center**: Real-time METAR and TAF bulletins (U.S. Government Public Domain).
-- **Open-Meteo.com**: Synoptic upper-air pressure-level wind and temperature forecasts derived from national weather models including NOAA NCEP GFS, licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
-- **OurAirports**: Global airport and runway reference geometry (Public Domain).
-
-> **Operational Disclaimer**: Built for aviation systems engineering, operational simulation, and dispatch software architecture research. Public weather, airport geometry, and built-in airframe reference models are **not certified for live commercial air navigation or legal flight release**.
-
-Licensed under the [MIT License](LICENSE).
+Released under the [MIT License](LICENSE).

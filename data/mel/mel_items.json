@@ -24,10 +24,11 @@
     "title": "ATA 49-11-01 · APU Inoperative",
     "ata": "ATA 49",
     "category": "CAT C (10d)",
-    "summary": "Requires external ASU/GPU support at departure and destination; taxi fuel +80 kg.",
+    "summary": "Requires external ASU/GPU support; taxi fuel +80 kg; ETOPS prohibited.",
     "penalties": {
       "taxi_fuel_add_kg": 80,
-      "operational_note": "Confirm ground air start (ASU) and power (GPU) availability at DEP/DEST/ALTN."
+      "forbid_etops": true,
+      "operational_note": "Confirm ground air start (ASU) and power (GPU); ETOPS dispatch prohibited without operable APU."
     }
   },
   "MEL-32-42-01": {
@@ -35,11 +36,12 @@
     "title": "ATA 32-42-01 · Anti-Skid System Inoperative",
     "ata": "ATA 32",
     "category": "CAT C (10d)",
-    "summary": "MTOW -3500 kg, MLW -3000 kg; wet or contaminated runway operations prohibited.",
+    "summary": "MTOW -3500 kg, MLW -3000 kg; wet/contaminated runway prohibited; field length x1.35.",
     "penalties": {
       "mtow_penalty_kg": 3500,
       "mlw_penalty_kg": 3000,
       "forbid_wet_runway": true,
+      "field_length_factor": 1.35,
       "operational_note": "Dry runway only. Prohibited when active precipitation or wet/contaminated surface is reported."
     }
   },
@@ -61,10 +63,11 @@
     "title": "ATA 27-51-02 · Automatic Speedbrake Inoperative",
     "ata": "ATA 27",
     "category": "CAT C (10d)",
-    "summary": "MLW -1500 kg; minimum runway length increased to 2600 m.",
+    "summary": "MLW -1500 kg; minimum runway length increased to 2600 m; landing factor x1.15.",
     "penalties": {
       "mlw_penalty_kg": 1500,
       "min_runway_m": 2600,
+      "field_length_factor": 1.15,
       "operational_note": "Manual speedbrake deployment required; verify landing field length >= 2600 m."
     }
   },
@@ -77,6 +80,29 @@
     "penalties": {
       "forbid_thunderstorm": true,
       "operational_note": "Dispatch prohibited if thunderstorm or hazardous convective weather is forecast along route/terminals."
+    }
+  },
+  "MEL-34-11-01": {
+    "id": "MEL-34-11-01",
+    "title": "ATA 34-11-01 · Primary ADC / Altimeter Channel Inop (Non-RVSM)",
+    "ata": "ATA 34",
+    "category": "CAT C (10d)",
+    "summary": "RVSM capability revoked; max cruise restricted below RVSM airspace (FL280).",
+    "penalties": {
+      "rvsm_revoked": true,
+      "max_cruise_fl": 280,
+      "operational_note": "Aircraft disqualified from RVSM airspace (FL290-FL410). File FL280 or below."
+    }
+  },
+  "MEL-34-36-01": {
+    "id": "MEL-34-36-01",
+    "title": "ATA 34-36-01 · Single GNSS / FMS Channel Degraded (Non-RNP1)",
+    "ata": "ATA 34",
+    "category": "CAT C (10d)",
+    "summary": "PBN capability downgraded to RNAV5 only; RNP1 / RNP4 / RNP_APCH prohibited.",
+    "penalties": {
+      "pbn_revoked": ["RNP1", "RNP4", "RNP_APCH"],
+      "operational_note": "Navigation performance degraded; verify route and terminal procedures do not require RNP1/RNP4."
     }
   }
 }

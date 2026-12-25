@@ -1,4 +1,4 @@
-"""MELDeviationNode — Stackable ATA MEL/CDL configuration penalty modifier with catalog versioning."""
+"""MELDeviationNode — Stackable ATA MEL/CDL modifier handling ceiling, burn, weight, field-length, RVSM, PBN, and ETOPS penalties."""
 
 from __future__ import annotations
 
@@ -16,9 +16,10 @@ class MELDeviationNode(DispatchNode):
     SUBTITLE = "Dispatch Deviation Modifier"
     CATEGORY = "Modifiers"
     STANDARD_REF = "CCAR-121.627 / MMEL & MEL"
-    DESCRIPTION = "可串联挂载的航空器构型修正器，将 ATA MEL 限高、油耗倍率、限重与气象禁飞约束叠加至下游放行链路。"
+    DESCRIPTION = "可串联挂载的航空器构型修正器，支持叠加限高、油耗倍率、起降场地系数、RVSM/PBN 降级、ETOPS 限制及气象禁飞约束。"
     SPEC_NOTES = [
         "支持多节点串联形成构型修正链；MEL 目录文件哈希自动纳入缓存签名。",
+        "ATA 34-11-01 自动撤销 RVSM 能力并将巡航限高锁定至 FL280；ATA 34-36-01 降级 RNP1/RNP4。",
     ]
     WIDGET = "mel_status"
     IS_MODIFIER = True
@@ -100,6 +101,10 @@ class MELDeviationNode(DispatchNode):
             eff["min_runway_m"] = max(eff["min_runway_m"], int(pen["min_runway_m"]))
             tags.append(f"RWY >= {eff['min_runway_m']}m")
 
+        if "field_length_factor" in pen:
+            eff["field_length_factor"] = round(eff.get("field_length_factor", 1.0) * float(pen["field_length_factor"]), 3)
+            tags.append(f"FLD x{eff['field_length_factor']:.2f}")
+
         if pen.get("forbid_wet_runway"):
             eff["forbid_wet_runway"] = True
             tags.append("DRY RWY ONLY")
@@ -111,6 +116,19 @@ class MELDeviationNode(DispatchNode):
         if pen.get("forbid_thunderstorm"):
             eff["forbid_thunderstorm"] = True
             tags.append("NO TS/CB")
+
+        if pen.get("forbid_etops"):
+            eff["forbid_etops"] = True
+            tags.append("NO ETOPS")
+
+        if pen.get("rvsm_revoked"):
+            eff["rvsm_capable"] = False
+            tags.append("NON-RVSM")
+
+        if pen.get("pbn_revoked"):
+            revoked = set(pen["pbn_revoked"])
+            eff["pbn_specs"] = [s for s in eff.get("pbn_specs", []) if s not in revoked]
+            tags.append("PBN DEGRADED")
 
         ac["active_mels"].append(
             {

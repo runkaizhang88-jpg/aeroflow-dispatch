@@ -1,15 +1,15 @@
 """
 Base provenance envelope and file-backed TTL cache for external aviation data adapters.
 
-Every external fetch records provider, mode, fetch timestamp, observation/valid timestamps,
-dataset version, and SHA-256 content digest so downstream compliance gates and DAG cache keys
-can enforce fail-closed freshness and auditability.
+Cache writes default to AEROFLOW_DATA_DIR/external_cache (or ./var/external_cache)
+so container root filesystems may be mounted strictly read-only.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 import urllib.request
 from datetime import datetime, timezone
@@ -17,8 +17,17 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-CACHE_DIR = PROJECT_ROOT / "data" / ".external_cache"
-USER_AGENT = "AeroFlow-Dispatch/1.1 (+https://github.com/aeroflow-dispatch)"
+USER_AGENT = "AeroFlow-Dispatch/2.0 (+https://github.com/aeroflow-dispatch)"
+
+
+def default_cache_dir() -> Path:
+    data_dir = os.environ.get("AEROFLOW_DATA_DIR", "").strip()
+    if data_dir:
+        return Path(data_dir) / "external_cache"
+    return PROJECT_ROOT / "var" / "external_cache"
+
+
+CACHE_DIR = default_cache_dir()
 
 
 def utc_now() -> datetime:
@@ -76,8 +85,15 @@ def build_provenance(
     }
 
 
-def http_get_text(url: str, timeout_sec: float = 8.0) -> str:
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json,text/csv,*/*"})
+def http_get_text(
+    url: str,
+    timeout_sec: float = 10.0,
+    extra_headers: Optional[Dict[str, str]] = None,
+) -> str:
+    headers = {"User-Agent": USER_AGENT, "Accept": "application/json,text/csv,*/*"}
+    if extra_headers:
+        headers.update(extra_headers)
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
         if resp.status >= 400:
             raise RuntimeError(f"HTTP {resp.status} from {url}")
@@ -85,10 +101,11 @@ def http_get_text(url: str, timeout_sec: float = 8.0) -> str:
 
 
 class DiskTTLCache:
-    """Simple JSON cache under data/.external_cache/ preserving fetch epoch and version digest."""
+    """Atomic file-backed JSON TTL cache stored in writable runtime data directory."""
 
-    def __init__(self, namespace: str, cache_dir: Path = CACHE_DIR):
-        self.dir = cache_dir / namespace
+    def __init__(self, namespace: str, cache_dir: Optional[Path] = None):
+        root = cache_dir if cache_dir is not None else default_cache_dir()
+        self.dir = Path(root) / namespace
         self.dir.mkdir(parents=True, exist_ok=True)
 
     def _path(self, key: str) -> Path:
@@ -128,6 +145,9 @@ class DiskTTLCache:
             "content_sha256": sha256_short(payload),
             "payload": payload,
         }
-        with self._path(key).open("w", encoding="utf-8") as f:
+        target = self._path(key)
+        tmp = target.with_suffix(".tmp")
+        with tmp.open("w", encoding="utf-8") as f:
             json.dump(record, f, ensure_ascii=False)
+        tmp.replace(target)
         return record

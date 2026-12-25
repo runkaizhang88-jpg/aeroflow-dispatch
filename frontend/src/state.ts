@@ -1,0 +1,280 @@
+/* ==========================================================================
+   AeroFlow Dispatch Studio — Typed Application State, DOM Registry & Helpers
+   ========================================================================== */
+
+import type {
+  ExecutionTelemetry,
+  HealthResponse,
+  NodeExecutionResult,
+  NodeSchema,
+  PrincipalInfo,
+  ProvenanceEntry,
+  SocketMeta,
+  WorkflowDefinition,
+  WorkflowSummaryItem,
+} from "./types";
+
+export interface DraggingNodeState {
+  nodeId: string;
+  el: HTMLDivElement;
+  ox: number;
+  oy: number;
+}
+
+export interface PanningState {
+  sx: number;
+  sy: number;
+  ox: number;
+  oy: number;
+}
+
+export interface ConnectingState {
+  nid: string;
+  port: string;
+  type: string;
+  color: string;
+  sx: number;
+  sy: number;
+}
+
+export interface AppState {
+  socketTypes: Record<string, SocketMeta>;
+  categories: string[];
+  schemas: Record<string, NodeSchema>;
+  schemaList: NodeSchema[];
+  workflows: WorkflowSummaryItem[];
+  workflow: WorkflowDefinition;
+  results: Record<string, NodeExecutionResult>;
+  telemetry: ExecutionTelemetry | null;
+  provenanceLedger: ProvenanceEntry[];
+  referenceUtc: string | null;
+  health: HealthResponse | null;
+  principal: PrincipalInfo | null;
+  apiKey: string;
+  selectedNodeId: string | null;
+  inspectorTab: "params" | "telemetry" | "spec";
+  inspectorOpen: boolean;
+  ofpViewMode: "structured" | "provenance" | "raw";
+  activeOfpNodeId: string | null;
+  releasesViewTab: "releases" | "audit";
+  selectedReleaseId: string | null;
+  view: { x: number; y: number; zoom: number };
+  connecting: ConnectingState | null;
+  panning: PanningState | null;
+  draggingNode: DraggingNodeState | null;
+  paletteStagePos: { x: number; y: number } | null;
+  autoTimer: number | null;
+}
+
+export const state: AppState = {
+  socketTypes: {},
+  categories: [],
+  schemas: {},
+  schemaList: [],
+  workflows: [],
+  workflow: { name: "Untitled Dispatch", description: "", nodes: [], edges: [] },
+  results: {},
+  telemetry: null,
+  provenanceLedger: [],
+  referenceUtc: null,
+  health: null,
+  principal: null,
+  apiKey: sessionStorage.getItem("aeroflow_api_key") || "",
+  selectedNodeId: null,
+  inspectorTab: "params",
+  inspectorOpen: true,
+  ofpViewMode: "structured",
+  activeOfpNodeId: null,
+  releasesViewTab: "releases",
+  selectedReleaseId: null,
+  view: { x: 40, y: 60, zoom: 0.72 },
+  connecting: null,
+  panning: null,
+  draggingNode: null,
+  paletteStagePos: null,
+  autoTimer: null,
+};
+
+function reqEl<T extends HTMLElement | SVGElement>(id: string): T {
+  const el = document.getElementById(id);
+  if (!el) throw new Error(`Missing required DOM element #${id}`);
+  return el as unknown as T;
+}
+
+export interface DomRegistry {
+  brandVer: HTMLElement;
+  workflowSelect: HTMLSelectElement;
+  btnRun: HTMLButtonElement;
+  btnForceRun: HTMLButtonElement;
+  btnRefreshLive: HTMLButtonElement;
+  chkAutoRun: HTMLInputElement;
+  btnOpenOfp: HTMLButtonElement;
+  btnOpenReleases: HTMLButtonElement;
+  telemetryPill: HTMLElement;
+  rbacBadge: HTMLButtonElement;
+  btnAutoLayout: HTMLButtonElement;
+  btnImport: HTMLButtonElement;
+  btnExport: HTMLButtonElement;
+  btnReload: HTMLButtonElement;
+  btnToggleInspector: HTMLButtonElement;
+  fileImportInput: HTMLInputElement;
+  moduleCount: HTMLElement;
+  moduleSearch: HTMLInputElement;
+  moduleList: HTMLElement;
+  viewport: HTMLElement;
+  stage: HTMLElement;
+  edgesGroup: SVGGElement;
+  tempWire: SVGPathElement;
+  nodesLayer: HTMLElement;
+  hudReleaseDot: HTMLElement;
+  hudScenarioName: HTMLElement;
+  btnZoomOut: HTMLButtonElement;
+  btnZoomIn: HTMLButtonElement;
+  zoomReadout: HTMLElement;
+  btnFit: HTMLButtonElement;
+  btnClearCache: HTMLButtonElement;
+  btnPalette: HTMLButtonElement;
+  socketLegend: HTMLElement;
+  toastStack: HTMLElement;
+  inspector: HTMLElement;
+  inspTitle: HTMLElement;
+  inspSub: HTMLElement;
+  inspectorContent: HTMLElement;
+  paletteBackdrop: HTMLElement;
+  paletteInput: HTMLInputElement;
+  paletteList: HTMLElement;
+  ofpBackdrop: HTMLElement;
+  ofpModalBadge: HTMLElement;
+  ofpModalTitle: HTMLElement;
+  ofpModalBody: HTMLElement;
+  btnSaveRelease: HTMLButtonElement;
+  btnCopyOfp: HTMLButtonElement;
+  btnExportOfp: HTMLButtonElement;
+  btnCloseOfp: HTMLButtonElement;
+  releasesBackdrop: HTMLElement;
+  releasesModalBody: HTMLElement;
+  btnRefreshReleases: HTMLButtonElement;
+  btnCloseReleases: HTMLButtonElement;
+  authBackdrop: HTMLElement;
+  authForm: HTMLFormElement;
+  authKeyInput: HTMLInputElement;
+  authError: HTMLElement;
+  btnCancelAuth: HTMLButtonElement;
+}
+
+let _dom: DomRegistry | null = null;
+
+export function getDom(): DomRegistry {
+  if (!_dom) {
+    _dom = {
+      brandVer: reqEl<HTMLElement>("brand-ver"),
+      workflowSelect: reqEl<HTMLSelectElement>("workflow-select"),
+      btnRun: reqEl<HTMLButtonElement>("btn-run"),
+      btnForceRun: reqEl<HTMLButtonElement>("btn-force-run"),
+      btnRefreshLive: reqEl<HTMLButtonElement>("btn-refresh-live"),
+      chkAutoRun: reqEl<HTMLInputElement>("chk-auto-run"),
+      btnOpenOfp: reqEl<HTMLButtonElement>("btn-open-ofp"),
+      btnOpenReleases: reqEl<HTMLButtonElement>("btn-open-releases"),
+      telemetryPill: reqEl<HTMLElement>("telemetry-pill"),
+      rbacBadge: reqEl<HTMLButtonElement>("rbac-badge"),
+      btnAutoLayout: reqEl<HTMLButtonElement>("btn-auto-layout"),
+      btnImport: reqEl<HTMLButtonElement>("btn-import"),
+      btnExport: reqEl<HTMLButtonElement>("btn-export"),
+      btnReload: reqEl<HTMLButtonElement>("btn-reload"),
+      btnToggleInspector: reqEl<HTMLButtonElement>("btn-toggle-inspector"),
+      fileImportInput: reqEl<HTMLInputElement>("file-import-input"),
+      moduleCount: reqEl<HTMLElement>("module-count"),
+      moduleSearch: reqEl<HTMLInputElement>("module-search"),
+      moduleList: reqEl<HTMLElement>("module-list"),
+      viewport: reqEl<HTMLElement>("canvas-viewport"),
+      stage: reqEl<HTMLElement>("canvas-stage"),
+      edgesGroup: reqEl<SVGGElement>("edges-group"),
+      tempWire: reqEl<SVGPathElement>("temp-wire"),
+      nodesLayer: reqEl<HTMLElement>("nodes-layer"),
+      hudReleaseDot: reqEl<HTMLElement>("hud-release-dot"),
+      hudScenarioName: reqEl<HTMLElement>("hud-scenario-name"),
+      btnZoomOut: reqEl<HTMLButtonElement>("btn-zoom-out"),
+      btnZoomIn: reqEl<HTMLButtonElement>("btn-zoom-in"),
+      zoomReadout: reqEl<HTMLElement>("zoom-readout"),
+      btnFit: reqEl<HTMLButtonElement>("btn-fit"),
+      btnClearCache: reqEl<HTMLButtonElement>("btn-clear-cache"),
+      btnPalette: reqEl<HTMLButtonElement>("btn-palette"),
+      socketLegend: reqEl<HTMLElement>("socket-legend"),
+      toastStack: reqEl<HTMLElement>("toast-stack"),
+      inspector: reqEl<HTMLElement>("inspector"),
+      inspTitle: reqEl<HTMLElement>("insp-title"),
+      inspSub: reqEl<HTMLElement>("insp-sub"),
+      inspectorContent: reqEl<HTMLElement>("inspector-content"),
+      paletteBackdrop: reqEl<HTMLElement>("palette-backdrop"),
+      paletteInput: reqEl<HTMLInputElement>("palette-input"),
+      paletteList: reqEl<HTMLElement>("palette-list"),
+      ofpBackdrop: reqEl<HTMLElement>("ofp-backdrop"),
+      ofpModalBadge: reqEl<HTMLElement>("ofp-modal-badge"),
+      ofpModalTitle: reqEl<HTMLElement>("ofp-modal-title"),
+      ofpModalBody: reqEl<HTMLElement>("ofp-modal-body"),
+      btnSaveRelease: reqEl<HTMLButtonElement>("btn-save-release"),
+      btnCopyOfp: reqEl<HTMLButtonElement>("btn-copy-ofp"),
+      btnExportOfp: reqEl<HTMLButtonElement>("btn-export-ofp"),
+      btnCloseOfp: reqEl<HTMLButtonElement>("btn-close-ofp"),
+      releasesBackdrop: reqEl<HTMLElement>("releases-backdrop"),
+      releasesModalBody: reqEl<HTMLElement>("releases-modal-body"),
+      btnRefreshReleases: reqEl<HTMLButtonElement>("btn-refresh-releases"),
+      btnCloseReleases: reqEl<HTMLButtonElement>("btn-close-releases"),
+      authBackdrop: reqEl<HTMLElement>("auth-backdrop"),
+      authForm: reqEl<HTMLFormElement>("auth-form"),
+      authKeyInput: reqEl<HTMLInputElement>("auth-key-input"),
+      authError: reqEl<HTMLElement>("auth-error"),
+      btnCancelAuth: reqEl<HTMLButtonElement>("btn-cancel-auth"),
+    };
+  }
+  return _dom;
+}
+
+export function esc(val: unknown): string {
+  return String(val ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+export function toast(msg: string, kind: "info" | "success" | "error" = "info", ttl = 2800): void {
+  const el = document.createElement("div");
+  el.className = `toast ${kind}`;
+  el.textContent = msg;
+  getDom().toastStack.appendChild(el);
+  window.setTimeout(() => {
+    el.style.opacity = "0";
+    el.style.transition = "opacity 0.2s ease";
+    window.setTimeout(() => el.remove(), 220);
+  }, ttl);
+}
+
+export function shortUtc(ts: string | null | undefined): string {
+  if (!ts) return "-";
+  return String(ts).replace(/^\d{4}-/, "").replace(/:\d{2}Z$/, "Z");
+}
+
+export function uid(prefix = "n"): string {
+  return `${prefix}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+export function findOfpResult(preferredNodeId: string | null = null): NodeExecutionResult | null {
+  if (preferredNodeId && state.results[preferredNodeId]?.node_type === "OFPBuilder") {
+    return state.results[preferredNodeId];
+  }
+  return Object.values(state.results).find((r) => r.node_type === "OFPBuilder") || null;
+}
+
+export function showAuthModal(msg = "", allowCancel = false): void {
+  const dom = getDom();
+  if (msg) {
+    dom.authError.textContent = msg;
+    dom.authError.hidden = false;
+  } else {
+    dom.authError.hidden = true;
+  }
+  dom.btnCancelAuth.hidden = !allowCancel;
+  dom.authBackdrop.hidden = false;
+  dom.authKeyInput.focus();
+}

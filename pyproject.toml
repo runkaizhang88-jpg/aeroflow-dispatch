@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aeroflow-dispatch"
-version = "1.1.0"
+version = "2.0.0"
 description = "Modular DAG flight dispatch and operational flight planning system (CCAR-121 / ICAO Annex 6)"
 readme = "README.md"
 license = { text = "MIT" }

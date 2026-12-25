@@ -1,0 +1,31 @@
+services:
+  aeroflow:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: aeroflow-dispatch
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    ports:
+      - "${AEROFLOW_PORT:-8765}:8765"
+    environment:
+      AEROFLOW_ENV: "${AEROFLOW_ENV:-production}"
+      AEROFLOW_HOST: "0.0.0.0"
+      AEROFLOW_PORT: "8765"
+      AEROFLOW_DATA_DIR: "/var/lib/aeroflow"
+      AEROFLOW_ALLOW_LIVE_FETCH: "${AEROFLOW_ALLOW_LIVE_FETCH:-true}"
+      AEROFLOW_CORS_ORIGINS: "${AEROFLOW_CORS_ORIGINS:-http://localhost:8765,http://127.0.0.1:8765}"
+      AEROFLOW_API_KEY: "${AEROFLOW_API_KEY:-}"
+      AEROFLOW_USERS_JSON: "${AEROFLOW_USERS_JSON:-}"
+      AEROFLOW_OPEN_METEO_URL: "${AEROFLOW_OPEN_METEO_URL:-}"
+      AEROFLOW_OPEN_METEO_API_KEY: "${AEROFLOW_OPEN_METEO_API_KEY:-}"
+      AEROFLOW_NOTAM_API_URL: "${AEROFLOW_NOTAM_API_URL:-}"
+      AEROFLOW_FAA_CLIENT_ID: "${AEROFLOW_FAA_CLIENT_ID:-}"
+      AEROFLOW_FAA_CLIENT_SECRET: "${AEROFLOW_FAA_CLIENT_SECRET:-}"
+    volumes:
+      - aeroflow_data:/var/lib/aeroflow
+
+volumes:
+  aeroflow_data:

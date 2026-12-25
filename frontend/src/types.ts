@@ -1,0 +1,352 @@
+/* ==========================================================================
+   AeroFlow Dispatch Studio — Strict Domain & API Type Definitions
+   ========================================================================== */
+
+export type ReleaseDecision = "GO" | "CAUTION" | "NO-GO";
+export type CheckStatus = "PASS" | "WARN" | "FAIL";
+export type SignoffStatus = "DRAFT" | "DISPATCHER_SIGNED" | "JOINT_RELEASED";
+export type PrincipalRole = "ADMIN" | "DISPATCHER" | "CAPTAIN" | "VIEWER";
+
+export interface SocketMeta {
+  color: string;
+  label_zh: string;
+  label_en?: string;
+}
+
+export interface NodePortSchema {
+  name: string;
+  type: string;
+  label: string;
+  optional?: boolean;
+}
+
+export interface ParamOption {
+  value: string;
+  label: string;
+}
+
+export interface NodeParamSchema {
+  name: string;
+  label: string;
+  type: "string" | "number" | "boolean" | "select" | "textarea";
+  default: unknown;
+  min?: number;
+  max?: number;
+  step?: number;
+  unit?: string;
+  options?: ParamOption[];
+}
+
+export interface NodeSchema {
+  node_type: string;
+  title: string;
+  subtitle: string;
+  category: string;
+  standard_ref: string;
+  description: string;
+  spec_notes: string[];
+  widget?: string | null;
+  is_modifier?: boolean;
+  source_path?: string;
+  inputs: NodePortSchema[];
+  outputs: NodePortSchema[];
+  params: NodeParamSchema[];
+}
+
+export interface WorkflowNode {
+  id: string;
+  type: string;
+  position: { x: number; y: number };
+  params: Record<string, unknown>;
+}
+
+export interface WorkflowEdge {
+  id: string;
+  source: string;
+  source_port: string;
+  target: string;
+  target_port: string;
+}
+
+export interface WorkflowDefinition {
+  name: string;
+  workflow_name?: string;
+  description: string;
+  reference_utc?: string;
+  nodes: WorkflowNode[];
+  edges: WorkflowEdge[];
+}
+
+export interface WorkflowSummaryItem {
+  id: string;
+  name: string;
+  description: string;
+}
+
+export interface HealthResponse {
+  status: string;
+  version: string;
+  env: string;
+  auth_required: boolean;
+  rbac_enabled: boolean;
+  allow_live_fetch: boolean;
+  node_count: number;
+  storage_engine: string;
+}
+
+export interface PrincipalInfo {
+  user_id: string;
+  name: string;
+  role: PrincipalRole;
+  license_no: string;
+}
+
+export interface KpiItem {
+  k: string;
+  v: string;
+}
+
+export interface ProvenanceEntry {
+  node_id?: string;
+  title?: string;
+  provider: string;
+  mode: string;
+  status: string;
+  fetched_at_utc?: string | null;
+  observed_at_utc?: string | null;
+  dataset_version?: string | null;
+  content_sha256?: string | null;
+  detail?: string | null;
+}
+
+export interface NodeExecutionResult {
+  node_id: string;
+  node_type: string;
+  status: string;
+  cache_hit: boolean;
+  duration_ms: number;
+  signature: string;
+  summary: string;
+  kpi: KpiItem[];
+  outputs: Record<string, unknown>;
+  ui?: Record<string, unknown> | null;
+  provenance?: ProvenanceEntry | null;
+}
+
+export interface ExecutionTelemetry {
+  executed_count: number;
+  cached_count: number;
+  total_ms: number;
+  audit_hash: string;
+}
+
+export interface ExecuteResponse {
+  results: Record<string, NodeExecutionResult>;
+  telemetry: ExecutionTelemetry;
+  provenance_ledger: ProvenanceEntry[];
+  reference_utc: string;
+}
+
+export interface ComplianceCheck {
+  code: string;
+  title: string;
+  clause: string;
+  status: CheckStatus;
+  detail: string;
+}
+
+export interface NavlogLeg {
+  fix: string;
+  phase: string;
+  airway: string;
+  fl: number;
+  trk: number;
+  tas: number;
+  gs: number;
+  wind_comp: number;
+  oat_c?: number;
+  mora_ft?: number;
+  leg_nm: number;
+  cum_nm?: number;
+  rem_nm: number;
+  leg_min: number;
+  cum_min: number;
+  leg_burn_kg: number;
+  efob_kg: number;
+  lat: number;
+  lon: number;
+}
+
+export interface StepClimbPlan {
+  step_climb_recommended: boolean;
+  initial_fl: number;
+  step_fl: number;
+  step_at_frac: number | null;
+  est_fuel_saved_kg: number;
+  summary: string;
+}
+
+export interface EtpInfo {
+  etp_pair: string;
+  etp_dist_from_dep_nm: number;
+  etp_divert_dist_nm: number;
+  etp_frac: number;
+  etp_lat: number;
+  etp_lon: number;
+  oei_tas_kt: number;
+  oei_gs_back_kt: number;
+  oei_gs_fwd_kt: number;
+  etp_divert_min: number;
+  oei_driftdown_ceiling_ft: number;
+  max_enroute_mora_ft: number;
+  required_clearance_ft: number;
+  driftdown_terrain_ok: boolean;
+  etops_rule_min: number;
+  etops_required: boolean;
+  etops_within_rule: boolean;
+  cfs_fuel_required_kg: number;
+}
+
+export interface HazardCheck {
+  restricted_hits: Array<{ id: string; name: string; segment: string; band: string }>;
+  sigmet_hits: Array<{ id: string; fir: string; hazard: string; segment: string; band_ft: string; raw: string }>;
+  airspace_clear: boolean;
+  sigmet_clear: boolean;
+}
+
+export interface RunwayPerfUI {
+  dep_icao: string;
+  dest_icao: string;
+  dep_surface: string;
+  dest_surface: string;
+  dep_tora_m: number;
+  req_toda_m: number;
+  dest_lda_m: number;
+  req_lda_m: number;
+  dep_density_alt_ft: number;
+  dest_density_alt_ft: number;
+  fll_mtow_kg: number;
+  climb_2seg_mtow_kg: number;
+  obstacle_mtow_kg: number;
+  est_2seg_grad_pct: number;
+  req_obstacle_grad_pct: number;
+  operational_mtow_kg: number;
+  to_limiting_factor: string;
+  lfl_mlw_kg: number;
+  app_climb_mlw_kg: number;
+  operational_mlw_kg: number;
+  ldg_limiting_factor: string;
+  contam_conflict: boolean;
+}
+
+export interface OFPReleaseUI {
+  flight_no: string;
+  generated_utc: string;
+  reference_utc?: string;
+  audit_hash?: string;
+  decision: ReleaseDecision;
+  verdict: string;
+  dep_icao: string;
+  dest_icao: string;
+  altn_icao: string;
+  altn2_icao?: string | null;
+  takeoff_altn_icao?: string | null;
+  governing_altn_icao?: string;
+  aircraft_code: string;
+  registration: string;
+  manifest_hash: string;
+  wind_source: string;
+  routing_mode?: string;
+  airway_spec?: string;
+  sid?: { name: string; pbn: string } | null;
+  star?: { name: string; pbn: string } | null;
+  pbn_spec?: string;
+  rvsm_capable?: boolean;
+  cost_index: number;
+  cruise_mach: number;
+  effective_fl: number;
+  step_climb?: StepClimbPlan | null;
+  etp?: EtpInfo | null;
+  hazards?: HazardCheck | null;
+  rwy_perf?: RunwayPerfUI | null;
+  redispatch_enabled?: boolean;
+  redispatch_saved_kg?: number;
+  eet_min: number;
+  route_dist_nm: number;
+  block_fuel_kg: number;
+  trip_fuel_kg: number;
+  underload_kg: number;
+  tow_mac: number;
+  stab_trim_units: number;
+  active_mels: string[];
+  checks: ComplianceCheck[];
+  navlog: NavlogLeg[];
+  ofp_text: string;
+  provenance_ledger?: ProvenanceEntry[];
+}
+
+export interface SignoffRecord {
+  signoff_id?: string;
+  role: "DISPATCHER" | "CAPTAIN";
+  signer_id: string;
+  signer_name: string;
+  license_no: string;
+  signed_at_utc: string;
+  signature_sha256: string;
+  remarks: string;
+}
+
+export interface PersistedReleaseSummary {
+  release_id: string;
+  flight_no: string;
+  version: number;
+  dep_icao: string;
+  dest_icao: string;
+  decision: ReleaseDecision;
+  status: SignoffStatus;
+  audit_hash: string;
+  reference_utc: string | null;
+  created_at_utc: string;
+  created_by: string;
+  signoffs: SignoffRecord[];
+}
+
+export interface PersistedReleaseFull extends PersistedReleaseSummary {
+  workflow: WorkflowDefinition;
+  ofp_release: OFPReleaseUI;
+  provenance_ledger: ProvenanceEntry[];
+}
+
+export interface AuditEventRecord {
+  event_id: string;
+  created_at_utc: string;
+  event_type: string;
+  actor_id: string;
+  actor_role: string;
+  resource_id: string;
+  summary: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface ProviderResilienceTelemetry {
+  provider: string;
+  breaker: {
+    name: string;
+    state: string;
+    consecutive_failures: number;
+    failure_threshold: number;
+    total_calls: number;
+    total_failures: number;
+    short_circuits: number;
+  };
+  rate_limiter: {
+    name: string;
+    available_tokens: number;
+    capacity: number;
+    rejected_count: number;
+  };
+  singleflight: {
+    executed: number;
+    coalesced: number;
+  };
+}
