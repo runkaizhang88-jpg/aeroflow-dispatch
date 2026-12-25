@@ -23,7 +23,7 @@
             </svg>
           </span>
           <h1 class="brand-name">AeroFlow</h1>
-          <span class="brand-ver" id="brand-ver">v2.0</span>
+          <span class="brand-ver" id="brand-ver">v3.0</span>
         </div>
 
         <span class="sep-v"></span>
@@ -37,7 +37,7 @@
           <span>执行</span>
         </button>
         <button id="btn-force-run" class="btn btn-secondary" title="清空缓存并全量重算">全量</button>
-        <button id="btn-refresh-live" class="btn btn-secondary" title="强制刷新 NOAA METAR/TAF/SIGMET 与 8 层 4D GFS 实况并重算">刷新实况</button>
+        <button id="btn-refresh-live" class="btn btn-secondary" title="强制刷新 NOAA METAR/TAF/SIGMET 与 9 层 4D GFS 实况并重算">刷新实况</button>
         <label class="toggle-inline" title="参数变更时自动触发增量重算">
           <input type="checkbox" id="chk-auto-run" />
           <span>自动</span>
@@ -45,10 +45,10 @@
 
         <span class="sep-v"></span>
 
-        <button id="btn-open-ofp" class="btn btn-secondary" title="打开 OFP、纵剖面图、多航段 NAVLOG 与数据审计视图">
-          <span>OFP / 纵剖面</span>
+        <button id="btn-open-ofp" class="btn btn-secondary" title="打开 OFP、2D 航图、纵剖面、ICAO FPL 与数据审计视图">
+          <span>OFP / 航图</span>
         </button>
-        <button id="btn-open-releases" class="btn btn-secondary" title="打开持久化版本归档与 CCAR-121.663 签派员/机长双签账本">
+        <button id="btn-open-releases" class="btn btn-secondary" title="打开持久化版本归档、Ed25519 PKI 双签与 Flight Following 监控">
           <span>归档 / 双签</span>
         </button>
       </div>
@@ -62,7 +62,7 @@
         <button id="btn-auto-layout" class="btn btn-ghost" title="按 DAG 拓扑层级自动整理画布排版">排版</button>
         <button id="btn-import" class="btn btn-ghost" title="导入工作流或审计快照 (.json)">导入</button>
         <button id="btn-export" class="btn btn-ghost" title="导出放行单与完整工作流审计包 (.json)">导出</button>
-        <button id="btn-reload" class="btn btn-ghost" title="热重载节点插件目录">重载</button>
+        <button id="btn-reload" class="btn btn-ghost" title="热重载节点插件目录（生产模式锁定）">重载</button>
         <button id="btn-toggle-inspector" class="btn btn-ghost is-active" title="开关右侧属性与遥测面板">属性</button>
         <input type="file" id="file-import-input" accept=".json" hidden />
       </div>
@@ -144,21 +144,23 @@
       </div>
     </div>
 
-    <!-- Full-Width Operational Flight Plan, Vertical Profile, NAVLOG & Data Provenance Drawer -->
+    <!-- Full-Width Operational Flight Plan, 2D Geo Map, Vertical Profile, ICAO FPL & Audit Drawer -->
     <div id="ofp-backdrop" class="modal-backdrop" hidden>
-      <div class="ofp-modal" role="dialog" aria-label="OFP 放行单与纵剖面审计视图">
+      <div class="ofp-modal" role="dialog" aria-label="OFP 放行单与 2D 航图审计视图">
         <div class="ofp-modal-head">
           <div class="ofp-modal-title-group">
             <span id="ofp-modal-badge" class="verdict-chip GO">GO</span>
-            <h2 id="ofp-modal-title">Operational Flight Plan &amp; Vertical Profile</h2>
+            <h2 id="ofp-modal-title">Operational Flight Plan &amp; 2D Dispatch Chart</h2>
           </div>
           <div class="ofp-modal-actions">
             <div class="ofp-view-tabs">
               <button class="ofp-tab is-active" data-view="structured">纵剖面 &amp; NAVLOG</button>
-              <button class="ofp-tab" data-view="provenance">来源与熔断审计</button>
-              <button class="ofp-tab" data-view="raw">标准报文 OFP</button>
+              <button class="ofp-tab" data-view="geomap">2D 航图</button>
+              <button class="ofp-tab" data-view="fpl">ICAO FPL</button>
+              <button class="ofp-tab" data-view="provenance">溯源审计</button>
+              <button class="ofp-tab" data-view="raw">标准 OFP</button>
             </div>
-            <button id="btn-save-release" class="btn btn-primary" title="将当前版本持久化写入 SQLite WAL 以供双签">归档放行单</button>
+            <button id="btn-save-release" class="btn btn-primary" title="将当前版本持久化写入 SQLite WAL 以供 Ed25519 双签">归档放行单</button>
             <button id="btn-copy-ofp" class="btn btn-secondary">复制</button>
             <button id="btn-export-ofp" class="btn btn-secondary">导出</button>
             <button id="btn-close-ofp" class="btn btn-ghost" aria-label="关闭">关闭</button>
@@ -168,17 +170,17 @@
       </div>
     </div>
 
-    <!-- Persistent Versioned Releases & CCAR-121.663 Joint-Responsibility Dual Sign-Off Modal -->
+    <!-- Persistent Versioned Releases, Ed25519 PKI Dual Sign-Off & Flight Following Modal -->
     <div id="releases-backdrop" class="modal-backdrop" hidden>
-      <div class="ofp-modal" role="dialog" aria-label="放行版本归档与共同责任双签">
+      <div class="ofp-modal" role="dialog" aria-label="放行版本归档、Ed25519 PKI 双签与航班监控">
         <div class="ofp-modal-head">
           <div class="ofp-modal-title-group">
-            <span class="verdict-chip GO">SQLite WAL</span>
-            <h2>版本归档与共同责任双签 (CCAR-121.663)</h2>
+            <span class="verdict-chip GO">Ed25519 PKI</span>
+            <h2>版本归档、PKI 双签与 Flight Following</h2>
           </div>
           <div class="ofp-modal-actions">
             <div class="ofp-view-tabs">
-              <button class="ofp-tab rel-tab is-active" data-rel-tab="releases">已归档版本 &amp; 双签</button>
+              <button class="ofp-tab rel-tab is-active" data-rel-tab="releases">归档 · 双签 · 监控</button>
               <button class="ofp-tab rel-tab" data-rel-tab="audit">全局审计日志</button>
             </div>
             <button id="btn-refresh-releases" class="btn btn-secondary">刷新</button>

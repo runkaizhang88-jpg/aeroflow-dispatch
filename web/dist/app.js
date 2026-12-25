@@ -14,7 +14,7 @@
     referenceUtc: null,
     health: null,
     principal: null,
-    apiKey: sessionStorage.getItem("aeroflow_api_key") || "",
+    apiKey: (typeof sessionStorage !== "undefined" ? sessionStorage.getItem("aeroflow_api_key") : "") || "",
     selectedNodeId: null,
     inspectorTab: "params",
     inspectorOpen: true,
@@ -227,6 +227,18 @@
   async function listAuditEventsApi(limit = 80) {
     return apiRequest(`/api/audit/events?limit=${limit}`);
   }
+  async function overrideReleaseCheckApi(releaseId, payload) {
+    return apiRequest(`/api/releases/${encodeURIComponent(releaseId)}/override`, {
+      method: "POST",
+      body: JSON.stringify(payload)
+    });
+  }
+  async function flightFollowingApi(releaseId, payload) {
+    return apiRequest(`/api/releases/${encodeURIComponent(releaseId)}/flight-follow`, {
+      method: "POST",
+      body: JSON.stringify(payload)
+    });
+  }
 
   // src/instruments.ts
   function renderInstrument(widget, ui, nodeId, callbacks) {
@@ -288,10 +300,12 @@
       const prov = ui.provenance || {};
       const isLive = prov.mode === "LIVE" || prov.mode === "CACHED_LIVE";
       const sigCnt = Number(ui.sigmet_count || 0);
+      const catRisk = String(ui.cat_risk || "LOW");
+      const tropFl = Number(ui.avg_tropopause_fl || 380);
       const header = `
       <div class="wx-source-bar">
-        <span>${isLive ? "LIVE \xB7 4D GFS 8-LVL" : "MANUAL PROFILE"}</span>
-        <span class="tag-chip ${isLive ? "live" : "muted"}">FL${esc(ui.cruise_fl)} \xB7 ${sigCnt} SIG</span>
+        <span>${isLive ? "LIVE \xB7 4D GFS 9-LVL" : "MANUAL PROFILE"} \xB7 TROP FL${tropFl}</span>
+        <span class="tag-chip ${catRisk === "HIGH" ? "danger" : isLive ? "live" : "muted"}">CAT ${esc(catRisk)} \xB7 ${sigCnt} SIG</span>
       </div>
     `;
       const samples = ui.samples || [];
@@ -327,30 +341,33 @@
     }
     if (widget === "rwy_perf_panel") {
       const p = ui;
-      const isDepContam = p.dep_surface === "COMPACTED_SNOW" || p.dep_surface === "STANDING_WATER";
-      const isDestContam = p.dest_surface === "COMPACTED_SNOW" || p.dest_surface === "STANDING_WATER";
-      const depSurfCls = isDepContam ? "danger" : p.dep_surface === "WET" ? "" : "ok";
-      const destSurfCls = isDestContam ? "danger" : p.dest_surface === "WET" ? "" : "ok";
+      const depRwycc = p.dep_rwycc ?? (p.dep_surface === "DRY" ? 6 : 5);
+      const destRwycc = p.dest_rwycc ?? (p.dest_surface === "DRY" ? 6 : 5);
+      const depSurfCls = depRwycc <= 2 ? "danger" : depRwycc <= 5 ? "" : "ok";
+      const destSurfCls = destRwycc <= 2 ? "danger" : destRwycc <= 5 ? "" : "ok";
+      const flapLbl = (p.selected_flap || "FLAP_5").replace("FLAP_", "FLAP ");
+      const flxLbl = p.flex_temp_c !== void 0 && p.flex_temp_c !== null ? `FLX ${p.flex_temp_c}\xB0C` : "TOGA";
+      const vStr = p.v1_kt ? `V1 ${p.v1_kt} \xB7 VR ${p.vr_kt} \xB7 V2 ${p.v2_kt} kt` : `2SEG ${p.est_2seg_grad_pct}%`;
       el.innerHTML = `
       <div class="rwy-perf-grid">
         <div class="strip-row">
-          <span><span class="strip-icao">${esc(p.dep_icao)}</span> DEP</span>
-          <span>TORA ${p.dep_tora_m}m \xB7 REQ ${p.req_toda_m}m \xB7 DA ${p.dep_density_alt_ft}ft</span>
-          <span class="tag-chip ${depSurfCls}">${esc(p.dep_surface)}</span>
+          <span><span class="strip-icao">${esc(p.dep_icao)}</span> TORA ${p.dep_tora_m}m</span>
+          <span>${esc(flapLbl)} \xB7 ${esc(flxLbl)}</span>
+          <span class="tag-chip ${depSurfCls}">RWYCC ${depRwycc}</span>
+        </div>
+        <div class="strip-row">
+          <span>V-SPEEDS</span>
+          <span>${esc(vStr)}</span>
+          <span class="tag-chip ${p.rwycc_prohibited ? "danger" : "ok"}">${p.rwycc_prohibited ? "PROHIBITED" : esc(p.to_limiting_factor)}</span>
         </div>
         <div class="strip-row">
           <span>TO LIMITS</span>
-          <span>FLL ${p.fll_mtow_kg} \xB7 2SEG ${p.climb_2seg_mtow_kg} \xB7 OBS ${p.obstacle_mtow_kg}</span>
+          <span>FLL ${p.fll_mtow_kg} \xB7 2SEG ${p.climb_2seg_mtow_kg}${p.vmbe_mtow_kg ? ` \xB7 VMBE ${p.vmbe_mtow_kg}` : ""}</span>
         </div>
         <div class="strip-row">
-          <span><span class="strip-icao">${esc(p.dest_icao)}</span> DEST</span>
-          <span>LDA ${p.dest_lda_m}m \xB7 REQ ${p.req_lda_m}m</span>
-          <span class="tag-chip ${destSurfCls}">${esc(p.dest_surface)}</span>
-        </div>
-        <div class="strip-row">
-          <span>2ND-SEG OEI</span>
-          <span>${p.est_2seg_grad_pct}% (min 2.4%)</span>
-          <span class="tag-chip ${p.est_2seg_grad_pct >= 2.4 ? "ok" : "danger"}">${esc(p.to_limiting_factor)}</span>
+          <span><span class="strip-icao">${esc(p.dest_icao)}</span> LDA ${p.dest_lda_m}m</span>
+          <span>REQ ${p.req_lda_m}m \xB7 DA ${p.dep_density_alt_ft}ft</span>
+          <span class="tag-chip ${destSurfCls}">RWYCC ${destRwycc}</span>
         </div>
       </div>
     `;
@@ -367,9 +384,12 @@
       const cells = segments.map((s) => `<div class="fuel-cell"><span><i class="swatch" style="background:${s.color}"></i>${esc(s.label)}</span><strong>${s.kg}</strong></div>`).join("");
       const stepSave = Number(ui.step_climb_saving_kg || 0);
       const redispSave = Number(ui.redispatch_saved_kg || 0);
-      const optBadges = stepSave > 0 || redispSave > 0 ? `<div class="tag-row" style="margin-top:6px">
+      const tnk = ui.tankering;
+      const tnkSave = tnk?.recommended ? Math.round(Number(tnk.net_savings_usd || 0)) : 0;
+      const optBadges = stepSave > 0 || redispSave > 0 || tnkSave > 0 ? `<div class="tag-row" style="margin-top:6px">
           ${stepSave > 0 ? `<span class="tag-chip ok">STEP -${stepSave}kg</span>` : ""}
           ${redispSave > 0 ? `<span class="tag-chip live">REDISP -${redispSave}kg</span>` : ""}
+          ${tnkSave > 0 ? `<span class="tag-chip ok">TANKER +$${tnkSave}</span>` : ""}
         </div>` : "";
       el.innerHTML = `<div class="fuel-bar">${segs}</div><div class="fuel-ledger">${cells}</div>${optBadges}`;
       return el;
@@ -397,7 +417,7 @@
         <span>${esc(ui.flight_no)} \xB7 ${esc(ui.dep_icao)}-${esc(ui.dest_icao)}</span>
         <span>${esc(decision)}</span>
       </div>
-      <button type="button" class="ofp-card-btn">\u6253\u5F00 OFP \xB7 \u7EB5\u5256\u9762 &amp; \u5BA1\u8BA1</button>
+      <button type="button" class="ofp-card-btn">\u6253\u5F00 OFP \xB7 2D \u822A\u56FE &amp; FPL</button>
     `;
       el.querySelector(".ofp-card-btn")?.addEventListener("click", (e) => {
         e.stopPropagation();
@@ -531,15 +551,22 @@
       let tx = cx;
       let ty = cy + 12;
       let anc = "middle";
-      if (i === 1) ty = cy - 8;
-      else if (i === 2) {
-        tx = cx + 8;
+      if (p.label === "TOW") {
+        ty = cy - 7;
+      } else if (p.label === "MID") {
+        tx = cx - 7;
+        ty = cy + 3;
+        anc = "end";
+      } else if (p.label === "LW") {
+        tx = cx + 7;
         ty = cy + 3;
         anc = "start";
+      } else if (i === 1) {
+        ty = cy - 7;
       }
       return `
-        <circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="4.2" fill="${fill}" stroke="#090c11" stroke-width="1.4" />
-        <text x="${tx.toFixed(1)}" y="${ty.toFixed(1)}" fill="${fill}" font-size="9" font-weight="700" font-family="JetBrains Mono" text-anchor="${anc}">${esc(p.label)} ${p.mac}%</text>
+        <circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${p.label === "MID" ? 3.2 : 4.2}" fill="${fill}" stroke="#090c11" stroke-width="1.3" />
+        <text x="${tx.toFixed(1)}" y="${ty.toFixed(1)}" fill="${fill}" font-size="${p.label === "MID" ? 8 : 8.8}" font-weight="700" font-family="JetBrains Mono" text-anchor="${anc}">${esc(p.label)} ${p.mac}%</text>
       `;
     }).join("");
     return `
@@ -1193,6 +1220,401 @@
     return wrap;
   }
 
+  // src/geo_chart.ts
+  function projectGeoBounds(points, width = 900, height = 380, pad = 36) {
+    const valid = points.filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lon));
+    if (valid.length === 0) {
+      valid.push({ lat: 35, lon: 115 }, { lat: 30, lon: 122 });
+    }
+    const rawLons = valid.map((p) => p.lon);
+    const crossesDateLine = Math.max(...rawLons) - Math.min(...rawLons) > 180;
+    const normLon = (lon) => crossesDateLine && lon < 0 ? lon + 360 : lon;
+    const lats = valid.map((p) => p.lat);
+    const lons = valid.map((p) => normLon(p.lon));
+    let minLat = Math.min(...lats);
+    let maxLat = Math.max(...lats);
+    let minLon = Math.min(...lons);
+    let maxLon = Math.max(...lons);
+    const latSpan = Math.max(maxLat - minLat, 3);
+    const lonSpan = Math.max(maxLon - minLon, 4);
+    minLat = Math.max(-85, minLat - latSpan * 0.22);
+    maxLat = Math.min(85, maxLat + latSpan * 0.22);
+    minLon = minLon - lonSpan * 0.16;
+    maxLon = maxLon + lonSpan * 0.16;
+    const midLatRad = (minLat + maxLat) / 2 * Math.PI / 180;
+    const cosLat = Math.max(0.25, Math.cos(midLatRad));
+    const geoW = (maxLon - minLon) * cosLat;
+    const geoH = maxLat - minLat;
+    const availW = Math.max(100, width - pad * 2);
+    const availH = Math.max(100, height - pad * 2);
+    const scale = Math.min(availW / Math.max(geoW, 0.1), availH / Math.max(geoH, 0.1));
+    const usedW = geoW * scale;
+    const usedH = geoH * scale;
+    const offsetX = (width - usedW) / 2;
+    const offsetY = (height - usedH) / 2;
+    return {
+      width,
+      height,
+      crossesDateLine,
+      minLat,
+      maxLat,
+      minLon,
+      maxLon,
+      midLatRad,
+      normLon,
+      project: (lat, lon) => ({
+        x: offsetX + (normLon(lon) - minLon) * cosLat * scale,
+        y: offsetY + (maxLat - lat) * scale
+      })
+    };
+  }
+  function buildGeodesicCirclePoints(centerLat, centerLon, radiusNm, segments = 48) {
+    const R_NM = 3440.065;
+    const angDist = radiusNm / R_NM;
+    const lat1 = centerLat * Math.PI / 180;
+    const lon1 = centerLon * Math.PI / 180;
+    const pts = [];
+    for (let i = 0; i <= segments; i++) {
+      const brng = 2 * Math.PI * i / segments;
+      const sinLat2 = Math.sin(lat1) * Math.cos(angDist) + Math.cos(lat1) * Math.sin(angDist) * Math.cos(brng);
+      const lat2 = Math.asin(Math.max(-1, Math.min(1, sinLat2)));
+      const lon2 = lon1 + Math.atan2(
+        Math.sin(brng) * Math.sin(angDist) * Math.cos(lat1),
+        Math.cos(angDist) - Math.sin(lat1) * Math.sin(lat2)
+      );
+      let lonDeg = lon2 * 180 / Math.PI;
+      if (lonDeg > 180) lonDeg -= 360;
+      if (lonDeg < -180) lonDeg += 360;
+      pts.push({ lat: lat2 * 180 / Math.PI, lon: lonDeg });
+    }
+    return pts;
+  }
+  function buildWindBarbPath(cx, cy, windSpeedKt, windDirFromDeg, staffLen = 22) {
+    const spd = Math.max(0, Math.round(windSpeedKt / 5) * 5);
+    if (spd < 5) {
+      return "";
+    }
+    const rad = windDirFromDeg * Math.PI / 180;
+    const dx = Math.sin(rad);
+    const dy = -Math.cos(rad);
+    const px = Math.cos(rad);
+    const py = Math.sin(rad);
+    const tipX = cx + dx * staffLen;
+    const tipY = cy + dy * staffLen;
+    const parts = [`M ${cx.toFixed(1)} ${cy.toFixed(1)} L ${tipX.toFixed(1)} ${tipY.toFixed(1)}`];
+    let rem = spd;
+    let pos = staffLen;
+    const step = 3.8;
+    const fullLen = 8;
+    const halfLen = 4.4;
+    while (rem >= 50 && pos > 5) {
+      const x1 = cx + dx * pos;
+      const y1 = cy + dy * pos;
+      const x2 = cx + dx * (pos - step) + px * fullLen;
+      const y2 = cy + dy * (pos - step) + py * fullLen;
+      const x3 = cx + dx * (pos - step * 1.6);
+      const y3 = cy + dy * (pos - step * 1.6);
+      parts.push(`M ${x1.toFixed(1)} ${y1.toFixed(1)} L ${x2.toFixed(1)} ${y2.toFixed(1)} L ${x3.toFixed(1)} ${y3.toFixed(1)} Z`);
+      rem -= 50;
+      pos -= step * 2;
+    }
+    while (rem >= 10 && pos > 3) {
+      const bx = cx + dx * pos;
+      const by = cy + dy * pos;
+      const ex = bx + px * fullLen + dx * 1.8;
+      const ey = by + py * fullLen + dy * 1.8;
+      parts.push(`M ${bx.toFixed(1)} ${by.toFixed(1)} L ${ex.toFixed(1)} ${ey.toFixed(1)}`);
+      rem -= 10;
+      pos -= step;
+    }
+    if (rem >= 5 && pos > 2) {
+      const bx = cx + dx * pos;
+      const by = cy + dy * pos;
+      const ex = bx + px * halfLen + dx * 1;
+      const ey = by + py * halfLen + dy * 1;
+      parts.push(`M ${bx.toFixed(1)} ${by.toFixed(1)} L ${ex.toFixed(1)} ${ey.toFixed(1)}`);
+    }
+    return parts.join(" ");
+  }
+  function renderInteractive2DChartSvg(ofp, toggles, viewZoom = 1, panX = 0, panY = 0) {
+    const W = 900;
+    const H = 376;
+    const nav = ofp.navlog || [];
+    const basePts = nav.map((n) => ({ lat: n.lat, lon: n.lon }));
+    if (ofp.dep) basePts.push({ lat: ofp.dep.lat, lon: ofp.dep.lon });
+    if (ofp.dest) basePts.push({ lat: ofp.dest.lat, lon: ofp.dest.lon });
+    if (ofp.altn) basePts.push({ lat: ofp.altn.lat, lon: ofp.altn.lon });
+    if (ofp.altn2) basePts.push({ lat: ofp.altn2.lat, lon: ofp.altn2.lon });
+    const proj = projectGeoBounds(basePts, W, H, 38);
+    let gratSvg = "";
+    if (toggles.graticule) {
+      const latStep = proj.maxLat - proj.minLat > 25 ? 10 : 5;
+      const lonStep = proj.maxLon - proj.minLon > 45 ? 15 : 5;
+      const lines = [];
+      const latStart = Math.ceil(proj.minLat / latStep) * latStep;
+      for (let la = latStart; la <= proj.maxLat; la += latStep) {
+        const p1 = proj.project(la, proj.minLon);
+        const p2 = proj.project(la, proj.maxLon);
+        lines.push(
+          `<line x1="0" y1="${p1.y.toFixed(1)}" x2="${W}" y2="${p2.y.toFixed(1)}" stroke="rgba(44,58,80,0.45)" stroke-width="0.8" stroke-dasharray="3 4" />`,
+          `<text x="8" y="${(p1.y - 3).toFixed(1)}" fill="#52657d" font-size="8.5" font-family="JetBrains Mono">${Math.abs(la)}\xB0${la >= 0 ? "N" : "S"}</text>`
+        );
+      }
+      const lonStart = Math.ceil(proj.minLon / lonStep) * lonStep;
+      for (let lo = lonStart; lo <= proj.maxLon; lo += lonStep) {
+        const dispLon = lo > 180 ? lo - 360 : lo;
+        const p1 = proj.project(proj.minLat, dispLon);
+        lines.push(
+          `<line x1="${p1.x.toFixed(1)}" y1="0" x2="${p1.x.toFixed(1)}" y2="${H}" stroke="rgba(44,58,80,0.45)" stroke-width="0.8" stroke-dasharray="3 4" />`,
+          `<text x="${(p1.x + 3).toFixed(1)}" y="${H - 7}" fill="#52657d" font-size="8.5" font-family="JetBrains Mono">${Math.abs(dispLon)}\xB0${dispLon >= 0 ? "E" : "W"}</text>`
+        );
+      }
+      gratSvg = `<g class="geo-layer-graticule">${lines.join("")}</g>`;
+    }
+    let ringsSvg = "";
+    if (toggles.etopsRings) {
+      const ringEls = [];
+      const etopsRule = ofp.etp?.etops_rule_min || 0;
+      if (etopsRule > 0 && ofp.etp) {
+        const rNm = Math.round(etopsRule / 60 * (ofp.etp.oei_tas_kt || 390));
+        const anchors = [ofp.dep, ofp.dest].filter(Boolean);
+        for (const a of anchors) {
+          const ringPts = buildGeodesicCirclePoints(a.lat, a.lon, Math.min(rNm, 1300), 48).map((pt) => {
+            const q = proj.project(pt.lat, pt.lon);
+            return `${q.x.toFixed(1)},${q.y.toFixed(1)}`;
+          }).join(" ");
+          ringEls.push(
+            `<polyline points="${ringPts}" fill="rgba(245,158,11,0.04)" stroke="rgba(245,158,11,0.55)" stroke-width="1.2" stroke-dasharray="6 4" />`
+          );
+        }
+      }
+      if (ofp.dest) {
+        const altnPts = buildGeodesicCirclePoints(ofp.dest.lat, ofp.dest.lon, 200, 40).map((pt) => {
+          const q = proj.project(pt.lat, pt.lon);
+          return `${q.x.toFixed(1)},${q.y.toFixed(1)}`;
+        }).join(" ");
+        ringEls.push(
+          `<polyline points="${altnPts}" fill="rgba(251,146,60,0.04)" stroke="rgba(251,146,60,0.45)" stroke-width="1.1" stroke-dasharray="4 4" />`
+        );
+      }
+      ringsSvg = `<g class="geo-layer-rings">${ringEls.join("")}</g>`;
+    }
+    let hazardsSvg = "";
+    if (toggles.hazards) {
+      const drawPolyList = (list, fill, stroke, tagPrefix) => (list || []).map((item) => {
+        const poly = item.polygon || [];
+        if (poly.length < 3) return "";
+        const projected = poly.map((p) => proj.project(p.lat, p.lon));
+        const inView = projected.some(
+          (q) => q.x >= -120 && q.x <= W + 120 && q.y >= -120 && q.y <= H + 120
+        );
+        if (!inView) return "";
+        const ptsStr = projected.map((q) => `${q.x.toFixed(1)},${q.y.toFixed(1)}`).join(" ");
+        const cx = projected.reduce((s, q) => s + q.x, 0) / projected.length;
+        const cy = projected.reduce((s, q) => s + q.y, 0) / projected.length;
+        const lbl = item.hazard ? `${tagPrefix} ${item.hazard}` : `${tagPrefix} ${item.id || ""}`;
+        return `
+            <polygon points="${ptsStr}" fill="${fill}" stroke="${stroke}" stroke-width="1.2" stroke-dasharray="4 2" />
+            <text x="${cx.toFixed(1)}" y="${cy.toFixed(1)}" fill="${stroke}" font-size="8.5" font-weight="700" font-family="JetBrains Mono" text-anchor="middle">${esc(lbl.trim())}</text>
+          `;
+      }).join("");
+      const restSvg = drawPolyList(
+        ofp.restricted_for_map,
+        "rgba(239,68,68,0.16)",
+        "#f87171",
+        "R:"
+      );
+      const sigSvg = drawPolyList(
+        ofp.sigmets_for_map,
+        "rgba(245,158,11,0.15)",
+        "#fbbf24",
+        "SIGMET"
+      );
+      hazardsSvg = `<g class="geo-layer-hazards">${restSvg}${sigSvg}</g>`;
+    }
+    const routePts = nav.map((lg) => ({ lg, ...proj.project(lg.lat, lg.lon) }));
+    const routeLine = routePts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
+    let altnVecs = "";
+    if (ofp.dest && ofp.altn) {
+      const pD = proj.project(ofp.dest.lat, ofp.dest.lon);
+      const pA1 = proj.project(ofp.altn.lat, ofp.altn.lon);
+      altnVecs += `
+      <line x1="${pD.x.toFixed(1)}" y1="${pD.y.toFixed(1)}" x2="${pA1.x.toFixed(1)}" y2="${pA1.y.toFixed(1)}" stroke="#fb923c" stroke-width="1.6" stroke-dasharray="5 4" />
+      <circle cx="${pA1.x.toFixed(1)}" cy="${pA1.y.toFixed(1)}" r="4.5" fill="#fb923c" stroke="#090c11" stroke-width="1.4" />
+      <text x="${(pA1.x + 8).toFixed(1)}" y="${(pA1.y + 3).toFixed(1)}" fill="#fb923c" font-size="9.5" font-weight="700" font-family="JetBrains Mono">ALTN1 ${esc(ofp.altn.icao)}</text>
+    `;
+    }
+    if (ofp.dest && ofp.altn2) {
+      const pD = proj.project(ofp.dest.lat, ofp.dest.lon);
+      const pA2 = proj.project(ofp.altn2.lat, ofp.altn2.lon);
+      altnVecs += `
+      <line x1="${pD.x.toFixed(1)}" y1="${pD.y.toFixed(1)}" x2="${pA2.x.toFixed(1)}" y2="${pA2.y.toFixed(1)}" stroke="#f59e0b" stroke-width="1.4" stroke-dasharray="3 3" />
+      <circle cx="${pA2.x.toFixed(1)}" cy="${pA2.y.toFixed(1)}" r="4" fill="#f59e0b" stroke="#090c11" stroke-width="1.2" />
+      <text x="${(pA2.x + 8).toFixed(1)}" y="${(pA2.y + 3).toFixed(1)}" fill="#f59e0b" font-size="9" font-weight="700" font-family="JetBrains Mono">ALTN2 ${esc(ofp.altn2.icao)}</text>
+    `;
+    }
+    let barbsSvg = "";
+    const wptsSvg = routePts.map((p, idx) => {
+      const isEnd = idx === 0 || idx === routePts.length - 1;
+      const fill = idx === 0 ? "#10b981" : idx === routePts.length - 1 ? "#38bdf8" : "#93c5fd";
+      const lg = p.lg;
+      if (toggles.windBarbs && !isEnd && Math.abs(lg.wind_comp || 0) >= 5) {
+        const fromDir = lg.wind_comp < 0 ? lg.trk : (lg.trk + 180) % 360;
+        const barbD = buildWindBarbPath(p.x, p.y, Math.abs(lg.wind_comp), fromDir, 22);
+        if (barbD) {
+          barbsSvg += `<path d="${barbD}" fill="none" stroke="#38bdf8" stroke-width="1.35" opacity="0.88" />`;
+        }
+      }
+      const tipText = `${lg.fix} \xB7 ${lg.airway} (${lg.path_terminator || "TF"}) \xB7 FL${lg.fl} \xB7 TT ${String(lg.trk).padStart(3, "0")}\xB0/MT ${String(lg.mag_trk ?? lg.trk).padStart(3, "0")}\xB0 \xB7 Wind ${lg.wind_comp >= 0 ? "+" : ""}${lg.wind_comp}kt \xB7 EFOB ${lg.efob_kg}kg`;
+      const showLbl = toggles.labels && (isEnd || routePts.length <= 12 || idx % 2 === 0);
+      const lblY = idx === 0 ? p.y - 10 : idx === routePts.length - 1 ? p.y - 10 : p.y + (idx % 2 === 0 ? -9 : 15);
+      return `
+        <g class="geo-wpt-hit" data-tip="${esc(tipText)}">
+          <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${isEnd ? 5.5 : 3.6}" fill="${fill}" stroke="#090c11" stroke-width="1.5" />
+          ${showLbl ? `<text x="${p.x.toFixed(1)}" y="${lblY.toFixed(1)}" fill="${isEnd ? "#edf2f7" : "#9aa8bc"}" font-size="${isEnd ? 10.5 : 8.5}" font-weight="${isEnd ? 700 : 600}" font-family="JetBrains Mono" text-anchor="middle">${esc(lg.fix)}</text>` : ""}
+        </g>
+      `;
+    }).join("");
+    let etpSvg = "";
+    if (ofp.etp && Number.isFinite(ofp.etp.etp_lat) && Number.isFinite(ofp.etp.etp_lon)) {
+      const pe = proj.project(ofp.etp.etp_lat, ofp.etp.etp_lon);
+      const etpTip = `ETP (${ofp.etp.etp_pair}) \xB7 ${ofp.etp.etp_divert_min}m \xB7 CFS ${ofp.etp.cfs_fuel_required_kg}kg (${ofp.etp.cfs_governing_scenario || "OEI"})`;
+      etpSvg = `
+      <g class="geo-wpt-hit" data-tip="${esc(etpTip)}">
+        <polygon points="${pe.x.toFixed(1)},${(pe.y - 6.5).toFixed(1)} ${(pe.x + 6.5).toFixed(1)},${pe.y.toFixed(1)} ${pe.x.toFixed(1)},${(pe.y + 6.5).toFixed(1)} ${(pe.x - 6.5).toFixed(1)},${pe.y.toFixed(1)}" fill="#f59e0b" stroke="#090c11" stroke-width="1.4" />
+        <rect x="${(pe.x - 42).toFixed(1)}" y="${(pe.y - 23).toFixed(1)}" width="84" height="14" rx="3" fill="rgba(9,12,17,0.88)" stroke="#f59e0b" stroke-width="0.8" />
+        <text x="${pe.x.toFixed(1)}" y="${(pe.y - 13).toFixed(1)}" fill="#fcd34d" font-size="8.5" font-weight="700" font-family="JetBrains Mono" text-anchor="middle">ETP ${ofp.etp.etp_divert_min}m</text>
+      </g>
+    `;
+    }
+    const tf = `translate(${panX.toFixed(1)} ${panY.toFixed(1)}) scale(${viewZoom.toFixed(3)})`;
+    return `
+    <svg class="geo-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Interactive 2D Geographic Dispatch Map">
+      <rect width="${W}" height="${H}" rx="4" fill="#080c12" />
+      <g class="geo-viewport-g" transform="${tf}">
+        ${gratSvg}
+        ${ringsSvg}
+        ${hazardsSvg}
+        ${altnVecs}
+        <polyline points="${routeLine}" fill="none" stroke="#38bdf8" stroke-width="2.4" stroke-linejoin="round" />
+        <g class="geo-layer-barbs">${barbsSvg}</g>
+        ${wptsSvg}
+        ${etpSvg}
+      </g>
+    </svg>
+  `;
+  }
+  function mountInteractive2DChart(container, ofp) {
+    const toggles = {
+      graticule: true,
+      etopsRings: true,
+      hazards: true,
+      windBarbs: true,
+      labels: true
+    };
+    let zoom = 1;
+    let panX = 0;
+    let panY = 0;
+    let dragging = false;
+    let dragStart = { x: 0, y: 0, px: 0, py: 0 };
+    const rerouteNote = ofp.avoidance_applied ? `<span class="tag-chip ok">4D AUTO-REROUTED</span>` : `<span class="tag-chip live">${esc(ofp.airspace_system || "RVSM")}</span>`;
+    container.innerHTML = `
+    <div class="geo-chart-wrap">
+      <div class="geo-toolbar">
+        <div class="geo-toolbar-left">
+          <strong>2D Interactive Dispatch Chart</strong>
+          ${rerouteNote}
+          <span class="mono-chip">FIRs: ${esc((ofp.firs_crossed || []).join(" \u2192 ") || "-")}</span>
+          <span class="mono-chip">OVERFLIGHT $${Number(ofp.overflight_fee_usd || 0).toFixed(0)}</span>
+        </div>
+        <div class="geo-toolbar-right">
+          <button type="button" class="geo-layer-btn is-active" data-layer="hazards">SIGMET / R-Zone</button>
+          <button type="button" class="geo-layer-btn is-active" data-layer="etopsRings">ETOPS / ALTN Rings</button>
+          <button type="button" class="geo-layer-btn is-active" data-layer="windBarbs">Wind Barbs</button>
+          <button type="button" class="geo-layer-btn is-active" data-layer="graticule">Grid</button>
+          <span class="hud-sep"></span>
+          <button type="button" class="geo-zoom-btn" data-zoom="out">\u2212</button>
+          <button type="button" class="geo-zoom-btn" data-zoom="reset">100%</button>
+          <button type="button" class="geo-zoom-btn" data-zoom="in">+</button>
+        </div>
+      </div>
+      <div class="geo-stage">
+        <div class="geo-svg-host"></div>
+        <div class="geo-tooltip" hidden></div>
+      </div>
+      <div class="geo-legend">
+        <span><i class="swatch" style="background:#38bdf8"></i>ATS 4D MCT Route &amp; Wind Barbs</span>
+        <span><i class="swatch" style="background:#fb923c"></i>Alternate Vector &amp; 200NM Ring</span>
+        <span><i class="swatch" style="background:#f59e0b"></i>ETP &amp; ETOPS Coverage Circle</span>
+        <span><i class="swatch" style="background:#fbbf24"></i>4D NOAA SIGMET</span>
+        <span><i class="swatch" style="background:#f87171"></i>4D Restricted Airspace</span>
+      </div>
+    </div>
+  `;
+    const host = container.querySelector(".geo-svg-host");
+    const tip = container.querySelector(".geo-tooltip");
+    const stage = container.querySelector(".geo-stage");
+    const redraw = () => {
+      host.innerHTML = renderInteractive2DChartSvg(ofp, toggles, zoom, panX, panY);
+      const resetBtn = container.querySelector('[data-zoom="reset"]');
+      if (resetBtn) resetBtn.textContent = `${Math.round(zoom * 100)}%`;
+      host.querySelectorAll(".geo-wpt-hit").forEach((g) => {
+        g.addEventListener("mouseenter", () => {
+          tip.textContent = g.dataset.tip || "";
+          tip.hidden = !tip.textContent;
+        });
+        g.addEventListener("mouseleave", () => {
+          tip.hidden = true;
+        });
+      });
+    };
+    container.querySelectorAll(".geo-layer-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const k = btn.dataset.layer;
+        toggles[k] = !toggles[k];
+        btn.classList.toggle("is-active", toggles[k]);
+        redraw();
+      });
+    });
+    container.querySelectorAll(".geo-zoom-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const act = btn.dataset.zoom;
+        if (act === "in") zoom = Math.min(3.5, zoom * 1.25);
+        else if (act === "out") zoom = Math.max(0.65, zoom / 1.25);
+        else {
+          zoom = 1;
+          panX = 0;
+          panY = 0;
+        }
+        redraw();
+      });
+    });
+    stage.addEventListener(
+      "wheel",
+      (e) => {
+        e.preventDefault();
+        zoom = e.deltaY < 0 ? Math.min(3.5, zoom * 1.12) : Math.max(0.65, zoom / 1.12);
+        redraw();
+      },
+      { passive: false }
+    );
+    stage.addEventListener("mousedown", (e) => {
+      dragging = true;
+      dragStart = { x: e.clientX, y: e.clientY, px: panX, py: panY };
+    });
+    stage.addEventListener("mousemove", (e) => {
+      if (!dragging) return;
+      panX = dragStart.px + (e.clientX - dragStart.x);
+      panY = dragStart.py + (e.clientY - dragStart.y);
+      const vp = host.querySelector(".geo-viewport-g");
+      if (vp) vp.setAttribute("transform", `translate(${panX.toFixed(1)} ${panY.toFixed(1)}) scale(${zoom.toFixed(3)})`);
+    });
+    window.addEventListener("mouseup", () => {
+      dragging = false;
+    });
+    redraw();
+  }
+
   // src/ofp_modal.ts
   var _cb = {
     onReloadAndRecompute: async () => {
@@ -1254,6 +1676,14 @@
       dom.ofpModalBody.innerHTML = `<pre class="ofp-raw-pre">${esc(ofp.ofp_text)}</pre>`;
       return;
     }
+    if (state.ofpViewMode === "geomap") {
+      renderGeoMapView(ofp);
+      return;
+    }
+    if (state.ofpViewMode === "fpl") {
+      renderIcaoFplView(ofp);
+      return;
+    }
     if (state.ofpViewMode === "provenance") {
       renderProvenanceView(ofp);
       return;
@@ -1264,12 +1694,14 @@
       const ch = Math.floor(lg.cum_min / 60);
       const cm = lg.cum_min % 60;
       const moraFl = lg.mora_ft ? `${Math.round(lg.mora_ft / 100)}` : "-";
+      const mt = lg.mag_trk ?? lg.trk;
       return `
         <tr>
           <td><strong>${esc(lg.fix)}</strong></td>
           <td>${esc(lg.airway)}</td>
+          <td>${esc(lg.path_terminator || "TF")}</td>
           <td>FL${String(lg.fl).padStart(3, "0")}</td>
-          <td>${String(lg.trk).padStart(3, "0")}\xB0</td>
+          <td>${String(lg.trk).padStart(3, "0")}/${String(mt).padStart(3, "0")}\xB0</td>
           <td>${lg.wind_comp >= 0 ? "+" : ""}${lg.wind_comp}kt</td>
           <td>${lg.tas}</td>
           <td>${lg.gs}</td>
@@ -1292,15 +1724,19 @@
       </div>
     `
     ).join("");
-    const stepStr = ofp.step_climb?.step_climb_recommended ? `FL${ofp.effective_fl}\u2192FL${ofp.step_climb.step_fl}` : `FL${ofp.effective_fl} / M${ofp.cruise_mach.toFixed(2)}`;
+    const flDisp = ofp.flight_level_label || `FL${ofp.effective_fl}`;
+    const stepStr = ofp.step_climb?.step_climb_recommended ? `${flDisp}\u2192FL${ofp.step_climb.step_fl}` : `${flDisp} / M${ofp.cruise_mach.toFixed(2)}`;
     const saveTotal = Number(ofp.step_climb?.est_fuel_saved_kg || 0) + Number(ofp.redispatch_saved_kg || 0);
+    const cc = ofp.coupled_convergence;
+    const ccText = cc ? `${cc.iterations} IT \xB7 \u0394${cc.delta_tow_kg}kg` : "";
     dom.ofpModalBody.innerHTML = `
     <div class="meta-ribbon">
       <span>REF UTC: <strong>${esc(ofp.reference_utc || ofp.generated_utc || "-")}</strong></span>
       <span>ROUTE: <strong>${esc(ofp.airway_spec || "DCT")}</strong></span>
-      <span>FUEL ALTN: <strong>${esc(ofp.governing_altn_icao || ofp.altn_icao)}</strong></span>
-      ${ofp.takeoff_altn_icao ? `<span>TO-ALTN: <strong>${esc(ofp.takeoff_altn_icao)}</strong></span>` : ""}
-      <span>PBN/RVSM: <strong>${esc(ofp.pbn_spec || "RNAV1")} / ${ofp.rvsm_capable === false ? "NON-RVSM" : "RVSM"}</strong></span>
+      <span>AIRSPACE: <strong>${esc(ofp.airspace_system || "RVSM")}</strong></span>
+      <span>FEE: <strong>$${Number(ofp.overflight_fee_usd || 0).toFixed(0)}</strong></span>
+      <span>AIRAC: <strong>${esc(ofp.airac?.cycle || "2613")}</strong></span>
+      ${ccText ? `<span>COUPLED: <strong>${esc(ccText)}</strong></span>` : ""}
       <span>AUDIT: <strong>#${esc((ofp.audit_hash || state.telemetry?.audit_hash || "-").slice(0, 8))}</strong></span>
     </div>
     <div class="summary-strip">
@@ -1308,15 +1744,15 @@
       <div class="summary-box"><div class="kpi-k">EET / DIST</div><div class="kpi-v">${String(eh).padStart(2, "0")}:${String(em).padStart(2, "0")} \xB7 ${Math.round(ofp.route_dist_nm)}NM</div></div>
       <div class="summary-box"><div class="kpi-k">BLOCK FUEL</div><div class="kpi-v">${ofp.block_fuel_kg} kg</div></div>
       <div class="summary-box"><div class="kpi-k">TRIP ${saveTotal > 0 ? `(OPT -${saveTotal}kg)` : "FUEL"}</div><div class="kpi-v">${ofp.trip_fuel_kg} kg</div></div>
-      <div class="summary-box"><div class="kpi-k">TOW CG / TRIM</div><div class="kpi-v">${ofp.tow_mac}% / ${ofp.stab_trim_units}U</div></div>
+      <div class="summary-box"><div class="kpi-k">TOW / MID CG</div><div class="kpi-v">${ofp.tow_mac}% / ${ofp.mid_cruise_mac ?? ofp.tow_mac}%</div></div>
       <div class="summary-box"><div class="kpi-k">UNDERLOAD</div><div class="kpi-v">${ofp.underload_kg >= 0 ? "+" : ""}${ofp.underload_kg} kg</div></div>
     </div>
     ${buildVerticalProfileSvg(ofp)}
     <div class="table-scroll">
-      <div class="insp-card-head">Navigation Log (ATS Airway NAVLOG, MORA &amp; EFOB)</div>
+      <div class="insp-card-head">Navigation Log (ARINC 424 Path Terminators \xB7 WMM-2025 TT/MT \xB7 MORA &amp; EFOB)</div>
       <table class="navlog-table">
         <thead>
-          <tr><th>FIX</th><th>AWY</th><th>FL</th><th>TRK</th><th>WIND</th><th>TAS</th><th>GS</th><th>MORA</th><th>DIST</th><th>REM</th><th>ETE</th><th>CUM</th><th>BURN</th><th>EFOB(kg)</th></tr>
+          <tr><th>FIX</th><th>AWY</th><th>PT</th><th>FL</th><th>TT/MT</th><th>WIND</th><th>TAS</th><th>GS</th><th>MORA</th><th>DIST</th><th>REM</th><th>ETE</th><th>CUM</th><th>BURN</th><th>EFOB</th></tr>
         </thead>
         <tbody>${navRows}</tbody>
       </table>
@@ -1327,11 +1763,77 @@
     </div>
   `;
   }
+  function renderGeoMapView(ofp) {
+    const dom = getDom();
+    dom.ofpModalBody.innerHTML = `<div id="geo-map-mount"></div>`;
+    const mount = document.getElementById("geo-map-mount");
+    if (mount) {
+      mountInteractive2DChart(mount, ofp);
+    }
+  }
+  function renderIcaoFplView(ofp) {
+    const dom = getDom();
+    const items = ofp.fpl_items || {};
+    const itemRows = [
+      ["Item 7 \xB7 Aircraft ID", items.item7 || ofp.flight_no],
+      ["Item 8 \xB7 Flight Rules / Type", items.item8 || "IS"],
+      ["Item 9 \xB7 Type / Wake Cat", items.item9 || ofp.aircraft_code],
+      ["Item 10 \xB7 COM/NAV/SURV (RVSM/PBN)", items.item10 || "-"],
+      ["Item 13 \xB7 Departure & EOBT", items.item13 || ofp.dep_icao],
+      ["Item 15 \xB7 Speed / Level / Route", items.item15 || ofp.airway_spec || "DCT"],
+      ["Item 16 \xB7 Dest / EET / Alternates", items.item16 || ofp.dest_icao],
+      ["Item 18 \xB7 Other Info (PBN/DOF/EET)", items.item18 || "-"],
+      ["Item 19 \xB7 Endurance / POB / SAR", items.item19 || "-"]
+    ].map(
+      ([k, v]) => `<tr><td style="width:240px;color:var(--ink-2)"><strong>${esc(k)}</strong></td><td>${esc(v)}</td></tr>`
+    ).join("");
+    dom.ofpModalBody.innerHTML = `
+    <div class="table-scroll">
+      <div class="insp-card-head">ICAO Doc 4444 Flight Plan Fields (Items 3\u201319 \xB7 Dynamic RVSM/PBN/Metric Level Mapping)</div>
+      <table class="prov-table">
+        <tbody>${itemRows}</tbody>
+      </table>
+    </div>
+    <div class="fpl-grid">
+      <div class="fpl-card">
+        <div class="fpl-card-head">
+          <strong>ICAO FPL (Doc 4444)</strong>
+          <button type="button" class="btn btn-secondary btn-copy-block" data-copy="fpl">\u590D\u5236 FPL</button>
+        </div>
+        <pre class="ofp-raw-pre fpl-pre">${esc(ofp.icao_fpl || "N/A")}</pre>
+      </div>
+      <div class="fpl-card">
+        <div class="fpl-card-head">
+          <strong>AFTN Filing Message</strong>
+          <button type="button" class="btn btn-secondary btn-copy-block" data-copy="aftn">\u590D\u5236 AFTN</button>
+        </div>
+        <pre class="ofp-raw-pre fpl-pre">${esc(ofp.aftn_message || "N/A")}</pre>
+      </div>
+      <div class="fpl-card">
+        <div class="fpl-card-head">
+          <strong>ACARS Cockpit Dispatch Uplink</strong>
+          <button type="button" class="btn btn-secondary btn-copy-block" data-copy="acars">\u590D\u5236 ACARS</button>
+        </div>
+        <pre class="ofp-raw-pre fpl-pre">${esc(ofp.acars_uplink || "N/A")}</pre>
+      </div>
+    </div>
+  `;
+    dom.ofpModalBody.querySelectorAll(".btn-copy-block").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const k = btn.dataset.copy;
+        const txt = k === "fpl" ? ofp.icao_fpl : k === "aftn" ? ofp.aftn_message : ofp.acars_uplink;
+        if (txt) {
+          navigator.clipboard?.writeText(txt).then(() => toast(`\u5DF2\u590D\u5236 ${k?.toUpperCase()} \u62A5\u6587`, "success"));
+        }
+      });
+    });
+  }
   function renderProvenanceView(ofp) {
     const dom = getDom();
     const ledger = ofp.provenance_ledger || state.provenanceLedger || [];
     const refUtc = ofp.reference_utc || state.referenceUtc || "-";
     const auditHash = ofp.audit_hash || state.telemetry?.audit_hash || "-";
+    const kernelSha = ofp.code_manifest?.kernel_sha256 || state.health?.kernel_sha256 || "-";
     const liveAllowed = state.health?.allow_live_fetch !== false;
     const rows = ledger.map((item) => {
       const ok = ["OK", "VALID"].includes(item.status);
@@ -1355,8 +1857,8 @@
       <div class="meta-ribbon" style="flex:1">
         <span>REF UTC: <strong>${esc(refUtc)}</strong></span>
         <span>AUDIT HASH: <strong>#${esc(auditHash)}</strong></span>
+        <span>KERNEL SHA: <strong>#${esc(String(kernelSha).slice(0, 10))}</strong></span>
         <span>MANIFEST: <strong>#${esc((ofp.manifest_hash || "-").slice(0, 8))}</strong></span>
-        <span>WIND SRC: <strong>${esc(ofp.wind_source || "-")}</strong></span>
       </div>
       <div style="display:flex;gap:6px">
         <button id="btn-sync-airports" type="button" class="btn btn-secondary" ${liveAllowed ? "" : "disabled"}>\u540C\u6B65\u673A\u573A\u5E93</button>
@@ -1364,7 +1866,7 @@
       </div>
     </div>
     <div class="table-scroll">
-      <div class="insp-card-head">Full-Chain External &amp; Dataset Provenance Ledger (Folded Into DAG Cache Signature)</div>
+      <div class="insp-card-head">Full-Chain External, Dataset &amp; Code-Hash Provenance Ledger</div>
       <table class="prov-table">
         <thead>
           <tr>
@@ -1380,7 +1882,7 @@
       <div style="font-size:11px;color:var(--ink-3);padding:4px 0">\u52A0\u8F7D\u7194\u65AD\u4E0E\u9650\u6D41\u9065\u6D4B\u4E2D...</div>
     </div>
     <div class="prov-attrib">
-      Data Attribution: METAR/TAF &amp; International SIGMETs from NOAA/NWS Aviation Weather Center (Public Domain); 8-Level 4D GFS pressure-level winds &amp; OAT via Open-Meteo.com (CC BY 4.0 \u2014 commercial/self-hosted endpoint configurable via AEROFLOW_OPEN_METEO_URL); Aerodrome, runway &amp; navaid geometry from OurAirports (Public Domain). Reference engineering data only \u2014 not certified for operational air navigation or legal dispatch release.
+      Data Attribution: METAR/TAF &amp; International SIGMETs from NOAA/NWS Aviation Weather Center (Public Domain); 9-Level 4D GFS pressure-level winds, shear &amp; tropopause via Open-Meteo.com (CC BY 4.0 \u2014 commercial/WAFS endpoint configurable via AEROFLOW_OPEN_METEO_URL); Aerodrome, runway &amp; navaid geometry from OurAirports (Public Domain) and ARINC 424 CIFP import. Reference engineering data only \u2014 not certified for operational air navigation or legal dispatch release.
     </div>
   `;
     fetchResilienceStatus().then((resp) => {
@@ -1453,6 +1955,7 @@
   }
 
   // src/releases_modal.ts
+  var OVERRIDABLE_CHECKS = /* @__PURE__ */ new Set(["DATA-VAL", "SIG-AIR", "NTM-ILS", "WX-DEST", "WX-ALTN", "WX-ADV"]);
   var _cb2 = {
     onReplayWorkflow: async () => {
     }
@@ -1491,7 +1994,7 @@
         body.innerHTML = `
         <div class="insp-card" style="padding:20px;text-align:center;color:var(--ink-2)">
           <div style="font-weight:600;margin-bottom:6px">\u5C1A\u65E0\u5DF2\u5F52\u6863\u7684 OFP \u653E\u884C\u7248\u672C</div>
-          <div style="font-size:11.5px;color:var(--ink-3)">\u8BF7\u5728\u8FD0\u884C\u5DE5\u4F5C\u6D41\u540E\u6253\u5F00\u300COFP / \u5BA1\u8BA1\u300D\u5E76\u70B9\u51FB\u300C\u5F52\u6863\u653E\u884C\u5355\u300D\uFF0C\u5373\u53EF\u5728\u6B64\u6267\u884C\u7248\u672C\u8FFD\u6EAF\u4E0E\u7B7E\u6D3E\u5458/\u673A\u957F\u5171\u540C\u8D23\u4EFB\u53CC\u7B7E\uFF08CCAR-121.663\uFF09\u3002</div>
+          <div style="font-size:11.5px;color:var(--ink-3)">\u8BF7\u5728\u8FD0\u884C\u5DE5\u4F5C\u6D41\u540E\u6253\u5F00\u300COFP / \u822A\u56FE\u300D\u5E76\u70B9\u51FB\u300C\u5F52\u6863\u653E\u884C\u5355\u300D\uFF0C\u5373\u53EF\u5728\u6B64\u6267\u884C Ed25519 PKI \u975E\u5BF9\u79F0\u53CC\u7B7E\uFF08CCAR-121.663\uFF09\u3001\u4E3B\u4EFB\u8C41\u514D\u4E0E\u8D77\u98DE\u540E Flight Following \u76D1\u63A7\u3002</div>
         </div>
       `;
         return;
@@ -1505,7 +2008,8 @@
       body.innerHTML = `<div class="insp-card" style="color:var(--fail)">\u52A0\u8F7D\u5931\u8D25: ${esc(err instanceof Error ? err.message : String(err))}</div>`;
     }
   }
-  function signoffChip(status) {
+  function signoffChip(status, expired) {
+    if (expired && status !== "JOINT_RELEASED") return `<span class="tag-chip danger">EXPIRED</span>`;
     if (status === "JOINT_RELEASED") return `<span class="tag-chip ok">JOINT RELEASED</span>`;
     if (status === "DISPATCHER_SIGNED") return `<span class="tag-chip live">DISP SIGNED</span>`;
     return `<span class="tag-chip muted">DRAFT</span>`;
@@ -1523,7 +2027,7 @@
           </div>
           <div class="rel-item-mid">
             <span>${esc(r.dep_icao)} \u2192 ${esc(r.dest_icao)}</span>
-            ${signoffChip(r.status)}
+            ${signoffChip(r.status, r.is_expired)}
           </div>
           <div class="rel-item-bot">
             <span>#${esc(r.audit_hash.slice(0, 8))}</span>
@@ -1535,35 +2039,41 @@
     const dispSign = selected.signoffs.find((s) => s.role === "DISPATCHER") || null;
     const captSign = selected.signoffs.find((s) => s.role === "CAPTAIN") || null;
     const isNoGo = selected.decision === "NO-GO";
-    const canDispSign = !isNoGo && !dispSign && (role === "ADMIN" || role === "DISPATCHER");
-    const canCaptSign = !isNoGo && Boolean(dispSign) && !captSign && (role === "ADMIN" || role === "CAPTAIN");
-    const renderSignedCard = (title, rec) => `
-    <div class="signoff-card is-signed">
-      <div class="signoff-card-head">
-        <strong>${esc(title)}</strong>
-        <span class="tag-chip ok">SIGNED &amp; BOUND</span>
+    const isExpired = Boolean(selected.is_expired);
+    const canDispSign = !isNoGo && !isExpired && !dispSign && (role === "ADMIN" || role === "CHIEF_DISPATCHER" || role === "DISPATCHER");
+    const canCaptSign = !isNoGo && !isExpired && Boolean(dispSign) && !captSign && (role === "ADMIN" || role === "CAPTAIN");
+    const canChiefOverride = role === "ADMIN" || role === "CHIEF_DISPATCHER";
+    const renderSignedCard = (title, rec) => {
+      const pkiOk = rec.pki_verified === true;
+      const pkiBadge = pkiOk ? `<span class="tag-chip ok pki-badge">Ed25519 PKI VERIFIED</span>` : `<span class="tag-chip danger pki-badge">PKI UNVERIFIED</span>`;
+      return `
+      <div class="signoff-card is-signed">
+        <div class="signoff-card-head">
+          <strong>${esc(title)}</strong>
+          ${pkiBadge}
+        </div>
+        <div class="strip-row"><span>SIGNER</span><span>${esc(rec.signer_name)} (${esc(rec.license_no)})</span></div>
+        <div class="strip-row"><span>SIGNED UTC</span><span>${esc(rec.signed_at_utc)}</span></div>
+        <div class="strip-row"><span>PKI KEY FP</span><span class="mono-chip">ed25519:${esc(rec.key_fingerprint || "-")}</span></div>
+        <div class="strip-row"><span>TSA TOKEN</span><span title="${esc(rec.tsa_token_sha256 || "")}">tsa:${esc((rec.tsa_token_sha256 || rec.signature_sha256).slice(0, 14))}\u2026</span></div>
+        ${rec.remarks ? `<div class="strip-row"><span>REMARKS</span><span>${esc(rec.remarks)}</span></div>` : ""}
       </div>
-      <div class="strip-row"><span>SIGNER</span><span>${esc(rec.signer_name)} (${esc(rec.license_no)})</span></div>
-      <div class="strip-row"><span>SIGNED UTC</span><span>${esc(rec.signed_at_utc)}</span></div>
-      <div class="strip-row"><span>AUDIT HASH</span><span>#${esc(selected.audit_hash.slice(0, 12))}</span></div>
-      <div class="strip-row"><span>SIGNATURE</span><span title="${esc(rec.signature_sha256)}">sha256:${esc(rec.signature_sha256.slice(0, 16))}\u2026</span></div>
-      ${rec.remarks ? `<div class="strip-row"><span>REMARKS</span><span>${esc(rec.remarks)}</span></div>` : ""}
-    </div>
-  `;
+    `;
+    };
     const dispPanel = dispSign ? renderSignedCard("1. \u98DE\u884C\u7B7E\u6D3E\u5458\u7B7E\u5B57 (DISPATCHER)", dispSign) : `
       <div class="signoff-card">
         <div class="signoff-card-head">
           <strong>1. \u98DE\u884C\u7B7E\u6D3E\u5458\u7B7E\u5B57 (DISPATCHER)</strong>
-          <span class="tag-chip ${isNoGo ? "danger" : "muted"}">${isNoGo ? "NO-GO BLOCKED" : "PENDING"}</span>
+          <span class="tag-chip ${isNoGo || isExpired ? "danger" : "muted"}">${isExpired ? "EXPIRED" : isNoGo ? "NO-GO BLOCKED" : "PENDING"}</span>
         </div>
-        ${isNoGo ? `<div style="font-size:11px;color:var(--fail)">CCAR-121 \u5F3A\u963B\u65AD\uFF1ANO-GO \u653E\u884C\u5355\u4E0D\u53EF\u6267\u884C\u7B7E\u6D3E\u7B7E\u5B57\u3002</div>` : canDispSign ? `
+        ${isExpired ? `<div style="font-size:11px;color:var(--fail)">\u5EF6\u8BEF\u8D85\u671F\u81EA\u52A8\u4F5C\u5E9F\uFF08\u6709\u6548\u671F\u622A\u6B62 ${esc(selected.valid_until_utc)}\uFF09\uFF0C\u8BF7\u91CD\u65B0\u6267\u884C\u5E76\u5F52\u6863\u65B0\u7248\u672C\u3002</div>` : isNoGo ? `<div style="font-size:11px;color:var(--fail)">CCAR-121 \u5F3A\u963B\u65AD\uFF1ANO-GO \u653E\u884C\u5355\u4E0D\u53EF\u6267\u884C\u7B7E\u6D3E\u7B7E\u5B57\u3002</div>` : canDispSign ? `
               <div class="signoff-form" data-role="DISPATCHER">
                 <div class="signoff-inputs">
                   <input class="field-input" id="disp-name" placeholder="\u7B7E\u6D3E\u5458\u59D3\u540D" value="${esc(state.principal?.name || "DISPATCHER ON DUTY")}" />
                   <input class="field-input" id="disp-lic" placeholder="\u7B7E\u6D3E\u5458\u6267\u7167\u53F7" value="${esc(state.principal?.license_no || "CAAC-FD-88201")}" />
                 </div>
                 <input class="field-input" id="disp-rem" placeholder="\u653E\u884C\u6279\u6CE8\uFF08\u53EF\u9009\uFF09" value="CCAR-121 DISPATCH RELEASE VERIFIED" />
-                <button type="button" class="btn btn-primary" id="btn-sign-disp">\u7B7E\u6D3E\u5458\u7B7E\u5B57\u653E\u884C</button>
+                <button type="button" class="btn btn-primary" id="btn-sign-disp">Ed25519 \u7B7E\u6D3E\u5458\u7B7E\u5B57\u653E\u884C</button>
               </div>
             ` : `<div style="font-size:11px;color:var(--ink-3)">\u5F53\u524D RBAC \u89D2\u8272 (${esc(role)}) \u65E0\u6743\u6267\u884C\u7B7E\u6D3E\u5458\u7B7E\u5B57\u3002</div>`}
       </div>
@@ -1572,34 +2082,96 @@
       <div class="signoff-card">
         <div class="signoff-card-head">
           <strong>2. \u8D23\u4EFB\u673A\u957F\u5171\u540C\u7B7E\u5B57 (CAPTAIN / PIC)</strong>
-          <span class="tag-chip ${isNoGo ? "danger" : dispSign ? "live" : "muted"}">${isNoGo ? "NO-GO BLOCKED" : dispSign ? "AWAITING PIC" : "WAITING DISP"}</span>
+          <span class="tag-chip ${isNoGo || isExpired ? "danger" : dispSign ? "live" : "muted"}">${isExpired ? "EXPIRED" : isNoGo ? "NO-GO BLOCKED" : dispSign ? "AWAITING PIC" : "WAITING DISP"}</span>
         </div>
-        ${isNoGo ? `<div style="font-size:11px;color:var(--fail)">NO-GO \u653E\u884C\u5355\u7981\u6B62\u673A\u957F\u8054\u5408\u7B7E\u5B57\u3002</div>` : !dispSign ? `<div style="font-size:11px;color:var(--ink-3)">CCAR-121.663 \u987A\u5E8F\u9501\uFF1A\u987B\u5148\u5B8C\u6210\u98DE\u884C\u7B7E\u6D3E\u5458\u7B7E\u5B57\uFF0C\u65B9\u53EF\u5F00\u653E\u673A\u957F\u5171\u540C\u8D23\u4EFB\u7B7E\u5B57\u3002</div>` : canCaptSign ? `
+        ${isExpired ? `<div style="font-size:11px;color:var(--fail)">\u653E\u884C\u5355\u5DF2\u8D85\u671F\u4F5C\u5E9F\u3002</div>` : isNoGo ? `<div style="font-size:11px;color:var(--fail)">NO-GO \u653E\u884C\u5355\u7981\u6B62\u673A\u957F\u8054\u5408\u7B7E\u5B57\u3002</div>` : !dispSign ? `<div style="font-size:11px;color:var(--ink-3)">CCAR-121.663 \u987A\u5E8F\u9501\uFF1A\u987B\u5148\u5B8C\u6210\u98DE\u884C\u7B7E\u6D3E\u5458 Ed25519 \u7B7E\u5B57\uFF0C\u65B9\u53EF\u5F00\u653E\u673A\u957F\u8054\u5408\u7B7E\u5B57\u3002</div>` : canCaptSign ? `
               <div class="signoff-form" data-role="CAPTAIN">
                 <div class="signoff-inputs">
                   <input class="field-input" id="capt-name" placeholder="\u8D23\u4EFB\u673A\u957F\u59D3\u540D" value="CAPT. A. CHEN" />
                   <input class="field-input" id="capt-lic" placeholder="\u822A\u7EBF\u8FD0\u8F93\u6267\u7167\u53F7 (ATPL)" value="CAAC-ATPL-30119" />
                 </div>
                 <input class="field-input" id="capt-rem" placeholder="\u673A\u957F\u63A5\u53D7\u653E\u884C\u6279\u6CE8\uFF08\u53EF\u9009\uFF09" value="PIC CONCURS WITH JOINT DISPATCH RELEASE" />
-                <button type="button" class="btn btn-primary" id="btn-sign-capt">\u673A\u957F\u8054\u5408\u7B7E\u5B57\u786E\u8BA4</button>
+                <button type="button" class="btn btn-primary" id="btn-sign-capt">Ed25519 \u673A\u957F\u8054\u5408\u7B7E\u5B57\u786E\u8BA4</button>
               </div>
             ` : `<div style="font-size:11px;color:var(--ink-3)">\u5F53\u524D RBAC \u89D2\u8272 (${esc(role)}) \u65E0\u6743\u6267\u884C\u673A\u957F\u7B7E\u5B57\uFF08\u804C\u8D23\u5206\u79BB\uFF09\u3002</div>`}
       </div>
     `;
     const ofp = selected.ofp_release;
+    const overridableFails = (ofp.checks || []).filter(
+      (c) => c.status === "FAIL" && OVERRIDABLE_CHECKS.has(c.code)
+    );
+    const existingOverrides = selected.overrides || [];
+    const overrideSection = overridableFails.length > 0 && canChiefOverride || existingOverrides.length > 0 ? `
+        <div class="override-box">
+          <div class="insp-card-head" style="margin-bottom:6px">Chief Dispatcher Audited Override (Feed / Advisory Exceptions Only \u2014 Ed25519 Signed)</div>
+          ${existingOverrides.map(
+      (o) => `
+              <div class="strip-row">
+                <span><span class="tag-chip">${esc(o.check_code)}</span> ${esc(o.approver_name)} (${esc(o.license_no)})</span>
+                <span>${esc(o.justification)}</span>
+              </div>`
+    ).join("")}
+          ${overridableFails.length > 0 && canChiefOverride ? `
+                <div class="override-form">
+                  <select id="ovr-check" class="field-input" style="max-width:150px">
+                    ${overridableFails.map((c) => `<option value="${esc(c.code)}">${esc(c.code)}</option>`).join("")}
+                  </select>
+                  <input id="ovr-reason" class="field-input" placeholder="\u8F93\u5165\u4EBA\u5DE5\u6838\u5BF9\u539F\u59CB\u62A5\u6587\u540E\u7684\u8BE6\u7EC6\u8C41\u514D\u7406\u7531\uFF08\u81F3\u5C1110\u5B57\uFF09..." />
+                  <button type="button" class="btn btn-secondary" id="btn-submit-override">\u4E3B\u4EFB\u7B7E\u6D3E\u8C41\u514D</button>
+                </div>` : ""}
+        </div>
+      ` : "";
+    const navFixes = (ofp.navlog || []).filter((lg) => lg.phase !== "DEP").map((lg) => lg.fix);
+    const defaultFix = navFixes[Math.floor(navFixes.length / 2)] || ofp.dest_icao;
+    const midLeg = (ofp.navlog || []).find((lg) => lg.fix === defaultFix);
+    const defaultEfob = midLeg ? midLeg.efob_kg : Math.round(ofp.block_fuel_kg * 0.5);
+    const ffReports = selected.flight_following || [];
+    const ffRows = ffReports.map((r) => {
+      const cls = r.status_flag === "NOMINAL" ? "ok" : r.status_flag === "BURN_EXCEEDING_PLAN" ? "" : "danger";
+      return `
+        <tr>
+          <td>${esc(shortUtc(r.reported_at_utc))}</td>
+          <td><strong>${esc(r.fix_ident)}</strong></td>
+          <td>FL${r.actual_fl}</td>
+          <td>${r.actual_efob_kg} / ${r.planned_efob_kg} kg</td>
+          <td style="color:${r.fuel_delta_kg >= 0 ? "var(--go)" : "var(--warn)"}"><strong>${r.fuel_delta_kg >= 0 ? "+" : ""}${r.fuel_delta_kg} kg</strong></td>
+          <td><span class="tag-chip ${cls}">${esc(r.redispatch_decision)}</span></td>
+        </tr>`;
+    }).join("");
+    const ffPanel = `
+    <div class="ff-panel">
+      <div class="insp-card-head" style="margin-bottom:6px">In-Flight Monitoring \xB7 Flight Following &amp; Redispatch EFOB Tracker</div>
+      <div class="ff-form">
+        <select id="ff-fix" class="field-input" style="max-width:120px">
+          ${(navFixes.length ? navFixes : [ofp.dest_icao]).map((f) => `<option value="${esc(f)}" ${f === defaultFix ? "selected" : ""}>${esc(f)}</option>`).join("")}
+        </select>
+        <input id="ff-fl" class="field-input" type="number" style="max-width:95px" value="${ofp.effective_fl}" placeholder="FL" />
+        <input id="ff-efob" class="field-input" type="number" style="max-width:120px" value="${defaultEfob}" placeholder="\u5B9E\u9645 EFOB kg" />
+        <input id="ff-notes" class="field-input" placeholder="\u7A7A\u4E2D\u4F4D\u7F6E\u62A5\u544A / \u5907\u964D\u4FEE\u6B63\u5907\u6CE8 (\u53EF\u9009)" value="ACARS POS REPORT" />
+        <button type="button" class="btn btn-secondary" id="btn-submit-ff">\u4E0A\u62A5\u4F4D\u7F6E/\u6CB9\u91CF</button>
+      </div>
+      ${ffRows ? `<div class="table-scroll" style="margin-top:8px">
+              <table class="prov-table">
+                <thead><tr><th>UTC</th><th>FIX</th><th>ACT FL</th><th>ACT / PLAN EFOB</th><th>DELTA</th><th>DECISION</th></tr></thead>
+                <tbody>${ffRows}</tbody>
+              </table>
+            </div>` : `<div style="font-size:11px;color:var(--ink-3);margin-top:6px">\u6682\u65E0\u7A7A\u4E2D\u4F4D\u7F6E\u62A5\u544A\u3002\u8F93\u5165\u8FC7\u70B9\u9AD8\u5EA6\u4E0E\u5B9E\u6D4B\u5269\u6CB9\uFF08EFOB\uFF09\u5373\u53EF\u5B9E\u65F6\u5BF9\u6BD4\u8BA1\u5212\u8017\u6CB9\u5E76\u8BC4\u4F30\u4E8C\u6B21\u653E\u884C\u72B6\u6001\u3002</div>`}
+    </div>
+  `;
     body.innerHTML = `
     <div class="rel-split">
       <div class="rel-list-col">${listItems}</div>
       <div class="rel-detail-col">
         <div class="rel-detail-head">
           <div>
-            <div style="display:flex;align-items:center;gap:8px">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
               <strong style="font-size:14px">${esc(selected.flight_no)} \xB7 Version ${selected.version}</strong>
               <span class="verdict-chip ${esc(selected.decision)}">${esc(selected.decision)}</span>
-              ${signoffChip(selected.status)}
+              ${signoffChip(selected.status, selected.is_expired)}
+              ${selected.pki_all_verified === true ? `<span class="tag-chip ok pki-badge">Ed25519 PKI VERIFIED</span>` : ""}
             </div>
             <div style="font-family:var(--mono);font-size:10.5px;color:var(--ink-3);margin-top:3px">
-              ID: ${esc(selected.release_id)} \xB7 AUDIT #${esc(selected.audit_hash)} \xB7 CREATED ${esc(selected.created_at_utc)}
+              ID: ${esc(selected.release_id)} \xB7 AUDIT #${esc(selected.audit_hash)} \xB7 VALID UNTIL ${esc(shortUtc(selected.valid_until_utc))}
             </div>
           </div>
           <button type="button" class="btn btn-secondary" id="btn-replay-release">\u52A0\u8F7D\u5230\u753B\u5E03\u590D\u73B0</button>
@@ -1609,14 +2181,18 @@
           <div class="summary-box"><div class="kpi-k">ROUTE</div><div class="kpi-v">${esc(selected.dep_icao)} \u2192 ${esc(selected.dest_icao)}</div></div>
           <div class="summary-box"><div class="kpi-k">AIRCRAFT</div><div class="kpi-v">${esc(ofp.aircraft_code)}</div></div>
           <div class="summary-box"><div class="kpi-k">BLOCK / TRIP</div><div class="kpi-v">${ofp.block_fuel_kg} / ${ofp.trip_fuel_kg} kg</div></div>
-          <div class="summary-box"><div class="kpi-k">CRUISE / EET</div><div class="kpi-v">FL${ofp.effective_fl} \xB7 ${ofp.eet_min}m</div></div>
+          <div class="summary-box"><div class="kpi-k">CRUISE / EET</div><div class="kpi-v">${esc(ofp.flight_level_label || `FL${ofp.effective_fl}`)} \xB7 ${ofp.eet_min}m</div></div>
         </div>
 
-        <div class="insp-card-head" style="margin-top:4px">CCAR-121.663 Joint-Responsibility Dual Sign-Off Ledger</div>
+        ${overrideSection}
+
+        <div class="insp-card-head" style="margin-top:2px">CCAR-121.663 Non-Repudiable Ed25519 PKI Dual Sign-Off Ledger</div>
         <div class="signoff-grid">
           ${dispPanel}
           ${captPanel}
         </div>
+
+        ${ffPanel}
       </div>
     </div>
   `;
@@ -1633,6 +2209,20 @@
       await _cb2.onReplayWorkflow(selected.workflow);
       toast(`\u5DF2\u590D\u73B0\u5F52\u6863\u7248\u672C ${selected.flight_no} v${selected.version}`, "success");
     });
+    document.getElementById("btn-submit-override")?.addEventListener("click", async () => {
+      const code = document.getElementById("ovr-check")?.value;
+      const reason = document.getElementById("ovr-reason")?.value.trim();
+      try {
+        await overrideReleaseCheckApi(selected.release_id, {
+          check_code: code,
+          justification: reason
+        });
+        toast(`\u5DF2\u5BF9 ${code} \u7B7E\u53D1 Ed25519 \u4E3B\u4EFB\u7B7E\u6D3E\u7559\u75D5\u8C41\u514D`, "success");
+        await refreshReleasesModal();
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), "error", 4500);
+      }
+    });
     document.getElementById("btn-sign-disp")?.addEventListener("click", async () => {
       const name = document.getElementById("disp-name")?.value.trim();
       const lic = document.getElementById("disp-lic")?.value.trim();
@@ -1645,7 +2235,7 @@
           license_no: lic,
           remarks: rem
         });
-        toast("\u7B7E\u6D3E\u5458\u653E\u884C\u7B7E\u5B57\u5DF2\u5199\u5165\u52A0\u5BC6\u8D26\u672C", "success");
+        toast("\u7B7E\u6D3E\u5458 Ed25519 \u975E\u5BF9\u79F0\u7B7E\u5B57\u5DF2\u5199\u5165\u52A0\u5BC6\u8D26\u672C", "success");
         await refreshReleasesModal();
       } catch (err) {
         toast(err instanceof Error ? err.message : String(err), "error", 4500);
@@ -1663,7 +2253,25 @@
           license_no: lic,
           remarks: rem
         });
-        toast("\u673A\u957F\u5171\u540C\u8D23\u4EFB\u53CC\u7B7E\u5B8C\u6210 \u2014 \u72B6\u6001\u8DC3\u8FC1\u81F3 JOINT_RELEASED", "success", 3600);
+        toast("\u673A\u957F Ed25519 \u8054\u5408\u7B7E\u5B57\u5B8C\u6210 \u2014 \u72B6\u6001\u8DC3\u8FC1\u81F3 JOINT_RELEASED", "success", 3600);
+        await refreshReleasesModal();
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), "error", 4500);
+      }
+    });
+    document.getElementById("btn-submit-ff")?.addEventListener("click", async () => {
+      const fix = document.getElementById("ff-fix")?.value;
+      const fl = Number(document.getElementById("ff-fl")?.value || ofp.effective_fl);
+      const efob = Number(document.getElementById("ff-efob")?.value || defaultEfob);
+      const notes = document.getElementById("ff-notes")?.value.trim();
+      try {
+        await flightFollowingApi(selected.release_id, {
+          fix_ident: fix,
+          actual_fl: fl,
+          actual_efob_kg: efob,
+          notes
+        });
+        toast(`\u5DF2\u8BB0\u5F55\u7A7A\u4E2D\u4F4D\u7F6E\u62A5\u544A ${fix} (EFOB ${efob} kg)`, "success");
         await refreshReleasesModal();
       } catch (err) {
         toast(err instanceof Error ? err.message : String(err), "error", 4500);
@@ -1684,7 +2292,7 @@
     ).join("");
     getDom().releasesModalBody.innerHTML = `
     <div class="table-scroll">
-      <div class="insp-card-head">Persistent SQLite WAL Security &amp; Operational Audit Events</div>
+      <div class="insp-card-head">Persistent SQLite WAL Security, PKI &amp; Operational Audit Events</div>
       <table class="prov-table">
         <thead>
           <tr><th>TIMESTAMP</th><th>EVENT</th><th>ACTOR / ROLE</th><th>RESOURCE</th><th>SUMMARY</th></tr>
@@ -2041,10 +2649,10 @@
         renderInspector(scheduleAutoRun);
       });
     });
-    document.querySelectorAll(".ofp-tab").forEach((btn) => {
+    document.querySelectorAll(".ofp-tab[data-view]").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.ofpViewMode = btn.dataset.view || "structured";
-        document.querySelectorAll(".ofp-tab").forEach((b) => b.classList.toggle("is-active", b.dataset.view === state.ofpViewMode));
+        document.querySelectorAll(".ofp-tab[data-view]").forEach((b) => b.classList.toggle("is-active", b.dataset.view === state.ofpViewMode));
         const res = findOfpResult(state.activeOfpNodeId);
         if (res?.ui) renderOfpModalContent(res.ui);
       });

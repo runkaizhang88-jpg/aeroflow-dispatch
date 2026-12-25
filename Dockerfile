@@ -1,6 +1,6 @@
 # ==========================================================================
-# AeroFlow Dispatch v2.0 — Multi-Stage Production Container Image
-# Stage 1: Strict TypeScript type-check & bundle (Node 22 Alpine)
+# AeroFlow Dispatch v3.0 — Multi-Stage Production Container Image
+# Stage 1: Strict TypeScript check, Node unit tests & esbuild bundle
 # Stage 2: Non-root Python 3.12 ASGI Runtime (read-only rootfs safe)
 # ==========================================================================
 
@@ -10,6 +10,7 @@ COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY frontend/tsconfig.json ./
 COPY frontend/src ./src
+COPY frontend/tests ./tests
 RUN npm run check
 
 FROM python:3.12-slim AS runtime
@@ -17,6 +18,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     AEROFLOW_HOST=0.0.0.0 \
     AEROFLOW_PORT=8765 \
+    AEROFLOW_ALLOW_HOT_RELOAD=false \
     AEROFLOW_DATA_DIR=/var/lib/aeroflow
 
 WORKDIR /app
@@ -27,7 +29,7 @@ RUN addgroup --system --gid 10001 aeroflow \
     && mkdir -p /var/lib/aeroflow \
     && chown -R aeroflow:aeroflow /var/lib/aeroflow
 
-COPY pyproject.toml requirements.txt ./
+COPY pyproject.toml requirements.txt requirements.lock ./
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY aeroflow ./aeroflow

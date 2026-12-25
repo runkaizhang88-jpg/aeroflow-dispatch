@@ -1,5 +1,6 @@
 /* ==========================================================================
-   AeroFlow Dispatch Studio — OFP Drawer, Vertical Profile & Provenance Ledger
+   AeroFlow Dispatch Studio v3.0 — OFP Drawer, 2D Geo Map, Vertical Profile,
+   ICAO Doc 4444 FPL / AFTN / ACARS & Full-Chain Provenance Ledger
    ========================================================================== */
 
 import {
@@ -8,6 +9,7 @@ import {
   syncAirportsApi,
   syncNavaidsApi,
 } from "./api";
+import { mountInteractive2DChart } from "./geo_chart";
 import { buildVerticalProfileSvg } from "./instruments";
 import { esc, findOfpResult, getDom, shortUtc, state, toast } from "./state";
 import type { OFPReleaseUI, ProviderResilienceTelemetry } from "./types";
@@ -81,6 +83,16 @@ export function renderOfpModalContent(ofp: OFPReleaseUI): void {
     return;
   }
 
+  if (state.ofpViewMode === "geomap") {
+    renderGeoMapView(ofp);
+    return;
+  }
+
+  if (state.ofpViewMode === "fpl") {
+    renderIcaoFplView(ofp);
+    return;
+  }
+
   if (state.ofpViewMode === "provenance") {
     renderProvenanceView(ofp);
     return;
@@ -93,12 +105,14 @@ export function renderOfpModalContent(ofp: OFPReleaseUI): void {
       const ch = Math.floor(lg.cum_min / 60);
       const cm = lg.cum_min % 60;
       const moraFl = lg.mora_ft ? `${Math.round(lg.mora_ft / 100)}` : "-";
+      const mt = lg.mag_trk ?? lg.trk;
       return `
         <tr>
           <td><strong>${esc(lg.fix)}</strong></td>
           <td>${esc(lg.airway)}</td>
+          <td>${esc(lg.path_terminator || "TF")}</td>
           <td>FL${String(lg.fl).padStart(3, "0")}</td>
-          <td>${String(lg.trk).padStart(3, "0")}°</td>
+          <td>${String(lg.trk).padStart(3, "0")}/${String(mt).padStart(3, "0")}°</td>
           <td>${lg.wind_comp >= 0 ? "+" : ""}${lg.wind_comp}kt</td>
           <td>${lg.tas}</td>
           <td>${lg.gs}</td>
@@ -126,19 +140,23 @@ export function renderOfpModalContent(ofp: OFPReleaseUI): void {
     )
     .join("");
 
+  const flDisp = ofp.flight_level_label || `FL${ofp.effective_fl}`;
   const stepStr = ofp.step_climb?.step_climb_recommended
-    ? `FL${ofp.effective_fl}→FL${ofp.step_climb.step_fl}`
-    : `FL${ofp.effective_fl} / M${ofp.cruise_mach.toFixed(2)}`;
+    ? `${flDisp}→FL${ofp.step_climb.step_fl}`
+    : `${flDisp} / M${ofp.cruise_mach.toFixed(2)}`;
   const saveTotal =
     Number(ofp.step_climb?.est_fuel_saved_kg || 0) + Number(ofp.redispatch_saved_kg || 0);
+  const cc = ofp.coupled_convergence;
+  const ccText = cc ? `${cc.iterations} IT · Δ${cc.delta_tow_kg}kg` : "";
 
   dom.ofpModalBody.innerHTML = `
     <div class="meta-ribbon">
       <span>REF UTC: <strong>${esc(ofp.reference_utc || ofp.generated_utc || "-")}</strong></span>
       <span>ROUTE: <strong>${esc(ofp.airway_spec || "DCT")}</strong></span>
-      <span>FUEL ALTN: <strong>${esc(ofp.governing_altn_icao || ofp.altn_icao)}</strong></span>
-      ${ofp.takeoff_altn_icao ? `<span>TO-ALTN: <strong>${esc(ofp.takeoff_altn_icao)}</strong></span>` : ""}
-      <span>PBN/RVSM: <strong>${esc(ofp.pbn_spec || "RNAV1")} / ${ofp.rvsm_capable === false ? "NON-RVSM" : "RVSM"}</strong></span>
+      <span>AIRSPACE: <strong>${esc(ofp.airspace_system || "RVSM")}</strong></span>
+      <span>FEE: <strong>$${Number(ofp.overflight_fee_usd || 0).toFixed(0)}</strong></span>
+      <span>AIRAC: <strong>${esc(ofp.airac?.cycle || "2613")}</strong></span>
+      ${ccText ? `<span>COUPLED: <strong>${esc(ccText)}</strong></span>` : ""}
       <span>AUDIT: <strong>#${esc((ofp.audit_hash || state.telemetry?.audit_hash || "-").slice(0, 8))}</strong></span>
     </div>
     <div class="summary-strip">
@@ -146,15 +164,15 @@ export function renderOfpModalContent(ofp: OFPReleaseUI): void {
       <div class="summary-box"><div class="kpi-k">EET / DIST</div><div class="kpi-v">${String(eh).padStart(2, "0")}:${String(em).padStart(2, "0")} · ${Math.round(ofp.route_dist_nm)}NM</div></div>
       <div class="summary-box"><div class="kpi-k">BLOCK FUEL</div><div class="kpi-v">${ofp.block_fuel_kg} kg</div></div>
       <div class="summary-box"><div class="kpi-k">TRIP ${saveTotal > 0 ? `(OPT -${saveTotal}kg)` : "FUEL"}</div><div class="kpi-v">${ofp.trip_fuel_kg} kg</div></div>
-      <div class="summary-box"><div class="kpi-k">TOW CG / TRIM</div><div class="kpi-v">${ofp.tow_mac}% / ${ofp.stab_trim_units}U</div></div>
+      <div class="summary-box"><div class="kpi-k">TOW / MID CG</div><div class="kpi-v">${ofp.tow_mac}% / ${ofp.mid_cruise_mac ?? ofp.tow_mac}%</div></div>
       <div class="summary-box"><div class="kpi-k">UNDERLOAD</div><div class="kpi-v">${ofp.underload_kg >= 0 ? "+" : ""}${ofp.underload_kg} kg</div></div>
     </div>
     ${buildVerticalProfileSvg(ofp)}
     <div class="table-scroll">
-      <div class="insp-card-head">Navigation Log (ATS Airway NAVLOG, MORA &amp; EFOB)</div>
+      <div class="insp-card-head">Navigation Log (ARINC 424 Path Terminators · WMM-2025 TT/MT · MORA &amp; EFOB)</div>
       <table class="navlog-table">
         <thead>
-          <tr><th>FIX</th><th>AWY</th><th>FL</th><th>TRK</th><th>WIND</th><th>TAS</th><th>GS</th><th>MORA</th><th>DIST</th><th>REM</th><th>ETE</th><th>CUM</th><th>BURN</th><th>EFOB(kg)</th></tr>
+          <tr><th>FIX</th><th>AWY</th><th>PT</th><th>FL</th><th>TT/MT</th><th>WIND</th><th>TAS</th><th>GS</th><th>MORA</th><th>DIST</th><th>REM</th><th>ETE</th><th>CUM</th><th>BURN</th><th>EFOB</th></tr>
         </thead>
         <tbody>${navRows}</tbody>
       </table>
@@ -166,11 +184,83 @@ export function renderOfpModalContent(ofp: OFPReleaseUI): void {
   `;
 }
 
+function renderGeoMapView(ofp: OFPReleaseUI): void {
+  const dom = getDom();
+  dom.ofpModalBody.innerHTML = `<div id="geo-map-mount"></div>`;
+  const mount = document.getElementById("geo-map-mount");
+  if (mount) {
+    mountInteractive2DChart(mount, ofp);
+  }
+}
+
+function renderIcaoFplView(ofp: OFPReleaseUI): void {
+  const dom = getDom();
+  const items = ofp.fpl_items || {};
+  const itemRows = [
+    ["Item 7 · Aircraft ID", items.item7 || ofp.flight_no],
+    ["Item 8 · Flight Rules / Type", items.item8 || "IS"],
+    ["Item 9 · Type / Wake Cat", items.item9 || ofp.aircraft_code],
+    ["Item 10 · COM/NAV/SURV (RVSM/PBN)", items.item10 || "-"],
+    ["Item 13 · Departure & EOBT", items.item13 || ofp.dep_icao],
+    ["Item 15 · Speed / Level / Route", items.item15 || ofp.airway_spec || "DCT"],
+    ["Item 16 · Dest / EET / Alternates", items.item16 || ofp.dest_icao],
+    ["Item 18 · Other Info (PBN/DOF/EET)", items.item18 || "-"],
+    ["Item 19 · Endurance / POB / SAR", items.item19 || "-"],
+  ]
+    .map(
+      ([k, v]) => `<tr><td style="width:240px;color:var(--ink-2)"><strong>${esc(k)}</strong></td><td>${esc(v)}</td></tr>`
+    )
+    .join("");
+
+  dom.ofpModalBody.innerHTML = `
+    <div class="table-scroll">
+      <div class="insp-card-head">ICAO Doc 4444 Flight Plan Fields (Items 3–19 · Dynamic RVSM/PBN/Metric Level Mapping)</div>
+      <table class="prov-table">
+        <tbody>${itemRows}</tbody>
+      </table>
+    </div>
+    <div class="fpl-grid">
+      <div class="fpl-card">
+        <div class="fpl-card-head">
+          <strong>ICAO FPL (Doc 4444)</strong>
+          <button type="button" class="btn btn-secondary btn-copy-block" data-copy="fpl">复制 FPL</button>
+        </div>
+        <pre class="ofp-raw-pre fpl-pre">${esc(ofp.icao_fpl || "N/A")}</pre>
+      </div>
+      <div class="fpl-card">
+        <div class="fpl-card-head">
+          <strong>AFTN Filing Message</strong>
+          <button type="button" class="btn btn-secondary btn-copy-block" data-copy="aftn">复制 AFTN</button>
+        </div>
+        <pre class="ofp-raw-pre fpl-pre">${esc(ofp.aftn_message || "N/A")}</pre>
+      </div>
+      <div class="fpl-card">
+        <div class="fpl-card-head">
+          <strong>ACARS Cockpit Dispatch Uplink</strong>
+          <button type="button" class="btn btn-secondary btn-copy-block" data-copy="acars">复制 ACARS</button>
+        </div>
+        <pre class="ofp-raw-pre fpl-pre">${esc(ofp.acars_uplink || "N/A")}</pre>
+      </div>
+    </div>
+  `;
+
+  dom.ofpModalBody.querySelectorAll<HTMLButtonElement>(".btn-copy-block").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const k = btn.dataset.copy;
+      const txt = k === "fpl" ? ofp.icao_fpl : k === "aftn" ? ofp.aftn_message : ofp.acars_uplink;
+      if (txt) {
+        navigator.clipboard?.writeText(txt).then(() => toast(`已复制 ${k?.toUpperCase()} 报文`, "success"));
+      }
+    });
+  });
+}
+
 function renderProvenanceView(ofp: OFPReleaseUI): void {
   const dom = getDom();
   const ledger = ofp.provenance_ledger || state.provenanceLedger || [];
   const refUtc = ofp.reference_utc || state.referenceUtc || "-";
   const auditHash = ofp.audit_hash || state.telemetry?.audit_hash || "-";
+  const kernelSha = ofp.code_manifest?.kernel_sha256 || state.health?.kernel_sha256 || "-";
   const liveAllowed = state.health?.allow_live_fetch !== false;
 
   const rows = ledger
@@ -198,8 +288,8 @@ function renderProvenanceView(ofp: OFPReleaseUI): void {
       <div class="meta-ribbon" style="flex:1">
         <span>REF UTC: <strong>${esc(refUtc)}</strong></span>
         <span>AUDIT HASH: <strong>#${esc(auditHash)}</strong></span>
+        <span>KERNEL SHA: <strong>#${esc(String(kernelSha).slice(0, 10))}</strong></span>
         <span>MANIFEST: <strong>#${esc((ofp.manifest_hash || "-").slice(0, 8))}</strong></span>
-        <span>WIND SRC: <strong>${esc(ofp.wind_source || "-")}</strong></span>
       </div>
       <div style="display:flex;gap:6px">
         <button id="btn-sync-airports" type="button" class="btn btn-secondary" ${liveAllowed ? "" : "disabled"}>同步机场库</button>
@@ -207,7 +297,7 @@ function renderProvenanceView(ofp: OFPReleaseUI): void {
       </div>
     </div>
     <div class="table-scroll">
-      <div class="insp-card-head">Full-Chain External &amp; Dataset Provenance Ledger (Folded Into DAG Cache Signature)</div>
+      <div class="insp-card-head">Full-Chain External, Dataset &amp; Code-Hash Provenance Ledger</div>
       <table class="prov-table">
         <thead>
           <tr>
@@ -223,11 +313,10 @@ function renderProvenanceView(ofp: OFPReleaseUI): void {
       <div style="font-size:11px;color:var(--ink-3);padding:4px 0">加载熔断与限流遥测中...</div>
     </div>
     <div class="prov-attrib">
-      Data Attribution: METAR/TAF &amp; International SIGMETs from NOAA/NWS Aviation Weather Center (Public Domain); 8-Level 4D GFS pressure-level winds &amp; OAT via Open-Meteo.com (CC BY 4.0 — commercial/self-hosted endpoint configurable via AEROFLOW_OPEN_METEO_URL); Aerodrome, runway &amp; navaid geometry from OurAirports (Public Domain). Reference engineering data only — not certified for operational air navigation or legal dispatch release.
+      Data Attribution: METAR/TAF &amp; International SIGMETs from NOAA/NWS Aviation Weather Center (Public Domain); 9-Level 4D GFS pressure-level winds, shear &amp; tropopause via Open-Meteo.com (CC BY 4.0 — commercial/WAFS endpoint configurable via AEROFLOW_OPEN_METEO_URL); Aerodrome, runway &amp; navaid geometry from OurAirports (Public Domain) and ARINC 424 CIFP import. Reference engineering data only — not certified for operational air navigation or legal dispatch release.
     </div>
   `;
 
-  // Load live provider resilience telemetry asynchronously
   fetchResilienceStatus()
     .then((resp) => {
       const box = document.getElementById("resilience-box");

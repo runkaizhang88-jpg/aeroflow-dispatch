@@ -1,12 +1,13 @@
 {
   "name": "aeroflow-dispatch-frontend",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "private": true,
-  "description": "Strict TypeScript frontend workbench for AeroFlow Dispatch Studio",
+  "description": "Strict TypeScript frontend workbench for AeroFlow Dispatch Studio v3.0",
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "esbuild src/main.ts --bundle --format=iife --target=es2022 --sourcemap --outfile=../web/dist/app.js",
-    "check": "npm run typecheck && npm run build"
+    "test": "esbuild tests/dispatch_ui.test.ts --bundle --platform=node --format=esm --outfile=.test_bundle.mjs && node --test .test_bundle.mjs && rm -f .test_bundle.mjs",
+    "check": "npm run typecheck && npm run test && npm run build"
   },
   "devDependencies": {
     "esbuild": "^0.24.2",

@@ -149,3 +149,43 @@ export async function signoffReleaseApi(
 export async function listAuditEventsApi(limit = 80): Promise<{ events: AuditEventRecord[] }> {
   return apiRequest(`/api/audit/events?limit=${limit}`);
 }
+
+export async function overrideReleaseCheckApi(
+  releaseId: string,
+  payload: { check_code: string; justification: string; approver_name?: string; license_no?: string }
+): Promise<{ ok: boolean; release: PersistedReleaseFull }> {
+  return apiRequest(`/api/releases/${encodeURIComponent(releaseId)}/override`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function flightFollowingApi(
+  releaseId: string,
+  payload: { fix_ident: string; actual_fl: number; actual_efob_kg: number; eta_delta_min?: number; notes?: string }
+): Promise<{ ok: boolean; release: PersistedReleaseFull }> {
+  return apiRequest(`/api/releases/${encodeURIComponent(releaseId)}/flight-follow`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchReleaseFplApi(releaseId: string): Promise<{
+  ok: boolean;
+  icao_fpl: string;
+  aftn_message: string;
+  acars_uplink: string;
+  items: Record<string, string>;
+}> {
+  return apiRequest(`/api/releases/${encodeURIComponent(releaseId)}/fpl`);
+}
+
+export async function importArinc424Api(
+  rawText: string,
+  airacCycle = "2613"
+): Promise<{ ok: boolean; meta: Record<string, unknown> }> {
+  return apiRequest("/api/data/import/arinc424", {
+    method: "POST",
+    body: JSON.stringify({ raw_text: rawText, airac_cycle: airacCycle }),
+  });
+}

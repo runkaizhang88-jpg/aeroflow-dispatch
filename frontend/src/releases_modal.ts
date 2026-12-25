@@ -1,21 +1,27 @@
 /* ==========================================================================
-   AeroFlow Dispatch Studio — Versioned Releases & CCAR-121.663 Dual Sign-Off
+   AeroFlow Dispatch Studio v3.0 — Versioned Releases, Ed25519 PKI Dual Sign-Off,
+   Chief Dispatcher Audited Overrides & In-Flight Flight Following Monitor
    ========================================================================== */
 
 import {
+  flightFollowingApi,
   getReleaseApi,
   listAuditEventsApi,
   listReleasesApi,
+  overrideReleaseCheckApi,
   signoffReleaseApi,
 } from "./api";
 import { esc, getDom, shortUtc, state, toast } from "./state";
 import type {
   AuditEventRecord,
+  FlightFollowingReport,
   PersistedReleaseFull,
   PersistedReleaseSummary,
   SignoffRecord,
   WorkflowDefinition,
 } from "./types";
+
+const OVERRIDABLE_CHECKS = new Set(["DATA-VAL", "SIG-AIR", "NTM-ILS", "WX-DEST", "WX-ALTN", "WX-ADV"]);
 
 export interface ReleasesModalCallbacks {
   onReplayWorkflow: (wf: WorkflowDefinition) => Promise<void>;
@@ -63,7 +69,7 @@ export async function refreshReleasesModal(): Promise<void> {
       body.innerHTML = `
         <div class="insp-card" style="padding:20px;text-align:center;color:var(--ink-2)">
           <div style="font-weight:600;margin-bottom:6px">尚无已归档的 OFP 放行版本</div>
-          <div style="font-size:11.5px;color:var(--ink-3)">请在运行工作流后打开「OFP / 审计」并点击「归档放行单」，即可在此执行版本追溯与签派员/机长共同责任双签（CCAR-121.663）。</div>
+          <div style="font-size:11.5px;color:var(--ink-3)">请在运行工作流后打开「OFP / 航图」并点击「归档放行单」，即可在此执行 Ed25519 PKI 非对称双签（CCAR-121.663）、主任豁免与起飞后 Flight Following 监控。</div>
         </div>
       `;
       return;
@@ -78,7 +84,8 @@ export async function refreshReleasesModal(): Promise<void> {
   }
 }
 
-function signoffChip(status: string): string {
+function signoffChip(status: string, expired?: boolean): string {
+  if (expired && status !== "JOINT_RELEASED") return `<span class="tag-chip danger">EXPIRED</span>`;
   if (status === "JOINT_RELEASED") return `<span class="tag-chip ok">JOINT RELEASED</span>`;
   if (status === "DISPATCHER_SIGNED") return `<span class="tag-chip live">DISP SIGNED</span>`;
   return `<span class="tag-chip muted">DRAFT</span>`;
@@ -102,7 +109,7 @@ function renderReleasesSplitView(
           </div>
           <div class="rel-item-mid">
             <span>${esc(r.dep_icao)} → ${esc(r.dest_icao)}</span>
-            ${signoffChip(r.status)}
+            ${signoffChip(r.status, r.is_expired)}
           </div>
           <div class="rel-item-bot">
             <span>#${esc(r.audit_hash.slice(0, 8))}</span>
@@ -116,23 +123,33 @@ function renderReleasesSplitView(
   const dispSign = selected.signoffs.find((s) => s.role === "DISPATCHER") || null;
   const captSign = selected.signoffs.find((s) => s.role === "CAPTAIN") || null;
   const isNoGo = selected.decision === "NO-GO";
+  const isExpired = Boolean(selected.is_expired);
 
-  const canDispSign = !isNoGo && !dispSign && (role === "ADMIN" || role === "DISPATCHER");
-  const canCaptSign = !isNoGo && Boolean(dispSign) && !captSign && (role === "ADMIN" || role === "CAPTAIN");
+  const canDispSign =
+    !isNoGo && !isExpired && !dispSign && (role === "ADMIN" || role === "CHIEF_DISPATCHER" || role === "DISPATCHER");
+  const canCaptSign =
+    !isNoGo && !isExpired && Boolean(dispSign) && !captSign && (role === "ADMIN" || role === "CAPTAIN");
+  const canChiefOverride = role === "ADMIN" || role === "CHIEF_DISPATCHER";
 
-  const renderSignedCard = (title: string, rec: SignoffRecord) => `
-    <div class="signoff-card is-signed">
-      <div class="signoff-card-head">
-        <strong>${esc(title)}</strong>
-        <span class="tag-chip ok">SIGNED &amp; BOUND</span>
+  const renderSignedCard = (title: string, rec: SignoffRecord) => {
+    const pkiOk = rec.pki_verified === true;
+    const pkiBadge = pkiOk
+      ? `<span class="tag-chip ok pki-badge">Ed25519 PKI VERIFIED</span>`
+      : `<span class="tag-chip danger pki-badge">PKI UNVERIFIED</span>`;
+    return `
+      <div class="signoff-card is-signed">
+        <div class="signoff-card-head">
+          <strong>${esc(title)}</strong>
+          ${pkiBadge}
+        </div>
+        <div class="strip-row"><span>SIGNER</span><span>${esc(rec.signer_name)} (${esc(rec.license_no)})</span></div>
+        <div class="strip-row"><span>SIGNED UTC</span><span>${esc(rec.signed_at_utc)}</span></div>
+        <div class="strip-row"><span>PKI KEY FP</span><span class="mono-chip">ed25519:${esc(rec.key_fingerprint || "-")}</span></div>
+        <div class="strip-row"><span>TSA TOKEN</span><span title="${esc(rec.tsa_token_sha256 || "")}">tsa:${esc((rec.tsa_token_sha256 || rec.signature_sha256).slice(0, 14))}…</span></div>
+        ${rec.remarks ? `<div class="strip-row"><span>REMARKS</span><span>${esc(rec.remarks)}</span></div>` : ""}
       </div>
-      <div class="strip-row"><span>SIGNER</span><span>${esc(rec.signer_name)} (${esc(rec.license_no)})</span></div>
-      <div class="strip-row"><span>SIGNED UTC</span><span>${esc(rec.signed_at_utc)}</span></div>
-      <div class="strip-row"><span>AUDIT HASH</span><span>#${esc(selected.audit_hash.slice(0, 12))}</span></div>
-      <div class="strip-row"><span>SIGNATURE</span><span title="${esc(rec.signature_sha256)}">sha256:${esc(rec.signature_sha256.slice(0, 16))}…</span></div>
-      ${rec.remarks ? `<div class="strip-row"><span>REMARKS</span><span>${esc(rec.remarks)}</span></div>` : ""}
-    </div>
-  `;
+    `;
+  };
 
   const dispPanel = dispSign
     ? renderSignedCard("1. 飞行签派员签字 (DISPATCHER)", dispSign)
@@ -140,10 +157,12 @@ function renderReleasesSplitView(
       <div class="signoff-card">
         <div class="signoff-card-head">
           <strong>1. 飞行签派员签字 (DISPATCHER)</strong>
-          <span class="tag-chip ${isNoGo ? "danger" : "muted"}">${isNoGo ? "NO-GO BLOCKED" : "PENDING"}</span>
+          <span class="tag-chip ${isNoGo || isExpired ? "danger" : "muted"}">${isExpired ? "EXPIRED" : isNoGo ? "NO-GO BLOCKED" : "PENDING"}</span>
         </div>
         ${
-          isNoGo
+          isExpired
+            ? `<div style="font-size:11px;color:var(--fail)">延误超期自动作废（有效期截止 ${esc(selected.valid_until_utc)}），请重新执行并归档新版本。</div>`
+            : isNoGo
             ? `<div style="font-size:11px;color:var(--fail)">CCAR-121 强阻断：NO-GO 放行单不可执行签派签字。</div>`
             : canDispSign
             ? `
@@ -153,7 +172,7 @@ function renderReleasesSplitView(
                   <input class="field-input" id="disp-lic" placeholder="签派员执照号" value="${esc(state.principal?.license_no || "CAAC-FD-88201")}" />
                 </div>
                 <input class="field-input" id="disp-rem" placeholder="放行批注（可选）" value="CCAR-121 DISPATCH RELEASE VERIFIED" />
-                <button type="button" class="btn btn-primary" id="btn-sign-disp">签派员签字放行</button>
+                <button type="button" class="btn btn-primary" id="btn-sign-disp">Ed25519 签派员签字放行</button>
               </div>
             `
             : `<div style="font-size:11px;color:var(--ink-3)">当前 RBAC 角色 (${esc(role)}) 无权执行签派员签字。</div>`
@@ -167,13 +186,15 @@ function renderReleasesSplitView(
       <div class="signoff-card">
         <div class="signoff-card-head">
           <strong>2. 责任机长共同签字 (CAPTAIN / PIC)</strong>
-          <span class="tag-chip ${isNoGo ? "danger" : dispSign ? "live" : "muted"}">${isNoGo ? "NO-GO BLOCKED" : dispSign ? "AWAITING PIC" : "WAITING DISP"}</span>
+          <span class="tag-chip ${isNoGo || isExpired ? "danger" : dispSign ? "live" : "muted"}">${isExpired ? "EXPIRED" : isNoGo ? "NO-GO BLOCKED" : dispSign ? "AWAITING PIC" : "WAITING DISP"}</span>
         </div>
         ${
-          isNoGo
+          isExpired
+            ? `<div style="font-size:11px;color:var(--fail)">放行单已超期作废。</div>`
+            : isNoGo
             ? `<div style="font-size:11px;color:var(--fail)">NO-GO 放行单禁止机长联合签字。</div>`
             : !dispSign
-            ? `<div style="font-size:11px;color:var(--ink-3)">CCAR-121.663 顺序锁：须先完成飞行签派员签字，方可开放机长共同责任签字。</div>`
+            ? `<div style="font-size:11px;color:var(--ink-3)">CCAR-121.663 顺序锁：须先完成飞行签派员 Ed25519 签字，方可开放机长联合签字。</div>`
             : canCaptSign
             ? `
               <div class="signoff-form" data-role="CAPTAIN">
@@ -182,7 +203,7 @@ function renderReleasesSplitView(
                   <input class="field-input" id="capt-lic" placeholder="航线运输执照号 (ATPL)" value="CAAC-ATPL-30119" />
                 </div>
                 <input class="field-input" id="capt-rem" placeholder="机长接受放行批注（可选）" value="PIC CONCURS WITH JOINT DISPATCH RELEASE" />
-                <button type="button" class="btn btn-primary" id="btn-sign-capt">机长联合签字确认</button>
+                <button type="button" class="btn btn-primary" id="btn-sign-capt">Ed25519 机长联合签字确认</button>
               </div>
             `
             : `<div style="font-size:11px;color:var(--ink-3)">当前 RBAC 角色 (${esc(role)}) 无权执行机长签字（职责分离）。</div>`
@@ -191,19 +212,101 @@ function renderReleasesSplitView(
     `;
 
   const ofp = selected.ofp_release;
+  const overridableFails = (ofp.checks || []).filter(
+    (c) => c.status === "FAIL" && OVERRIDABLE_CHECKS.has(c.code)
+  );
+  const existingOverrides = selected.overrides || [];
+
+  const overrideSection =
+    (overridableFails.length > 0 && canChiefOverride) || existingOverrides.length > 0
+      ? `
+        <div class="override-box">
+          <div class="insp-card-head" style="margin-bottom:6px">Chief Dispatcher Audited Override (Feed / Advisory Exceptions Only — Ed25519 Signed)</div>
+          ${existingOverrides
+            .map(
+              (o) => `
+              <div class="strip-row">
+                <span><span class="tag-chip">${esc(o.check_code)}</span> ${esc(o.approver_name)} (${esc(o.license_no)})</span>
+                <span>${esc(o.justification)}</span>
+              </div>`
+            )
+            .join("")}
+          ${
+            overridableFails.length > 0 && canChiefOverride
+              ? `
+                <div class="override-form">
+                  <select id="ovr-check" class="field-input" style="max-width:150px">
+                    ${overridableFails.map((c) => `<option value="${esc(c.code)}">${esc(c.code)}</option>`).join("")}
+                  </select>
+                  <input id="ovr-reason" class="field-input" placeholder="输入人工核对原始报文后的详细豁免理由（至少10字）..." />
+                  <button type="button" class="btn btn-secondary" id="btn-submit-override">主任签派豁免</button>
+                </div>`
+              : ""
+          }
+        </div>
+      `
+      : "";
+
+  // Flight Following / In-Flight Position & EFOB Monitoring
+  const navFixes = (ofp.navlog || []).filter((lg) => lg.phase !== "DEP").map((lg) => lg.fix);
+  const defaultFix = navFixes[Math.floor(navFixes.length / 2)] || ofp.dest_icao;
+  const midLeg = (ofp.navlog || []).find((lg) => lg.fix === defaultFix);
+  const defaultEfob = midLeg ? midLeg.efob_kg : Math.round(ofp.block_fuel_kg * 0.5);
+  const ffReports: FlightFollowingReport[] = selected.flight_following || [];
+  const ffRows = ffReports
+    .map((r) => {
+      const cls = r.status_flag === "NOMINAL" ? "ok" : r.status_flag === "BURN_EXCEEDING_PLAN" ? "" : "danger";
+      return `
+        <tr>
+          <td>${esc(shortUtc(r.reported_at_utc))}</td>
+          <td><strong>${esc(r.fix_ident)}</strong></td>
+          <td>FL${r.actual_fl}</td>
+          <td>${r.actual_efob_kg} / ${r.planned_efob_kg} kg</td>
+          <td style="color:${r.fuel_delta_kg >= 0 ? "var(--go)" : "var(--warn)"}"><strong>${r.fuel_delta_kg >= 0 ? "+" : ""}${r.fuel_delta_kg} kg</strong></td>
+          <td><span class="tag-chip ${cls}">${esc(r.redispatch_decision)}</span></td>
+        </tr>`;
+    })
+    .join("");
+
+  const ffPanel = `
+    <div class="ff-panel">
+      <div class="insp-card-head" style="margin-bottom:6px">In-Flight Monitoring · Flight Following &amp; Redispatch EFOB Tracker</div>
+      <div class="ff-form">
+        <select id="ff-fix" class="field-input" style="max-width:120px">
+          ${(navFixes.length ? navFixes : [ofp.dest_icao]).map((f) => `<option value="${esc(f)}" ${f === defaultFix ? "selected" : ""}>${esc(f)}</option>`).join("")}
+        </select>
+        <input id="ff-fl" class="field-input" type="number" style="max-width:95px" value="${ofp.effective_fl}" placeholder="FL" />
+        <input id="ff-efob" class="field-input" type="number" style="max-width:120px" value="${defaultEfob}" placeholder="实际 EFOB kg" />
+        <input id="ff-notes" class="field-input" placeholder="空中位置报告 / 备降修正备注 (可选)" value="ACARS POS REPORT" />
+        <button type="button" class="btn btn-secondary" id="btn-submit-ff">上报位置/油量</button>
+      </div>
+      ${
+        ffRows
+          ? `<div class="table-scroll" style="margin-top:8px">
+              <table class="prov-table">
+                <thead><tr><th>UTC</th><th>FIX</th><th>ACT FL</th><th>ACT / PLAN EFOB</th><th>DELTA</th><th>DECISION</th></tr></thead>
+                <tbody>${ffRows}</tbody>
+              </table>
+            </div>`
+          : `<div style="font-size:11px;color:var(--ink-3);margin-top:6px">暂无空中位置报告。输入过点高度与实测剩油（EFOB）即可实时对比计划耗油并评估二次放行状态。</div>`
+      }
+    </div>
+  `;
+
   body.innerHTML = `
     <div class="rel-split">
       <div class="rel-list-col">${listItems}</div>
       <div class="rel-detail-col">
         <div class="rel-detail-head">
           <div>
-            <div style="display:flex;align-items:center;gap:8px">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
               <strong style="font-size:14px">${esc(selected.flight_no)} · Version ${selected.version}</strong>
               <span class="verdict-chip ${esc(selected.decision)}">${esc(selected.decision)}</span>
-              ${signoffChip(selected.status)}
+              ${signoffChip(selected.status, selected.is_expired)}
+              ${selected.pki_all_verified === true ? `<span class="tag-chip ok pki-badge">Ed25519 PKI VERIFIED</span>` : ""}
             </div>
             <div style="font-family:var(--mono);font-size:10.5px;color:var(--ink-3);margin-top:3px">
-              ID: ${esc(selected.release_id)} · AUDIT #${esc(selected.audit_hash)} · CREATED ${esc(selected.created_at_utc)}
+              ID: ${esc(selected.release_id)} · AUDIT #${esc(selected.audit_hash)} · VALID UNTIL ${esc(shortUtc(selected.valid_until_utc))}
             </div>
           </div>
           <button type="button" class="btn btn-secondary" id="btn-replay-release">加载到画布复现</button>
@@ -213,19 +316,22 @@ function renderReleasesSplitView(
           <div class="summary-box"><div class="kpi-k">ROUTE</div><div class="kpi-v">${esc(selected.dep_icao)} → ${esc(selected.dest_icao)}</div></div>
           <div class="summary-box"><div class="kpi-k">AIRCRAFT</div><div class="kpi-v">${esc(ofp.aircraft_code)}</div></div>
           <div class="summary-box"><div class="kpi-k">BLOCK / TRIP</div><div class="kpi-v">${ofp.block_fuel_kg} / ${ofp.trip_fuel_kg} kg</div></div>
-          <div class="summary-box"><div class="kpi-k">CRUISE / EET</div><div class="kpi-v">FL${ofp.effective_fl} · ${ofp.eet_min}m</div></div>
+          <div class="summary-box"><div class="kpi-k">CRUISE / EET</div><div class="kpi-v">${esc(ofp.flight_level_label || `FL${ofp.effective_fl}`)} · ${ofp.eet_min}m</div></div>
         </div>
 
-        <div class="insp-card-head" style="margin-top:4px">CCAR-121.663 Joint-Responsibility Dual Sign-Off Ledger</div>
+        ${overrideSection}
+
+        <div class="insp-card-head" style="margin-top:2px">CCAR-121.663 Non-Repudiable Ed25519 PKI Dual Sign-Off Ledger</div>
         <div class="signoff-grid">
           ${dispPanel}
           ${captPanel}
         </div>
+
+        ${ffPanel}
       </div>
     </div>
   `;
 
-  // Bind list selection
   body.querySelectorAll<HTMLButtonElement>(".rel-list-item").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const rid = btn.dataset.rid;
@@ -235,14 +341,27 @@ function renderReleasesSplitView(
     });
   });
 
-  // Replay archived workflow onto canvas
   document.getElementById("btn-replay-release")?.addEventListener("click", async () => {
     getDom().releasesBackdrop.hidden = true;
     await _cb.onReplayWorkflow(selected.workflow);
     toast(`已复现归档版本 ${selected.flight_no} v${selected.version}`, "success");
   });
 
-  // Dispatcher signoff
+  document.getElementById("btn-submit-override")?.addEventListener("click", async () => {
+    const code = (document.getElementById("ovr-check") as HTMLSelectElement)?.value;
+    const reason = (document.getElementById("ovr-reason") as HTMLInputElement)?.value.trim();
+    try {
+      await overrideReleaseCheckApi(selected.release_id, {
+        check_code: code,
+        justification: reason,
+      });
+      toast(`已对 ${code} 签发 Ed25519 主任签派留痕豁免`, "success");
+      await refreshReleasesModal();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error", 4500);
+    }
+  });
+
   document.getElementById("btn-sign-disp")?.addEventListener("click", async () => {
     const name = (document.getElementById("disp-name") as HTMLInputElement)?.value.trim();
     const lic = (document.getElementById("disp-lic") as HTMLInputElement)?.value.trim();
@@ -255,14 +374,13 @@ function renderReleasesSplitView(
         license_no: lic,
         remarks: rem,
       });
-      toast("签派员放行签字已写入加密账本", "success");
+      toast("签派员 Ed25519 非对称签字已写入加密账本", "success");
       await refreshReleasesModal();
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), "error", 4500);
     }
   });
 
-  // Captain co-signoff
   document.getElementById("btn-sign-capt")?.addEventListener("click", async () => {
     const name = (document.getElementById("capt-name") as HTMLInputElement)?.value.trim();
     const lic = (document.getElementById("capt-lic") as HTMLInputElement)?.value.trim();
@@ -275,7 +393,26 @@ function renderReleasesSplitView(
         license_no: lic,
         remarks: rem,
       });
-      toast("机长共同责任双签完成 — 状态跃迁至 JOINT_RELEASED", "success", 3600);
+      toast("机长 Ed25519 联合签字完成 — 状态跃迁至 JOINT_RELEASED", "success", 3600);
+      await refreshReleasesModal();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error", 4500);
+    }
+  });
+
+  document.getElementById("btn-submit-ff")?.addEventListener("click", async () => {
+    const fix = (document.getElementById("ff-fix") as HTMLSelectElement)?.value;
+    const fl = Number((document.getElementById("ff-fl") as HTMLInputElement)?.value || ofp.effective_fl);
+    const efob = Number((document.getElementById("ff-efob") as HTMLInputElement)?.value || defaultEfob);
+    const notes = (document.getElementById("ff-notes") as HTMLInputElement)?.value.trim();
+    try {
+      await flightFollowingApi(selected.release_id, {
+        fix_ident: fix,
+        actual_fl: fl,
+        actual_efob_kg: efob,
+        notes,
+      });
+      toast(`已记录空中位置报告 ${fix} (EFOB ${efob} kg)`, "success");
       await refreshReleasesModal();
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), "error", 4500);
@@ -299,7 +436,7 @@ function renderAuditLogView(events: AuditEventRecord[]): void {
     .join("");
   getDom().releasesModalBody.innerHTML = `
     <div class="table-scroll">
-      <div class="insp-card-head">Persistent SQLite WAL Security &amp; Operational Audit Events</div>
+      <div class="insp-card-head">Persistent SQLite WAL Security, PKI &amp; Operational Audit Events</div>
       <table class="prov-table">
         <thead>
           <tr><th>TIMESTAMP</th><th>EVENT</th><th>ACTOR / ROLE</th><th>RESOURCE</th><th>SUMMARY</th></tr>

@@ -41,7 +41,7 @@ class TestDAGAndSafetyInvariants(unittest.TestCase):
         self.assertEqual(res["telemetry"]["executed_count"], 12)
         self.assertEqual(res["telemetry"]["cached_count"], 0)
         self.assertEqual(res["results"]["gate"]["ui"]["decision"], "GO")
-        self.assertEqual(len(res["results"]["gate"]["ui"]["checks"]), 14)
+        self.assertEqual(len(res["results"]["gate"]["ui"]["checks"]), 16)
         self.assertGreaterEqual(len(res["results"]["ofp"]["ui"]["navlog"]), 7)
         self.assertGreaterEqual(len(res["provenance_ledger"]), 5)
 

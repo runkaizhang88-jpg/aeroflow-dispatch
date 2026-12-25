@@ -84,10 +84,12 @@ export function renderInstrument(
     const prov = (ui.provenance as Record<string, unknown>) || {};
     const isLive = prov.mode === "LIVE" || prov.mode === "CACHED_LIVE";
     const sigCnt = Number(ui.sigmet_count || 0);
+    const catRisk = String(ui.cat_risk || "LOW");
+    const tropFl = Number(ui.avg_tropopause_fl || 380);
     const header = `
       <div class="wx-source-bar">
-        <span>${isLive ? "LIVE · 4D GFS 8-LVL" : "MANUAL PROFILE"}</span>
-        <span class="tag-chip ${isLive ? "live" : "muted"}">FL${esc(ui.cruise_fl)} · ${sigCnt} SIG</span>
+        <span>${isLive ? "LIVE · 4D GFS 9-LVL" : "MANUAL PROFILE"} · TROP FL${tropFl}</span>
+        <span class="tag-chip ${catRisk === "HIGH" ? "danger" : isLive ? "live" : "muted"}">CAT ${esc(catRisk)} · ${sigCnt} SIG</span>
       </div>
     `;
     const samples = (ui.samples as Array<Record<string, unknown>>) || [];
@@ -127,30 +129,33 @@ export function renderInstrument(
 
   if (widget === "rwy_perf_panel") {
     const p = ui as unknown as RunwayPerfUI;
-    const isDepContam = p.dep_surface === "COMPACTED_SNOW" || p.dep_surface === "STANDING_WATER";
-    const isDestContam = p.dest_surface === "COMPACTED_SNOW" || p.dest_surface === "STANDING_WATER";
-    const depSurfCls = isDepContam ? "danger" : p.dep_surface === "WET" ? "" : "ok";
-    const destSurfCls = isDestContam ? "danger" : p.dest_surface === "WET" ? "" : "ok";
+    const depRwycc = p.dep_rwycc ?? (p.dep_surface === "DRY" ? 6 : 5);
+    const destRwycc = p.dest_rwycc ?? (p.dest_surface === "DRY" ? 6 : 5);
+    const depSurfCls = depRwycc <= 2 ? "danger" : depRwycc <= 5 ? "" : "ok";
+    const destSurfCls = destRwycc <= 2 ? "danger" : destRwycc <= 5 ? "" : "ok";
+    const flapLbl = (p.selected_flap || "FLAP_5").replace("FLAP_", "FLAP ");
+    const flxLbl = p.flex_temp_c !== undefined && p.flex_temp_c !== null ? `FLX ${p.flex_temp_c}°C` : "TOGA";
+    const vStr = p.v1_kt ? `V1 ${p.v1_kt} · VR ${p.vr_kt} · V2 ${p.v2_kt} kt` : `2SEG ${p.est_2seg_grad_pct}%`;
     el.innerHTML = `
       <div class="rwy-perf-grid">
         <div class="strip-row">
-          <span><span class="strip-icao">${esc(p.dep_icao)}</span> DEP</span>
-          <span>TORA ${p.dep_tora_m}m · REQ ${p.req_toda_m}m · DA ${p.dep_density_alt_ft}ft</span>
-          <span class="tag-chip ${depSurfCls}">${esc(p.dep_surface)}</span>
+          <span><span class="strip-icao">${esc(p.dep_icao)}</span> TORA ${p.dep_tora_m}m</span>
+          <span>${esc(flapLbl)} · ${esc(flxLbl)}</span>
+          <span class="tag-chip ${depSurfCls}">RWYCC ${depRwycc}</span>
+        </div>
+        <div class="strip-row">
+          <span>V-SPEEDS</span>
+          <span>${esc(vStr)}</span>
+          <span class="tag-chip ${p.rwycc_prohibited ? "danger" : "ok"}">${p.rwycc_prohibited ? "PROHIBITED" : esc(p.to_limiting_factor)}</span>
         </div>
         <div class="strip-row">
           <span>TO LIMITS</span>
-          <span>FLL ${p.fll_mtow_kg} · 2SEG ${p.climb_2seg_mtow_kg} · OBS ${p.obstacle_mtow_kg}</span>
+          <span>FLL ${p.fll_mtow_kg} · 2SEG ${p.climb_2seg_mtow_kg}${p.vmbe_mtow_kg ? ` · VMBE ${p.vmbe_mtow_kg}` : ""}</span>
         </div>
         <div class="strip-row">
-          <span><span class="strip-icao">${esc(p.dest_icao)}</span> DEST</span>
-          <span>LDA ${p.dest_lda_m}m · REQ ${p.req_lda_m}m</span>
-          <span class="tag-chip ${destSurfCls}">${esc(p.dest_surface)}</span>
-        </div>
-        <div class="strip-row">
-          <span>2ND-SEG OEI</span>
-          <span>${p.est_2seg_grad_pct}% (min 2.4%)</span>
-          <span class="tag-chip ${p.est_2seg_grad_pct >= 2.4 ? "ok" : "danger"}">${esc(p.to_limiting_factor)}</span>
+          <span><span class="strip-icao">${esc(p.dest_icao)}</span> LDA ${p.dest_lda_m}m</span>
+          <span>REQ ${p.req_lda_m}m · DA ${p.dep_density_alt_ft}ft</span>
+          <span class="tag-chip ${destSurfCls}">RWYCC ${destRwycc}</span>
         </div>
       </div>
     `;
@@ -174,10 +179,13 @@ export function renderInstrument(
       .join("");
     const stepSave = Number(ui.step_climb_saving_kg || 0);
     const redispSave = Number(ui.redispatch_saved_kg || 0);
-    const optBadges = (stepSave > 0 || redispSave > 0)
+    const tnk = ui.tankering as { recommended?: boolean; net_savings_usd?: number } | undefined;
+    const tnkSave = tnk?.recommended ? Math.round(Number(tnk.net_savings_usd || 0)) : 0;
+    const optBadges = (stepSave > 0 || redispSave > 0 || tnkSave > 0)
       ? `<div class="tag-row" style="margin-top:6px">
           ${stepSave > 0 ? `<span class="tag-chip ok">STEP -${stepSave}kg</span>` : ""}
           ${redispSave > 0 ? `<span class="tag-chip live">REDISP -${redispSave}kg</span>` : ""}
+          ${tnkSave > 0 ? `<span class="tag-chip ok">TANKER +$${tnkSave}</span>` : ""}
         </div>`
       : "";
     el.innerHTML = `<div class="fuel-bar">${segs}</div><div class="fuel-ledger">${cells}</div>${optBadges}`;
@@ -211,7 +219,7 @@ export function renderInstrument(
         <span>${esc(ui.flight_no)} · ${esc(ui.dep_icao)}-${esc(ui.dest_icao)}</span>
         <span>${esc(decision)}</span>
       </div>
-      <button type="button" class="ofp-card-btn">打开 OFP · 纵剖面 &amp; 审计</button>
+      <button type="button" class="ofp-card-btn">打开 OFP · 2D 航图 &amp; FPL</button>
     `;
     el.querySelector(".ofp-card-btn")?.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -385,15 +393,22 @@ function buildCgSvg(ui: Record<string, unknown>): string {
       let tx = cx;
       let ty = cy + 12;
       let anc = "middle";
-      if (i === 1) ty = cy - 8;
-      else if (i === 2) {
-        tx = cx + 8;
+      if (p.label === "TOW") {
+        ty = cy - 7;
+      } else if (p.label === "MID") {
+        tx = cx - 7;
+        ty = cy + 3;
+        anc = "end";
+      } else if (p.label === "LW") {
+        tx = cx + 7;
         ty = cy + 3;
         anc = "start";
+      } else if (i === 1) {
+        ty = cy - 7;
       }
       return `
-        <circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="4.2" fill="${fill}" stroke="#090c11" stroke-width="1.4" />
-        <text x="${tx.toFixed(1)}" y="${ty.toFixed(1)}" fill="${fill}" font-size="9" font-weight="700" font-family="JetBrains Mono" text-anchor="${anc}">${esc(p.label)} ${p.mac}%</text>
+        <circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${p.label === "MID" ? 3.2 : 4.2}" fill="${fill}" stroke="#090c11" stroke-width="1.3" />
+        <text x="${tx.toFixed(1)}" y="${ty.toFixed(1)}" fill="${fill}" font-size="${p.label === "MID" ? 8 : 8.8}" font-weight="700" font-family="JetBrains Mono" text-anchor="${anc}">${esc(p.label)} ${p.mac}%</text>
       `;
     })
     .join("");

@@ -1,0 +1,239 @@
+/* ==========================================================================
+   AeroFlow Dispatch Studio v3.0 — Automated Frontend Unit Test Suite (node:test)
+   Covers antimeridian-safe 2D geo projection, WMO wind barbs, geodesic ETOPS
+   rings, interactive 2D SVG map rendering, vertical profile SVG, and XSS safety.
+   ========================================================================== */
+
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  buildGeodesicCirclePoints,
+  buildWindBarbPath,
+  projectGeoBounds,
+  renderInteractive2DChartSvg,
+} from "../src/geo_chart";
+import { buildVerticalProfileSvg } from "../src/instruments";
+import { esc, shortUtc } from "../src/state";
+import type { OFPReleaseUI } from "../src/types";
+
+function sampleOfp(transPacific = false): OFPReleaseUI {
+  if (transPacific) {
+    return {
+      flight_no: "AFL898",
+      generated_utc: "2026-12-24T17:30:00Z",
+      decision: "GO",
+      verdict: "APPROVED · GO (ALL CLEAR)",
+      dep_icao: "ZBAA",
+      dest_icao: "KLAX",
+      altn_icao: "KONT",
+      dep: { icao: "ZBAA", lat: 40.0773, lon: 116.5967 },
+      dest: { icao: "KLAX", lat: 33.9425, lon: -118.408 },
+      altn: { icao: "KONT", lat: 34.056, lon: -117.601 },
+      aircraft_code: "B787-9",
+      registration: "B-7891",
+      manifest_hash: "abcdef1234567890",
+      wind_source: "manual",
+      airway_spec: "A326 A593 R220 NOPAC J501 Q1",
+      airspace_system: "CAAC_METRIC_RVSM",
+      flight_level_label: "S1070 (FL351)",
+      overflight_fee_usd: 11420,
+      firs_crossed: ["ZBPE", "RKRR", "RJJJ", "UHPP", "PAZA", "KZLA"],
+      cost_index: 50,
+      cruise_mach: 0.85,
+      effective_fl: 351,
+      step_climb: {
+        step_climb_recommended: true,
+        initial_fl: 351,
+        step_fl: 371,
+        step_at_frac: 0.55,
+        est_fuel_saved_kg: 1850,
+        summary: "Step FL351->FL371",
+      },
+      etp: {
+        etp_pair: "RJTT / PANC",
+        etp_dist_from_dep_nm: 3100,
+        etp_divert_dist_nm: 980,
+        etp_frac: 0.51,
+        etp_lat: 54.0,
+        etp_lon: 175.0,
+        oei_tas_kt: 410,
+        oei_gs_back_kt: 390,
+        oei_gs_fwd_kt: 430,
+        etp_divert_min: 145,
+        oei_driftdown_ceiling_ft: 24000,
+        max_enroute_mora_ft: 12000,
+        required_clearance_ft: 14000,
+        driftdown_terrain_ok: true,
+        etops_rule_min: 180,
+        etops_required: true,
+        etops_within_rule: true,
+        cfs_fuel_required_kg: 15200,
+        cfs_governing_scenario: "OEI_DEPRESS_FL100_KG",
+      },
+      restricted_for_map: [
+        {
+          id: "ZBP-01",
+          polygon: [
+            { lat: 37.8, lon: 115.2 },
+            { lat: 37.8, lon: 116.1 },
+            { lat: 36.8, lon: 116.1 },
+            { lat: 36.8, lon: 115.2 },
+          ],
+        },
+      ],
+      sigmets_for_map: [
+        {
+          id: "SIG-01",
+          hazard: "TURB",
+          polygon: [
+            { lat: 52.0, lon: 162.0 },
+            { lat: 52.0, lon: 168.0 },
+            { lat: 49.0, lon: 168.0 },
+            { lat: 49.0, lon: 162.0 },
+          ],
+        },
+      ],
+      eet_min: 720,
+      route_dist_nm: 6074.5,
+      block_fuel_kg: 74000,
+      trip_fuel_kg: 63000,
+      underload_kg: 12000,
+      tow_mac: 24.1,
+      mid_cruise_mac: 23.4,
+      stab_trim_units: 5.2,
+      active_mels: [],
+      checks: [],
+      navlog: [
+        { fix: "ZBAA", phase: "DEP", airway: "SID", fl: 1, trk: 65, mag_trk: 72, tas: 0, gs: 0, wind_comp: 0, mora_ft: 7800, leg_nm: 0, cum_nm: 0, rem_nm: 6074.5, leg_min: 0, cum_min: 0, leg_burn_kg: 0, efob_kg: 73500, lat: 40.0773, lon: 116.5967 },
+        { fix: "NOPAC1", phase: "CRZ", airway: "NOPAC", fl: 351, trk: 55, mag_trk: 62, tas: 485, gs: 545, wind_comp: 60, mora_ft: 7000, leg_nm: 2100, cum_nm: 2100, rem_nm: 3974.5, leg_min: 230, cum_min: 230, leg_burn_kg: 22000, efob_kg: 51500, lat: 51.0, lon: 164.0 },
+        { fix: "NOPAC2", phase: "CRZ", airway: "NOPAC", fl: 371, trk: 78, mag_trk: 70, tas: 485, gs: 530, wind_comp: 45, mora_ft: 8500, leg_nm: 1100, cum_nm: 3200, rem_nm: 2874.5, leg_min: 125, cum_min: 355, leg_burn_kg: 11500, efob_kg: 40000, lat: 57.0, lon: -175.0 },
+        { fix: "KLAX", phase: "DEST", airway: "IRNMN2", fl: 1, trk: 138, mag_trk: 126, tas: 390, gs: 410, wind_comp: 20, mora_ft: 10500, leg_nm: 2874.5, cum_nm: 6074.5, rem_nm: 0, leg_min: 365, cum_min: 720, leg_burn_kg: 29500, efob_kg: 10500, lat: 33.9425, lon: -118.408 },
+      ],
+      ofp_text: "OFP TEST",
+    };
+  }
+  return {
+    flight_no: "AFL101",
+    generated_utc: "2026-12-24T17:30:00Z",
+    decision: "GO",
+    verdict: "APPROVED · GO",
+    dep_icao: "ZBAA",
+    dest_icao: "ZSSS",
+    altn_icao: "ZSHC",
+    dep: { icao: "ZBAA", lat: 40.0773, lon: 116.5967 },
+    dest: { icao: "ZSSS", lat: 31.1981, lon: 121.3343 },
+    altn: { icao: "ZSHC", lat: 30.2361, lon: 120.4289 },
+    aircraft_code: "B737-800",
+    registration: "B-5421",
+    manifest_hash: "1122334455667788",
+    wind_source: "manual",
+    cost_index: 35,
+    cruise_mach: 0.78,
+    effective_fl: 351,
+    eet_min: 92,
+    route_dist_nm: 586.2,
+    block_fuel_kg: 6200,
+    trip_fuel_kg: 4100,
+    underload_kg: 5200,
+    tow_mac: 21.5,
+    stab_trim_units: 5.5,
+    active_mels: [],
+    checks: [],
+    navlog: [
+      { fix: "ZBAA", phase: "DEP", airway: "LADIX1D", fl: 1, trk: 158, tas: 0, gs: 0, wind_comp: 0, mora_ft: 7800, leg_nm: 0, cum_nm: 0, rem_nm: 586.2, leg_min: 0, cum_min: 0, leg_burn_kg: 0, efob_kg: 6000, lat: 40.0773, lon: 116.5967 },
+      { fix: "OBLIK", phase: "CRZ", airway: "A461", fl: 351, trk: 158, tas: 450, gs: 435, wind_comp: -15, mora_ft: 4600, leg_nm: 290, cum_nm: 290, rem_nm: 296.2, leg_min: 45, cum_min: 45, leg_burn_kg: 2100, efob_kg: 3900, lat: 37.38, lon: 117.89 },
+      { fix: "ZSSS", phase: "DEST", airway: "XUTGU1A", fl: 0, trk: 158, tas: 360, gs: 350, wind_comp: -10, mora_ft: 3500, leg_nm: 296.2, cum_nm: 586.2, rem_nm: 0, leg_min: 47, cum_min: 92, leg_burn_kg: 2000, efob_kg: 1900, lat: 31.1981, lon: 121.3343 },
+    ],
+    ofp_text: "OFP TEST",
+  };
+}
+
+test("projectGeoBounds unwraps trans-Pacific antimeridian routes monotonically west-to-east", () => {
+  const pts = [
+    { lat: 40.08, lon: 116.6 }, // ZBAA
+    { lat: 51.0, lon: 164.0 },  // NOPAC1
+    { lat: 57.0, lon: -175.0 }, // NOPAC2 (+185 unwrapped)
+    { lat: 33.94, lon: -118.41 }, // KLAX (+241.59 unwrapped)
+  ];
+  const proj = projectGeoBounds(pts, 900, 380);
+  assert.equal(proj.crossesDateLine, true);
+  const xs = pts.map((p) => proj.project(p.lat, p.lon).x);
+  assert.ok(xs[0] < xs[1] && xs[1] < xs[2] && xs[2] < xs[3], `Expected monotonic X across 180 deg: ${xs}`);
+});
+
+test("projectGeoBounds preserves northern-latitude-above-southern-latitude orientation", () => {
+  const proj = projectGeoBounds([
+    { lat: 40.08, lon: 116.6 },
+    { lat: 31.2, lon: 121.33 },
+  ]);
+  assert.equal(proj.crossesDateLine, false);
+  const pNorth = proj.project(40.08, 116.6);
+  const pSouth = proj.project(31.2, 121.33);
+  assert.ok(pNorth.y < pSouth.y, "Higher latitude must map to smaller SVG Y");
+});
+
+test("buildWindBarbPath encodes calm, 15kt full+half barb, and 65kt pennant+barb accurately", () => {
+  assert.equal(buildWindBarbPath(100, 100, 2, 270), "");
+  const d15 = buildWindBarbPath(100, 100, 15, 270);
+  assert.ok(d15.startsWith("M 100.0 100.0 L "), "Staff starts at waypoint center");
+  // Staff + 10kt barb + 5kt half barb => 3 'M ' subpaths
+  assert.equal((d15.match(/M /g) || []).length, 3);
+
+  const d65 = buildWindBarbPath(100, 100, 65, 90);
+  assert.ok(d65.includes("Z"), "50kt+ wind barb must contain closed pennant triangle (Z)");
+  // Staff + 50kt pennant + 10kt full + 5kt half => 4 subpaths
+  assert.equal((d65.match(/M /g) || []).length, 4);
+});
+
+test("buildGeodesicCirclePoints produces closed ring with valid geographic coordinates", () => {
+  const ring = buildGeodesicCirclePoints(40.0, 178.0, 400, 36);
+  assert.equal(ring.length, 37);
+  for (const pt of ring) {
+    assert.ok(pt.lat >= -90 && pt.lat <= 90);
+    assert.ok(pt.lon >= -180 && pt.lon <= 180);
+  }
+  assert.ok(Math.abs(ring[0].lat - ring[ring.length - 1].lat) < 0.01);
+});
+
+test("renderInteractive2DChartSvg renders all layers and respects layer toggles", () => {
+  const ofp = sampleOfp(true);
+  const fullSvg = renderInteractive2DChartSvg(ofp, {
+    graticule: true,
+    etopsRings: true,
+    hazards: true,
+    windBarbs: true,
+    labels: true,
+  });
+  assert.ok(fullSvg.includes('class="geo-layer-graticule"'));
+  assert.ok(fullSvg.includes('class="geo-layer-rings"'));
+  assert.ok(fullSvg.includes('class="geo-layer-hazards"'));
+  assert.ok(fullSvg.includes("SIGMET TURB"));
+  assert.ok(fullSvg.includes("ETP 145m"));
+  assert.ok(fullSvg.includes("NOPAC1"));
+
+  const strippedSvg = renderInteractive2DChartSvg(ofp, {
+    graticule: false,
+    etopsRings: false,
+    hazards: false,
+    windBarbs: false,
+    labels: false,
+  });
+  assert.ok(!strippedSvg.includes('class="geo-layer-graticule"'));
+  assert.ok(!strippedSvg.includes('class="geo-layer-rings"'));
+  assert.ok(!strippedSvg.includes('class="geo-layer-hazards"'));
+});
+
+test("buildVerticalProfileSvg renders step-climb, ETP marker, MORA floor and OEI drift-down", () => {
+  const svg = buildVerticalProfileSvg(sampleOfp(true));
+  assert.ok(svg.includes("STEP FL371 (-1850kg)"));
+  assert.ok(svg.includes("ETP 145m"));
+  assert.ok(svg.includes("OEI DRIFT-DOWN CEILING FL240 (CLEAR)"));
+  assert.ok(svg.includes("ZBAA") && svg.includes("KLAX"));
+});
+
+test("esc prevents HTML/XSS injection and shortUtc formats ISO timestamps", () => {
+  assert.equal(esc('<script>alert("x&y")</script>'), "&lt;script&gt;alert(&quot;x&amp;y&quot;)&lt;/script&gt;");
+  assert.equal(shortUtc("2026-12-24T17:30:00Z"), "12-24T17:30Z");
+  assert.equal(shortUtc(null), "-");
+});

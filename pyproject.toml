@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aeroflow-dispatch"
-version = "2.0.0"
-description = "Modular DAG flight dispatch and operational flight planning system (CCAR-121 / ICAO Annex 6)"
+version = "3.0.0"
+description = "Enterprise modular DAG flight dispatch and operational flight planning system (CCAR-121 / ICAO Annex 6)"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
@@ -13,6 +13,7 @@ dependencies = [
     "fastapi>=0.110.0,<1.0.0",
     "uvicorn[standard]>=0.27.0,<1.0.0",
     "pydantic>=2.6.0,<3.0.0",
+    "cryptography>=42.0.0,<55.0.0",
 ]
 
 [project.scripts]

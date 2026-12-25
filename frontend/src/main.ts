@@ -427,11 +427,12 @@ function bindEvents(): void {
   });
 
   // OFP modal controls
-  document.querySelectorAll<HTMLElement>(".ofp-tab").forEach((btn) => {
+  document.querySelectorAll<HTMLElement>(".ofp-tab[data-view]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.ofpViewMode = (btn.dataset.view as "structured" | "provenance" | "raw") || "structured";
+      state.ofpViewMode =
+        (btn.dataset.view as "structured" | "geomap" | "fpl" | "provenance" | "raw") || "structured";
       document
-        .querySelectorAll<HTMLElement>(".ofp-tab")
+        .querySelectorAll<HTMLElement>(".ofp-tab[data-view]")
         .forEach((b) => b.classList.toggle("is-active", b.dataset.view === state.ofpViewMode));
       const res = findOfpResult(state.activeOfpNodeId);
       if (res?.ui) renderOfpModalContent(res.ui as unknown as OFPReleaseUI);

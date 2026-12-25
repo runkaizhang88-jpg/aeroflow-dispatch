@@ -54,7 +54,7 @@ export interface AppState {
   selectedNodeId: string | null;
   inspectorTab: "params" | "telemetry" | "spec";
   inspectorOpen: boolean;
-  ofpViewMode: "structured" | "provenance" | "raw";
+  ofpViewMode: "structured" | "geomap" | "fpl" | "provenance" | "raw";
   activeOfpNodeId: string | null;
   releasesViewTab: "releases" | "audit";
   selectedReleaseId: string | null;
@@ -79,7 +79,7 @@ export const state: AppState = {
   referenceUtc: null,
   health: null,
   principal: null,
-  apiKey: sessionStorage.getItem("aeroflow_api_key") || "",
+  apiKey: (typeof sessionStorage !== "undefined" ? sessionStorage.getItem("aeroflow_api_key") : "") || "",
   selectedNodeId: null,
   inspectorTab: "params",
   inspectorOpen: true,
