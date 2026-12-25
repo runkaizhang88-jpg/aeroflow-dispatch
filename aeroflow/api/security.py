@@ -1,8 +1,12 @@
-"""RBAC authentication guard (Bearer / X-API-Key) and hardened HTTP security response headers."""
+"""
+Enterprise RBAC authentication guard (Bearer API Key OR Expiring Revocable Session JWT),
+multi-tenant airline isolation, X-Request-ID tracing, and hardened security headers.
+"""
 
 from __future__ import annotations
 
 import hmac
+import uuid
 from dataclasses import dataclass
 from typing import Callable, Optional, Tuple
 
@@ -10,14 +14,20 @@ from fastapi import Depends, Header, HTTPException, Request, status
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from aeroflow.config import AppSettings, RBACUser
+from aeroflow.observability import METRICS
+from aeroflow.security.pki import verify_session_token
+from aeroflow.storage.db import DispatchStore
 
 
 @dataclass(frozen=True)
 class Principal:
     user_id: str
     name: str
-    role: str  # ADMIN | DISPATCHER | CAPTAIN | VIEWER
+    role: str  # ADMIN | CHIEF_DISPATCHER | DISPATCHER | CAPTAIN | VIEWER
     license_no: str
+    airline_id: str = "DEFAULT"
+    jti: Optional[str] = None
+    token_exp: Optional[int] = None
 
 
 DEV_PRINCIPAL = Principal(
@@ -25,6 +35,7 @@ DEV_PRINCIPAL = Principal(
     name="Local Dispatch Workstation",
     role="ADMIN",
     license_no="DEV-OCC-0000",
+    airline_id="DEFAULT",
 )
 
 
@@ -36,9 +47,13 @@ def _match_user(candidate: str, users: Tuple[RBACUser, ...]) -> Optional[RBACUse
     return matched
 
 
-def build_principal_resolver(settings: AppSettings) -> Callable[..., Principal]:
-    """Return a FastAPI callable resolving and authenticating the active RBAC principal."""
+def build_principal_resolver(
+    settings: AppSettings,
+    store: Optional[DispatchStore] = None,
+) -> Callable[..., Principal]:
+    """Resolve authenticated RBAC Principal from either signed expiring session token or static API key."""
     principals = settings.effective_users
+    session_secret = settings.effective_session_secret
 
     def resolve_principal(
         authorization: Optional[str] = Header(default=None),
@@ -53,11 +68,40 @@ def build_principal_resolver(settings: AppSettings) -> Callable[..., Principal]:
         elif x_api_key:
             candidate = x_api_key.strip()
 
-        user = _match_user(candidate, principals) if candidate else None
+        if not candidate:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required: supply valid Bearer session token or X-API-Key.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        # 1. Try expiring signed session token (JWT-compact) first
+        if candidate.count(".") == 2:
+            claims = verify_session_token(candidate, session_secret)
+            if claims is not None:
+                jti = str(claims.get("jti", ""))
+                if store is not None and jti and store.is_token_revoked(jti):
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Session token has been revoked. Please sign in again.",
+                        headers={"WWW-Authenticate": "Bearer"},
+                    )
+                return Principal(
+                    user_id=str(claims.get("sub", "usr")),
+                    name=str(claims.get("name", "User")),
+                    role=str(claims.get("role", "VIEWER")).upper(),
+                    license_no=str(claims.get("lic", "N/A")),
+                    airline_id=str(claims.get("tid", "DEFAULT")).upper(),
+                    jti=jti or None,
+                    token_exp=int(claims.get("exp", 0)) or None,
+                )
+
+        # 2. Fall back to constant-time API key match
+        user = _match_user(candidate, principals)
         if user is None:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Authentication required: supply valid Authorization Bearer token or X-API-Key.",
+                detail="Invalid or expired credentials.",
                 headers={"WWW-Authenticate": "Bearer"},
             )
         return Principal(
@@ -65,19 +109,22 @@ def build_principal_resolver(settings: AppSettings) -> Callable[..., Principal]:
             name=user.name,
             role=user.role,
             license_no=user.license_no,
+            airline_id=user.airline_id,
         )
 
     return resolve_principal
 
 
-def build_auth_dependency(settings: AppSettings):
-    """Backward-compatible general auth dependency accepting any authenticated RBAC role."""
-    return Depends(build_principal_resolver(settings))
+def build_auth_dependency(settings: AppSettings, store: Optional[DispatchStore] = None):
+    return Depends(build_principal_resolver(settings, store))
 
 
-def build_role_dependency(settings: AppSettings, allowed_roles: Tuple[str, ...]):
-    """Enforce RBAC role membership on sensitive endpoints (e.g., DISPATCHER/CAPTAIN sign-off, ADMIN sync)."""
-    resolver = build_principal_resolver(settings)
+def build_role_dependency(
+    settings: AppSettings,
+    allowed_roles: Tuple[str, ...],
+    store: Optional[DispatchStore] = None,
+):
+    resolver = build_principal_resolver(settings, store)
     allowed = {r.upper() for r in allowed_roles}
 
     def check_role(principal: Principal = Depends(resolver)) -> Principal:
@@ -92,10 +139,13 @@ def build_role_dependency(settings: AppSettings, allowed_roles: Tuple[str, ...])
 
 
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
-    """Apply hardened security headers across UI and API responses."""
+    """Apply hardened security headers, correlation X-Request-ID, and HTTP metrics."""
 
     async def dispatch(self, request: Request, call_next):
+        req_id = request.headers.get("x-request-id") or f"req_{uuid.uuid4().hex[:12]}"
         response = await call_next(request)
+        METRICS.record_http(response.status_code)
+        response.headers["X-Request-ID"] = req_id
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"

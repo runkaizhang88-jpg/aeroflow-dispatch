@@ -1,13 +1,9 @@
 """
-Deterministic DAG topological scheduler with provenance-aware Merkle dependency caching.
-
-Cache signature incorporates:
-- Node type & plugin file mtime
-- Node parameter values
-- Upstream port signatures
-- Relevant dataset SHA-256 versions (airports, aircraft profiles, MEL catalog)
-- Source/freshness context (clock bucket, live-fetch toggle, external refresh epoch)
-- Post-execution external provenance digest (provider, observed/fetched timestamps, version)
+Deterministic DAG topological scheduler with:
+1. Code-hash-pinned Merkle dependency caching (plugin SHA-256 + kernel SHA-256 + datasets + provenance)
+2. Exact time-window boundary cache expiration (`_cache_valid_until_utc`)
+3. Bidirectional closed-loop coupled convergence (`RouteNavlog <-> RunwayPerf <-> FuelPolicy <-> WeightBalance`)
+4. Shared external snapshot context preventing parallel What-If API amplification
 """
 
 from __future__ import annotations
@@ -17,12 +13,14 @@ import hashlib
 import json
 import time
 from collections import defaultdict, deque
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from aeroflow.adapters.base import iso_utc, parse_iso_utc, utc_now
 from aeroflow.data_store import get_registry_versions
+from aeroflow.engine.coupled_solver import find_coupled_chains, run_coupled_convergence
 from aeroflow.engine.registry import NodeRegistry
+from aeroflow.observability import METRICS
 
 
 class GraphValidationError(ValueError):
@@ -55,6 +53,7 @@ class DAGExecutionEngine:
         reference_utc: Optional[str] = None,
         allow_live_fetch: Optional[bool] = None,
         force_refresh_external: bool = False,
+        enable_coupled_convergence: bool = True,
     ) -> Dict[str, Any]:
         if force_recompute:
             self.clear_cache()
@@ -66,7 +65,6 @@ class DAGExecutionEngine:
         if not nodes_cfg:
             raise GraphValidationError("Workflow contains no nodes.")
 
-        # Resolve deterministic reference UTC clock & 1-minute validity bucket
         ref_dt: datetime
         explicit_ref = reference_utc or workflow.get("reference_utc")
         if explicit_ref:
@@ -80,6 +78,10 @@ class DAGExecutionEngine:
         clock_bucket = ref_dt.strftime("%Y-%m-%dT%H:%MZ")
         live_enabled = self.allow_live_fetch if allow_live_fetch is None else bool(allow_live_fetch)
         dataset_versions = get_registry_versions()
+        code_manifest = self.registry.get_code_manifest()
+
+        # Shared read-only external snapshot map across all nodes/branches in this execution
+        external_snapshot: Dict[str, Any] = {}
 
         context: Dict[str, Any] = {
             "reference_utc_dt": ref_dt,
@@ -89,9 +91,12 @@ class DAGExecutionEngine:
             "force_refresh_external": force_refresh_external,
             "external_refresh_epoch": self._external_refresh_epoch,
             "dataset_versions": dataset_versions,
+            "code_manifest": code_manifest,
+            "external_snapshot": external_snapshot,
         }
 
         node_map: Dict[str, Dict[str, Any]] = {}
+        node_types: Dict[str, str] = {}
         instances = {}
         for cfg in nodes_cfg:
             nid = str(cfg["id"])
@@ -99,6 +104,7 @@ class DAGExecutionEngine:
             if nid in node_map:
                 raise GraphValidationError(f"Duplicate node ID detected: {nid}")
             node_map[nid] = cfg
+            node_types[nid] = ntype
             instances[nid] = self.registry.get(ntype)()
 
         adj: Dict[str, List[str]] = defaultdict(list)
@@ -150,13 +156,23 @@ class DAGExecutionEngine:
         outputs_store: Dict[str, Dict[str, Any]] = {}
         signatures: Dict[str, str] = {}
         results: Dict[str, Dict[str, Any]] = {}
-        provenance_ledger: List[Dict[str, Any]] = []
-        executed_count = 0
-        cached_count = 0
+        provenance_by_node: Dict[str, Dict[str, Any]] = {}
+        executed_nids: set[str] = set()
+        cached_nids: set[str] = set()
+        total_evaluations = 0
 
-        for nid in topo_order:
+        def _cache_entry_valid_for_time(cached_entry: Dict[str, Any]) -> bool:
+            valid_until_str = cached_entry.get("cache_valid_until_utc")
+            if not valid_until_str:
+                return True
+            vu_dt = parse_iso_utc(str(valid_until_str))
+            return vu_dt is None or ref_dt < vu_dt
+
+        def _run_single_node(nid: str, *, allow_cache: bool, extra_ctx: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+            nonlocal total_evaluations
             inst = instances[nid]
             params = self._resolve_params(inst, node_map[nid].get("params", {}))
+            node_ctx = {**context, **(extra_ctx or {})}
 
             resolved_inputs: Dict[str, Any] = {}
             upstream_sigs: Dict[str, str] = {}
@@ -178,27 +194,34 @@ class DAGExecutionEngine:
                     resolved_inputs[pname] = None
                     upstream_sigs[pname] = "NULL"
 
-            cache_extras = inst.cache_key_extras(params, context)
+            cache_extras = inst.cache_key_extras(params, node_ctx)
             input_sig = compute_digest(
                 {
                     "type": inst.NODE_TYPE,
-                    "mtime": self.registry.get_mtime(inst.NODE_TYPE),
+                    "code_sha256": self.registry.get_code_hash(inst.NODE_TYPE),
+                    "kernel_sha256": code_manifest["kernel_sha256"],
                     "params": params,
                     "upstream": upstream_sigs,
                     "extras": cache_extras,
+                    "coupled_tow": extra_ctx.get("actual_tow_kg") if extra_ctx else None,
                 }
             )
 
             cached = self._cache.get(nid)
-            if cached and cached["input_signature"] == input_sig and not force_refresh_external:
-                cached_count += 1
-                outputs_store[nid] = cached["outputs"]
-                # Effective downstream signature includes provenance version digest
+            if (
+                allow_cache
+                and cached
+                and cached["input_signature"] == input_sig
+                and not force_refresh_external
+                and _cache_entry_valid_for_time(cached)
+            ):
+                cached_nids.add(nid)
+                outputs_store[nid] = copy.deepcopy(cached["outputs"])
                 eff_sig = cached["effective_signature"]
                 signatures[nid] = eff_sig
                 prov = cached.get("provenance")
                 if prov:
-                    provenance_ledger.append({"node_id": nid, "title": inst.TITLE, **prov})
+                    provenance_by_node[nid] = {"node_id": nid, "title": inst.TITLE, **prov}
                 results[nid] = {
                     "node_id": nid,
                     "node_type": inst.NODE_TYPE,
@@ -211,79 +234,165 @@ class DAGExecutionEngine:
                     "kpi": cached["kpi"],
                     "ui": cached["ui"],
                     "provenance": prov,
-                    "outputs": self._format_outputs(inst, cached["outputs"]),
+                    "outputs": self._format_outputs(inst, outputs_store[nid]),
                 }
-            else:
-                t0 = time.perf_counter()
-                try:
-                    raw = inst.execute(resolved_inputs, params, context)
-                except Exception as exc:
-                    raise RuntimeError(f"[{inst.TITLE}] execution failed: {exc}") from exc
-                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                executed_count += 1
+                return results[nid]
 
-                clean_out = {p["name"]: raw.get(p["name"]) for p in inst.OUTPUTS}
-                prov = raw.get("_provenance")
-                # Fold provenance (source, observed/fetched timestamps, version, content_sha256) into downstream signature
-                eff_sig = compute_digest({"input_sig": input_sig, "provenance": prov})
-                signatures[nid] = eff_sig
+            t0 = time.perf_counter()
+            try:
+                raw = inst.execute(resolved_inputs, params, node_ctx)
+            except Exception as exc:
+                raise RuntimeError(f"[{inst.TITLE}] execution failed: {exc}") from exc
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            executed_nids.add(nid)
+            cached_nids.discard(nid)
+            total_evaluations += 1
 
-                entry = {
-                    "input_signature": input_sig,
-                    "effective_signature": eff_sig,
-                    "outputs": clean_out,
-                    "summary": raw.get("_summary", "OK"),
-                    "kpi": raw.get("_kpi", []),
-                    "ui": raw.get("_ui"),
+            clean_out = {p["name"]: raw.get(p["name"]) for p in inst.OUTPUTS}
+            prov = raw.get("_provenance")
+            eff_sig = compute_digest(
+                {
+                    "input_sig": input_sig,
                     "provenance": prov,
+                    "code_sha256": self.registry.get_code_hash(inst.NODE_TYPE),
                 }
+            )
+            signatures[nid] = eff_sig
+
+            entry = {
+                "input_signature": input_sig,
+                "effective_signature": eff_sig,
+                "cache_valid_until_utc": raw.get("_cache_valid_until_utc"),
+                "outputs": clean_out,
+                "summary": raw.get("_summary", "OK"),
+                "kpi": raw.get("_kpi", []),
+                "ui": raw.get("_ui"),
+                "provenance": prov,
+            }
+            if allow_cache:
                 self._cache[nid] = entry
-                outputs_store[nid] = clean_out
-                if prov:
-                    provenance_ledger.append({"node_id": nid, "title": inst.TITLE, **prov})
-                results[nid] = {
-                    "node_id": nid,
-                    "node_type": inst.NODE_TYPE,
-                    "title": inst.TITLE,
-                    "status": "EXECUTED",
-                    "cache_hit": False,
-                    "duration_ms": elapsed_ms,
-                    "signature": eff_sig,
-                    "summary": entry["summary"],
-                    "kpi": entry["kpi"],
-                    "ui": entry["ui"],
-                    "provenance": prov,
-                    "outputs": self._format_outputs(inst, clean_out),
-                }
+            outputs_store[nid] = copy.deepcopy(clean_out)
+            if prov:
+                provenance_by_node[nid] = {"node_id": nid, "title": inst.TITLE, **prov}
+            results[nid] = {
+                "node_id": nid,
+                "node_type": inst.NODE_TYPE,
+                "title": inst.TITLE,
+                "status": "EXECUTED",
+                "cache_hit": False,
+                "duration_ms": elapsed_ms,
+                "signature": eff_sig,
+                "summary": entry["summary"],
+                "kpi": entry["kpi"],
+                "ui": entry["ui"],
+                "provenance": prov,
+                "outputs": self._format_outputs(inst, outputs_store[nid]),
+            }
+            return results[nid]
 
+        # Pass 1: Standard topological pass
+        for nid in topo_order:
+            _run_single_node(nid, allow_cache=True)
+
+        # Pass 2: Bidirectional Closed-Loop Coupled Convergence (Route <-> RunwayPerf <-> Fuel <-> W&B)
+        # Only triggers when upstream nodes were freshly executed (preserves 100% cache hit on identical replays)
+        coupled_reports: List[Dict[str, Any]] = []
+        max_coupled_iters = 1
+        if enable_coupled_convergence:
+            chains = find_coupled_chains(topo_order, node_types, incoming)
+            downstream_to_refresh: List[str] = []
+            for ch in chains:
+                chain_ids = [x for x in (ch["route"], ch["rwy"], ch["fuel"], ch["wb"]) if x]
+                if any(not results[cid]["cache_hit"] for cid in chain_ids):
+                    rep = run_coupled_convergence(
+                        chain=ch,
+                        execute_node_fn=lambda target_nid, hints: _run_single_node(
+                            target_nid, allow_cache=False, extra_ctx=hints
+                        ),
+                        outputs_store=outputs_store,
+                    )
+                    coupled_reports.append(rep)
+                    wb_nid = ch.get("wb")
+                    if wb_nid and wb_nid in results:
+                        if isinstance(results[wb_nid].get("ui"), dict):
+                            results[wb_nid]["ui"]["coupled_convergence"] = copy.deepcopy(rep)
+                        if isinstance(results[wb_nid].get("outputs", {}).get("loadsheet", {}).get("value"), dict):
+                            results[wb_nid]["outputs"]["loadsheet"]["value"]["coupled_convergence"] = copy.deepcopy(rep)
+                    max_coupled_iters = max(max_coupled_iters, int(rep.get("iterations", 1)))
+                    # Mark downstream ReleaseGate / OFPBuilder / ScenarioDiff nodes to refresh with converged outputs
+                    q_down = deque(chain_ids)
+                    seen_down = set(chain_ids)
+                    while q_down:
+                        cur = q_down.popleft()
+                        for nxt in adj[cur]:
+                            if nxt not in seen_down:
+                                seen_down.add(nxt)
+                                if nxt not in downstream_to_refresh:
+                                    downstream_to_refresh.append(nxt)
+                                q_down.append(nxt)
+            if downstream_to_refresh:
+                for nid in topo_order:
+                    if nid in downstream_to_refresh:
+                        _run_single_node(nid, allow_cache=False)
+
+        provenance_ledger = [provenance_by_node[nid] for nid in topo_order if nid in provenance_by_node]
         total_ms = round((time.perf_counter() - started) * 1000.0, 2)
         audit_hash = compute_digest(
             {
                 "order": topo_order,
                 "signatures": signatures,
+                "code_manifest": code_manifest,
                 "reference_utc": context["reference_utc"],
                 "provenance_ledger": provenance_ledger,
             }
         )
+        executed_count = len(executed_nids)
+        cached_count = len(cached_nids)
         hit_rate = round((cached_count / max(len(topo_order), 1)) * 100, 1)
 
-        # Attach provenance_ledger to OFPBuilder results for audit display/export
+        METRICS.record_execution(
+            duration_ms=total_ms,
+            cached=cached_count,
+            executed=executed_count,
+            coupled_iters=max_coupled_iters,
+            ok=True,
+        )
+
+        # Attach full audit metadata & coupled convergence report to OFPBuilder results
         for r in results.values():
             if r["node_type"] == "OFPBuilder" and isinstance(r.get("ui"), dict):
                 r["ui"]["provenance_ledger"] = provenance_ledger
                 r["ui"]["reference_utc"] = context["reference_utc"]
                 r["ui"]["audit_hash"] = audit_hash
+                r["ui"]["code_manifest"] = code_manifest
+                if isinstance(r["ui"].get("acars_uplink"), str):
+                    r["ui"]["acars_uplink"] = r["ui"]["acars_uplink"].replace(
+                        "AUDIT #00000000", f"AUDIT #{audit_hash[:12]}"
+                    )
+                ofp_val = r.get("outputs", {}).get("ofp_release", {}).get("value")
+                if isinstance(ofp_val, dict):
+                    ofp_val["audit_hash"] = audit_hash
+                    if isinstance(ofp_val.get("acars_uplink"), str):
+                        ofp_val["acars_uplink"] = ofp_val["acars_uplink"].replace(
+                            "AUDIT #00000000", f"AUDIT #{audit_hash[:12]}"
+                        )
+                if coupled_reports:
+                    r["ui"]["coupled_convergence"] = coupled_reports[0]
 
         return {
             "ok": True,
             "execution_order": topo_order,
             "reference_utc": context["reference_utc"],
+            "code_manifest": code_manifest,
             "provenance_ledger": provenance_ledger,
+            "coupled_convergence": coupled_reports,
             "telemetry": {
                 "total_nodes": len(topo_order),
                 "executed_count": executed_count,
                 "cached_count": cached_count,
+                "total_evaluations": total_evaluations,
                 "cache_hit_pct": hit_rate,
+                "coupled_iterations": max_coupled_iters,
                 "total_ms": total_ms,
                 "audit_hash": audit_hash,
             },

@@ -1,0 +1,191 @@
+"""
+Versioned forward schema migration runner for AeroFlow Dispatch persistence layer.
+
+Provides Alembic-style tracked migrations (`schema_migrations` table) ensuring safe,
+idempotent upgrades across v1/v2/v3 databases without manual table drops.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from datetime import datetime, timezone
+from typing import Callable, List, Tuple
+
+
+def _utc_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _col_exists(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    return any(r[1] == column for r in rows)
+
+
+def _m001_initial(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS releases (
+            release_id TEXT PRIMARY KEY,
+            flight_no TEXT NOT NULL,
+            dep_icao TEXT NOT NULL,
+            dest_icao TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            audit_hash TEXT NOT NULL,
+            decision TEXT NOT NULL,
+            status TEXT NOT NULL,
+            reference_utc TEXT,
+            created_at_utc TEXT NOT NULL,
+            created_by TEXT NOT NULL,
+            workflow_json TEXT NOT NULL,
+            ofp_json TEXT NOT NULL,
+            provenance_json TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_releases_flight ON releases(flight_no, version DESC);
+        CREATE INDEX IF NOT EXISTS idx_releases_created ON releases(created_at_utc DESC);
+
+        CREATE TABLE IF NOT EXISTS signoffs (
+            signoff_id TEXT PRIMARY KEY,
+            release_id TEXT NOT NULL REFERENCES releases(release_id) ON DELETE CASCADE,
+            audit_hash TEXT NOT NULL,
+            role TEXT NOT NULL CHECK(role IN ('DISPATCHER', 'CAPTAIN')),
+            signer_id TEXT NOT NULL,
+            signer_name TEXT NOT NULL,
+            license_no TEXT NOT NULL,
+            signature_sha256 TEXT NOT NULL,
+            remarks TEXT NOT NULL DEFAULT '',
+            signed_at_utc TEXT NOT NULL,
+            UNIQUE(release_id, role)
+        );
+
+        CREATE TABLE IF NOT EXISTS dataset_snapshots (
+            dataset_name TEXT PRIMARY KEY,
+            dataset_version TEXT NOT NULL,
+            content_sha256 TEXT NOT NULL,
+            synced_at_utc TEXT NOT NULL,
+            meta_json TEXT NOT NULL,
+            payload_json TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS audit_events (
+            event_id TEXT PRIMARY KEY,
+            event_type TEXT NOT NULL,
+            actor_id TEXT NOT NULL,
+            actor_role TEXT NOT NULL,
+            resource_id TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            metadata_json TEXT NOT NULL,
+            created_at_utc TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_events(created_at_utc DESC);
+        """
+    )
+
+
+def _m002_pki_overrides_and_tenants(conn: sqlite3.Connection) -> None:
+    # Multi-tenant isolation, release expiration (EOBT delay auto-expiry), and frozen code manifest
+    if not _col_exists(conn, "releases", "airline_id"):
+        conn.execute("ALTER TABLE releases ADD COLUMN airline_id TEXT NOT NULL DEFAULT 'DEFAULT'")
+    if not _col_exists(conn, "releases", "valid_until_utc"):
+        conn.execute("ALTER TABLE releases ADD COLUMN valid_until_utc TEXT")
+    if not _col_exists(conn, "releases", "code_manifest_json"):
+        conn.execute("ALTER TABLE releases ADD COLUMN code_manifest_json TEXT NOT NULL DEFAULT '{}'")
+
+    # Asymmetric Ed25519 PKI signature columns on signoffs
+    if not _col_exists(conn, "signoffs", "signature_ed25519_b64"):
+        conn.execute("ALTER TABLE signoffs ADD COLUMN signature_ed25519_b64 TEXT NOT NULL DEFAULT ''")
+    if not _col_exists(conn, "signoffs", "public_key_pem"):
+        conn.execute("ALTER TABLE signoffs ADD COLUMN public_key_pem TEXT NOT NULL DEFAULT ''")
+    if not _col_exists(conn, "signoffs", "key_fingerprint"):
+        conn.execute("ALTER TABLE signoffs ADD COLUMN key_fingerprint TEXT NOT NULL DEFAULT ''")
+    if not _col_exists(conn, "signoffs", "tsa_token_sha256"):
+        conn.execute("ALTER TABLE signoffs ADD COLUMN tsa_token_sha256 TEXT NOT NULL DEFAULT ''")
+    if not _col_exists(conn, "signoffs", "canonical_payload"):
+        conn.execute("ALTER TABLE signoffs ADD COLUMN canonical_payload TEXT NOT NULL DEFAULT ''")
+
+    if not _col_exists(conn, "audit_events", "airline_id"):
+        conn.execute("ALTER TABLE audit_events ADD COLUMN airline_id TEXT NOT NULL DEFAULT 'DEFAULT'")
+
+    # Chief Dispatcher Audited Override Table (cryptographically signed, non-safety-limit checks only)
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS release_overrides (
+            override_id TEXT PRIMARY KEY,
+            release_id TEXT NOT NULL REFERENCES releases(release_id) ON DELETE CASCADE,
+            check_code TEXT NOT NULL,
+            approver_id TEXT NOT NULL,
+            approver_name TEXT NOT NULL,
+            approver_role TEXT NOT NULL,
+            license_no TEXT NOT NULL,
+            justification TEXT NOT NULL,
+            signature_ed25519_b64 TEXT NOT NULL,
+            public_key_pem TEXT NOT NULL,
+            key_fingerprint TEXT NOT NULL,
+            tsa_token_sha256 TEXT NOT NULL,
+            canonical_payload TEXT NOT NULL,
+            created_at_utc TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_overrides_release ON release_overrides(release_id);
+        """
+    )
+
+
+def _m003_flight_following_and_revocations(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS flight_following_reports (
+            report_id TEXT PRIMARY KEY,
+            release_id TEXT NOT NULL REFERENCES releases(release_id) ON DELETE CASCADE,
+            reported_at_utc TEXT NOT NULL,
+            reporter_id TEXT NOT NULL,
+            fix_ident TEXT NOT NULL,
+            actual_fl INTEGER NOT NULL,
+            actual_efob_kg INTEGER NOT NULL,
+            planned_efob_kg INTEGER NOT NULL,
+            fuel_delta_kg INTEGER NOT NULL,
+            eta_delta_min INTEGER NOT NULL DEFAULT 0,
+            redispatch_decision TEXT NOT NULL,
+            status_flag TEXT NOT NULL,
+            notes TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_ff_release ON flight_following_reports(release_id, reported_at_utc DESC);
+
+        CREATE TABLE IF NOT EXISTS revoked_tokens (
+            jti TEXT PRIMARY KEY,
+            revoked_at_utc TEXT NOT NULL,
+            expires_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_revoked_exp ON revoked_tokens(expires_at);
+        """
+    )
+
+
+MIGRATIONS: List[Tuple[str, str, Callable[[sqlite3.Connection], None]]] = [
+    ("001_initial_schema", "Initial releases, signoffs, dataset_snapshots, and audit_events tables", _m001_initial),
+    ("002_pki_overrides_and_tenants", "Ed25519 PKI signatures, multi-tenant airline_id, release expiry, code manifest, and audited overrides", _m002_pki_overrides_and_tenants),
+    ("003_flight_following_and_revocations", "In-flight monitoring / Flight Following reports and JWT token revocation ledger", _m003_flight_following_and_revocations),
+]
+
+
+def run_migrations(conn: sqlite3.Connection) -> List[str]:
+    """Execute all unapplied forward migrations idempotently and return applied version IDs."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version TEXT PRIMARY KEY,
+            description TEXT NOT NULL,
+            applied_at_utc TEXT NOT NULL
+        )
+        """
+    )
+    applied = {r[0] for r in conn.execute("SELECT version FROM schema_migrations").fetchall()}
+    newly_applied: List[str] = []
+    for version, desc, fn in MIGRATIONS:
+        if version in applied:
+            continue
+        fn(conn)
+        conn.execute(
+            "INSERT INTO schema_migrations (version, description, applied_at_utc) VALUES (?, ?, ?)",
+            (version, desc, _utc_iso()),
+        )
+        newly_applied.append(version)
+    return newly_applied

@@ -1,17 +1,20 @@
 """
-Runtime configuration, RBAC principal definitions, external provider endpoints,
-and secure deployment defaults for AeroFlow Dispatch v2.0.
+Runtime configuration, multi-tenant RBAC principals, PKI/OIDC/database hooks,
+and hardened production deployment defaults for AeroFlow Dispatch v3.0.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import List, Tuple
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+VALID_ROLES = ("ADMIN", "CHIEF_DISPATCHER", "DISPATCHER", "CAPTAIN", "VIEWER")
 
 
 def _parse_bool(val: str | None, default: bool) -> bool:
@@ -28,13 +31,15 @@ def _parse_csv(val: str | None, default: List[str]) -> List[str]:
 
 @dataclass(frozen=True)
 class RBACUser:
-    """API principal with strict role binding (ADMIN | DISPATCHER | CAPTAIN | VIEWER)."""
+    """API principal with strict role, license, and multi-tenant airline binding."""
 
     user_id: str
     name: str
     role: str
     license_no: str
-    api_key: str
+    api_key: str = ""
+    password_hash: str = ""
+    airline_id: str = "DEFAULT"
 
 
 def _parse_users(raw_json: str | None, fallback_api_key: str) -> Tuple[RBACUser, ...]:
@@ -45,9 +50,10 @@ def _parse_users(raw_json: str | None, fallback_api_key: str) -> Tuple[RBACUser,
             raise RuntimeError("AEROFLOW_USERS_JSON must be a JSON array of user objects.")
         for idx, item in enumerate(parsed):
             role = str(item.get("role", "VIEWER")).upper()
-            if role not in ("ADMIN", "DISPATCHER", "CAPTAIN", "VIEWER"):
+            if role not in VALID_ROLES:
                 raise RuntimeError(f"Invalid RBAC role '{role}' in AEROFLOW_USERS_JSON[{idx}]")
             key = str(item.get("api_key", "")).strip()
+            pw_hash = str(item.get("password_hash", "")).strip()
             users.append(
                 RBACUser(
                     user_id=str(item.get("user_id") or f"usr_{idx}"),
@@ -55,6 +61,8 @@ def _parse_users(raw_json: str | None, fallback_api_key: str) -> Tuple[RBACUser,
                     role=role,
                     license_no=str(item.get("license_no") or "N/A"),
                     api_key=key,
+                    password_hash=pw_hash,
+                    airline_id=str(item.get("airline_id") or "DEFAULT").upper(),
                 )
             )
     if fallback_api_key and not any(u.api_key == fallback_api_key for u in users):
@@ -65,6 +73,7 @@ def _parse_users(raw_json: str | None, fallback_api_key: str) -> Tuple[RBACUser,
                 role="ADMIN",
                 license_no="OCC-ADM-0001",
                 api_key=fallback_api_key,
+                airline_id="DEFAULT",
             )
         )
     return tuple(users)
@@ -81,13 +90,19 @@ class AppSettings:
     auth_mode: str = "auto"  # auto | required | disabled
     api_key: str = ""
     users: Tuple[RBACUser, ...] = field(default_factory=tuple)
+    session_secret: str = ""
+    session_ttl_sec: int = 3600
+    oidc_issuer: str = ""
     data_dir: str = field(default_factory=lambda: str(PROJECT_ROOT / "var"))
+    database_url: str = ""  # Optional PostgreSQL DSN; defaults to SQLite WAL under data_dir
+    redis_url: str = ""  # Optional distributed resilience/rate-limit store URL
     allow_live_fetch: bool = True
+    allow_hot_reload: bool = False  # Strictly blocked in production for deterministic reproducibility
     live_cache_ttl_sec: int = 300
     max_metar_age_min: int = 90
     max_nodes_per_request: int = 200
     max_edges_per_request: int = 500
-    # Configurable external provider endpoints (supports commercial / self-hosted instances)
+    # Configurable external provider endpoints (supports commercial / self-hosted / WAFS feeds)
     noaa_base_url: str = "https://aviationweather.gov/api/data"
     open_meteo_url: str = "https://api.open-meteo.com/v1/forecast"
     open_meteo_api_key: str = ""
@@ -98,6 +113,18 @@ class AppSettings:
     @property
     def is_production(self) -> bool:
         return self.env.lower() == "production"
+
+    @property
+    def hot_reload_permitted(self) -> bool:
+        return (not self.is_production) and self.allow_hot_reload
+
+    @property
+    def effective_session_secret(self) -> str:
+        if self.session_secret:
+            return self.session_secret
+        if self.api_key:
+            return f"session::{self.api_key}"
+        return "aeroflow-dev-ephemeral-session-secret"
 
     @property
     def effective_users(self) -> Tuple[RBACUser, ...]:
@@ -111,6 +138,7 @@ class AppSettings:
                     role="ADMIN",
                     license_no="OCC-ADM-0001",
                     api_key=self.api_key,
+                    airline_id="DEFAULT",
                 ),
             )
         return ()
@@ -129,51 +157,81 @@ class AppSettings:
         return Path(self.data_dir) / "aeroflow.db"
 
     @property
+    def pki_dir(self) -> Path:
+        return Path(self.data_dir) / "pki"
+
+    @property
     def cache_dir(self) -> Path:
         return Path(self.data_dir) / "external_cache"
 
-    def validate(self) -> List[str]:
-        """Validate deployment posture; raise RuntimeError on unsafe production settings."""
-        warnings: List[str] = []
-        principals = self.effective_users
+    @property
+    def storage_engine_label(self) -> str:
+        if self.database_url.startswith(("postgres://", "postgresql://")):
+            return "postgresql-dsn"
+        return "sqlite-wal"
 
+    def validate(self) -> List[str]:
+        warnings: List[str] = []
+        users = self.effective_users
         if self.is_production:
-            if self.auth_mode.lower() == "disabled":
-                raise RuntimeError("AEROFLOW_AUTH_MODE=disabled is forbidden when AEROFLOW_ENV=production.")
-            if not principals or any(len(u.api_key) < 16 for u in principals):
+            if not users and not self.oidc_issuer:
                 raise RuntimeError(
-                    "Production requires AEROFLOW_API_KEY or AEROFLOW_USERS_JSON with every key >= 16 chars."
+                    "Refusing to start in production without credentials: set AEROFLOW_USERS_JSON, AEROFLOW_API_KEY, or AEROFLOW_OIDC_ISSUER."
                 )
+            for u in users:
+                if u.api_key and len(u.api_key) < 16:
+                    raise RuntimeError(
+                        f"Refusing to start in production: API key for '{u.user_id}' must be at least 16 characters."
+                    )
+                if not u.api_key and not u.password_hash:
+                    raise RuntimeError(
+                        f"Refusing to start in production: user '{u.user_id}' requires api_key or password_hash."
+                    )
+            if self.auth_mode.lower() == "disabled":
+                raise RuntimeError("AEROFLOW_AUTH_MODE=disabled is forbidden in production.")
             if "*" in self.cors_origins:
                 raise RuntimeError("Wildcard CORS origin '*' is forbidden in production.")
-        elif self.auth_mode.lower() == "required":
-            if not principals or any(len(u.api_key) < 16 for u in principals):
-                raise RuntimeError("AEROFLOW_AUTH_MODE=required requires valid API key(s) >= 16 chars.")
-
-        if self.host == "0.0.0.0" and not self.auth_required:
-            warnings.append(
-                "Binding to 0.0.0.0 without API authentication enabled. Configure AEROFLOW_API_KEY or AEROFLOW_USERS_JSON."
-            )
-        if "*" in self.cors_origins:
-            warnings.append("Wildcard CORS origin '*' is active in non-production mode.")
+            if self.allow_hot_reload:
+                raise RuntimeError("AEROFLOW_ALLOW_HOT_RELOAD=true is forbidden in production (determinism violation).")
+        else:
+            if self.host in ("0.0.0.0", "::") and not self.auth_required:
+                warnings.append(
+                    "Server is bound to a non-loopback address without authentication enabled. "
+                    "Set AEROFLOW_USERS_JSON or AEROFLOW_API_KEY before exposing outside localhost."
+                )
+            if "*" in self.cors_origins:
+                warnings.append("Wildcard CORS origin '*' is active in development mode.")
         return warnings
 
 
 def load_settings() -> AppSettings:
-    port = int(os.environ.get("AEROFLOW_PORT", os.environ.get("PORT", "8765")))
+    env = os.environ.get("AEROFLOW_ENV", "development").strip().lower()
+    host = os.environ.get("AEROFLOW_HOST", "127.0.0.1").strip()
+    port = int(os.environ.get("AEROFLOW_PORT", "8765"))
     default_origins = [f"http://127.0.0.1:{port}", f"http://localhost:{port}"]
+    cors_origins = _parse_csv(os.environ.get("AEROFLOW_CORS_ORIGINS"), default_origins)
     api_key = os.environ.get("AEROFLOW_API_KEY", "").strip()
     users = _parse_users(os.environ.get("AEROFLOW_USERS_JSON"), api_key)
+    session_secret = os.environ.get("AEROFLOW_SESSION_SECRET", "").strip()
+    if not session_secret and env != "production":
+        session_secret = secrets.token_hex(24)
+
     return AppSettings(
-        env=os.environ.get("AEROFLOW_ENV", "development").strip().lower(),
-        host=os.environ.get("AEROFLOW_HOST", "127.0.0.1").strip(),
+        env=env,
+        host=host,
         port=port,
-        cors_origins=_parse_csv(os.environ.get("AEROFLOW_CORS_ORIGINS"), default_origins),
+        cors_origins=cors_origins,
         auth_mode=os.environ.get("AEROFLOW_AUTH_MODE", "auto").strip().lower(),
         api_key=api_key,
         users=users,
+        session_secret=session_secret,
+        session_ttl_sec=int(os.environ.get("AEROFLOW_SESSION_TTL_SEC", "3600")),
+        oidc_issuer=os.environ.get("AEROFLOW_OIDC_ISSUER", "").strip(),
         data_dir=os.environ.get("AEROFLOW_DATA_DIR", str(PROJECT_ROOT / "var")).strip(),
+        database_url=os.environ.get("AEROFLOW_DATABASE_URL", "").strip(),
+        redis_url=os.environ.get("AEROFLOW_REDIS_URL", "").strip(),
         allow_live_fetch=_parse_bool(os.environ.get("AEROFLOW_ALLOW_LIVE_FETCH"), True),
+        allow_hot_reload=_parse_bool(os.environ.get("AEROFLOW_ALLOW_HOT_RELOAD"), env != "production"),
         live_cache_ttl_sec=int(os.environ.get("AEROFLOW_LIVE_CACHE_TTL_SEC", "300")),
         max_metar_age_min=int(os.environ.get("AEROFLOW_MAX_METAR_AGE_MIN", "90")),
         max_nodes_per_request=int(os.environ.get("AEROFLOW_MAX_NODES", "200")),

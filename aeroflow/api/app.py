@@ -1,19 +1,22 @@
-"""Hardened FastAPI application factory for AeroFlow Dispatch Engine v2.0."""
+"""Hardened FastAPI application factory for AeroFlow Dispatch Engine v3.0."""
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from aeroflow import __version__
+from aeroflow.adapters.base import iso_utc, sha256_short, utc_now
 from aeroflow.adapters.ourairports import sync_ourairports_dataset, sync_ourairports_navaids
 from aeroflow.adapters.resilience import get_resilience_telemetry
 from aeroflow.api.security import (
@@ -27,6 +30,10 @@ from aeroflow.data_store import get_registry_versions, load_airports_with_meta, 
 from aeroflow.engine.layout import compute_layered_layout
 from aeroflow.engine.registry import NodeRegistry
 from aeroflow.engine.runner import DAGExecutionEngine, GraphValidationError
+from aeroflow.observability import METRICS
+from aeroflow.physics.arinc424 import parse_arinc424_records
+from aeroflow.physics.icao_fpl import generate_icao_fpl
+from aeroflow.security.pki import issue_session_token, verify_password
 from aeroflow.storage.db import DispatchStore, SignoffError, set_default_store
 
 logger = logging.getLogger("aeroflow.api")
@@ -34,6 +41,12 @@ logger = logging.getLogger("aeroflow.api")
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 WORKFLOWS_DIR = PROJECT_ROOT / "workflows"
 WEB_DIR = PROJECT_ROOT / "web"
+
+
+class LoginPayload(BaseModel):
+    user_id: str
+    password: Optional[str] = None
+    api_key: Optional[str] = None
 
 
 class ExecutePayload(BaseModel):
@@ -56,12 +69,19 @@ class NavaidSyncPayload(BaseModel):
     countries: Optional[List[str]] = None
 
 
+class Arinc424ImportPayload(BaseModel):
+    raw_text: str
+    airac_cycle: str = "2613"
+
+
 class SaveReleasePayload(BaseModel):
     workflow: Dict[str, Any]
     ofp_release: Dict[str, Any]
     provenance_ledger: List[Dict[str, Any]] = Field(default_factory=list)
     audit_hash: str
     reference_utc: Optional[str] = None
+    code_manifest: Optional[Dict[str, Any]] = None
+    valid_minutes: int = 60
 
 
 class SignoffPayload(BaseModel):
@@ -72,27 +92,43 @@ class SignoffPayload(BaseModel):
     remarks: str = ""
 
 
+class OverridePayload(BaseModel):
+    check_code: str
+    justification: str
+    approver_name: Optional[str] = None
+    license_no: Optional[str] = None
+
+
+class FlightFollowingPayload(BaseModel):
+    fix_ident: str
+    actual_fl: int
+    actual_efob_kg: int
+    eta_delta_min: int = 0
+    notes: str = ""
+
+
 def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
     cfg = settings or load_settings()
     warnings = cfg.validate()
     for w in warnings:
         logger.warning("SECURITY POSTURE: %s", w)
 
-    store = DispatchStore(cfg.db_path)
+    store = DispatchStore(cfg.db_path, pki_dir=cfg.pki_dir)
     set_default_store(store)
 
-    registry = NodeRegistry(PROJECT_ROOT)
+    registry = NodeRegistry(PROJECT_ROOT, frozen=cfg.is_production)
     registry.discover()
     engine = DAGExecutionEngine(registry, allow_live_fetch=cfg.allow_live_fetch)
 
-    resolve_principal = build_principal_resolver(cfg)
+    resolve_principal = build_principal_resolver(cfg, store)
     any_auth = Depends(resolve_principal)
-    ops_auth = build_role_dependency(cfg, ("ADMIN", "DISPATCHER", "CAPTAIN"))
-    admin_ops_auth = build_role_dependency(cfg, ("ADMIN", "DISPATCHER"))
+    ops_auth = build_role_dependency(cfg, ("ADMIN", "CHIEF_DISPATCHER", "DISPATCHER", "CAPTAIN"), store)
+    admin_ops_auth = build_role_dependency(cfg, ("ADMIN", "CHIEF_DISPATCHER", "DISPATCHER"), store)
+    chief_auth = build_role_dependency(cfg, ("ADMIN", "CHIEF_DISPATCHER"), store)
 
     application = FastAPI(
         title="AeroFlow Dispatch Engine",
-        description="Modular DAG Flight Dispatch & Operational Flight Planning System (CCAR-121 / ICAO Annex 6)",
+        description="Enterprise Modular DAG Flight Dispatch & Operational Flight Planning System (CCAR-121 / ICAO Annex 6)",
         version=__version__,
         docs_url=None if cfg.is_production else "/docs",
         redoc_url=None if cfg.is_production else "/redoc",
@@ -104,7 +140,7 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
         allow_origins=cfg.cors_origins,
         allow_credentials=False,
         allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-API-Key"],
+        allow_headers=["Authorization", "Content-Type", "X-API-Key", "X-Request-ID"],
     )
 
     application.state.settings = cfg
@@ -121,9 +157,68 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
             "auth_required": cfg.auth_required,
             "rbac_enabled": len(cfg.effective_users) > 0,
             "allow_live_fetch": cfg.allow_live_fetch,
+            "hot_reload_permitted": cfg.hot_reload_permitted,
             "node_count": len(registry.schemas()["nodes"]),
-            "storage_engine": "sqlite-wal",
+            "storage_engine": cfg.storage_engine_label,
+            "schema_migrations": store.schema_versions(),
+            "kernel_sha256": registry.get_code_manifest()["kernel_sha256"],
         }
+
+    @application.get("/metrics")
+    def metrics() -> PlainTextResponse:
+        return PlainTextResponse(
+            METRICS.render_prometheus(),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
+
+    @application.post("/api/auth/login")
+    def auth_login(req: LoginPayload) -> Dict[str, Any]:
+        user = next((u for u in cfg.effective_users if u.user_id == req.user_id), None)
+        if user is None:
+            raise HTTPException(status_code=401, detail="Invalid user_id or credentials.")
+
+        verified = False
+        if req.password and user.password_hash:
+            verified = verify_password(req.password, user.password_hash)
+        elif req.api_key and user.api_key:
+            verified = hmac.compare_digest(req.api_key, user.api_key)
+
+        if not verified:
+            raise HTTPException(status_code=401, detail="Invalid user_id or credentials.")
+
+        tok = issue_session_token(
+            secret=cfg.effective_session_secret,
+            user_id=user.user_id,
+            name=user.name,
+            role=user.role,
+            license_no=user.license_no,
+            airline_id=user.airline_id,
+            ttl_sec=cfg.session_ttl_sec,
+        )
+        store.log_audit_event(
+            event_type="AUTH_LOGIN",
+            actor_id=user.user_id,
+            actor_role=user.role,
+            resource_id=tok["jti"],
+            airline_id=user.airline_id,
+            summary=f"Issued expiring session JWT ({cfg.session_ttl_sec}s) for {user.user_id} [{user.role}]",
+        )
+        return tok
+
+    @application.post("/api/auth/revoke")
+    def auth_revoke(principal: Principal = any_auth) -> Dict[str, Any]:
+        if not principal.jti:
+            return {"ok": True, "revoked": False, "detail": "Static API key or unauthenticated dev session."}
+        store.revoke_token(principal.jti, principal.token_exp or (int(time.time()) + 3600))
+        store.log_audit_event(
+            event_type="AUTH_REVOKE",
+            actor_id=principal.user_id,
+            actor_role=principal.role,
+            resource_id=principal.jti,
+            airline_id=principal.airline_id,
+            summary=f"Revoked session token {principal.jti}",
+        )
+        return {"ok": True, "revoked": True, "jti": principal.jti}
 
     @application.get("/api/auth/me")
     def auth_me(principal: Principal = any_auth) -> Dict[str, Any]:
@@ -132,6 +227,7 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
             "name": principal.name,
             "role": principal.role,
             "license_no": principal.license_no,
+            "airline_id": principal.airline_id,
         }
 
     @application.get("/api/nodes")
@@ -140,6 +236,11 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
 
     @application.post("/api/nodes/reload")
     def reload_nodes(principal: Principal = admin_ops_auth) -> Dict[str, Any]:
+        if not cfg.hot_reload_permitted:
+            raise HTTPException(
+                status_code=403,
+                detail="Plugin hot-reload is disabled for deterministic audit compliance (AEROFLOW_ALLOW_HOT_RELOAD=false or production mode).",
+            )
         registry.discover()
         engine.clear_cache()
         store.log_audit_event(
@@ -147,7 +248,8 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
             actor_id=principal.user_id,
             actor_role=principal.role,
             resource_id="registry",
-            summary=f"Reloaded {len(registry.schemas()['nodes'])} plugin modules",
+            airline_id=principal.airline_id,
+            summary=f"Reloaded {len(registry.schemas()['nodes'])} plugin modules (kernel #{registry.get_code_manifest()['kernel_sha256'][:8]})",
         )
         return registry.schemas()
 
@@ -159,12 +261,49 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
             "registry_versions": get_registry_versions(),
             "airports_meta": apt_meta,
             "navdata_meta": nav_meta,
+            "code_manifest": registry.get_code_manifest(),
             "allow_live_fetch": cfg.allow_live_fetch,
         }
 
     @application.get("/api/resilience/status")
     def resilience_status(principal: Principal = any_auth) -> Dict[str, Any]:
         return {"providers": get_resilience_telemetry()}
+
+    @application.post("/api/data/import/arinc424")
+    def import_arinc424(
+        req: Arinc424ImportPayload,
+        principal: Principal = admin_ops_auth,
+    ) -> Dict[str, Any]:
+        parsed = parse_arinc424_records(req.raw_text, airac_cycle=req.airac_cycle)
+        rec_cnt = int(parsed["_meta"].get("parsed_records", 0))
+        if rec_cnt == 0:
+            raise HTTPException(status_code=400, detail="No valid ARINC 424 (EA/D/ER/PD/PE) records found.")
+        digest = sha256_short(parsed)
+        meta = {
+            "provider": "arinc424_imported",
+            "mode": "ARINC424_CIFP",
+            "airac_cycle": req.airac_cycle,
+            "dataset_version": f"ARINC424-{req.airac_cycle}-{digest[:8]}",
+            "content_sha256": digest,
+            "synced_at_utc": iso_utc(utc_now()),
+            "parsed_records": rec_cnt,
+            "waypoint_count": len(parsed["waypoints"]),
+            "airway_segment_count": len(parsed["airways"]),
+            "procedure_count": len(parsed["procedures"]),
+        }
+        store.save_dataset_snapshot("navdata", parsed, meta)
+        engine.bump_external_epoch()
+        engine.clear_cache()
+        store.log_audit_event(
+            event_type="DATASET_IMPORT_ARINC424",
+            actor_id=principal.user_id,
+            actor_role=principal.role,
+            resource_id="navdata",
+            airline_id=principal.airline_id,
+            summary=f"Imported {rec_cnt} ARINC 424 records (AIRAC {req.airac_cycle}) -> {meta['dataset_version']}",
+            metadata=meta,
+        )
+        return {"ok": True, "meta": meta}
 
     @application.post("/api/data/sync/airports")
     def sync_airports(
@@ -182,6 +321,7 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
                 actor_id=principal.user_id,
                 actor_role=principal.role,
                 resource_id="airports",
+                airline_id=principal.airline_id,
                 summary=f"Synced {meta['airport_count']} airports -> {meta['dataset_version']} (SQLite WAL)",
                 metadata=meta,
             )
@@ -205,6 +345,7 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
                 actor_id=principal.user_id,
                 actor_role=principal.role,
                 resource_id="navaids",
+                airline_id=principal.airline_id,
                 summary=f"Synced {meta['navaid_count']} navaids -> {meta['dataset_version']} (SQLite WAL)",
                 metadata=meta,
             )
@@ -262,7 +403,7 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-    # ---------------- Persistent OFP Releases & CCAR-121.663 Dual Sign-Off ----------------
+    # ---------------- Persistent OFP Releases, Ed25519 PKI Dual Sign-Off, Overrides & Flight Following ----------------
 
     @application.post("/api/releases")
     def create_release(req: SaveReleasePayload, principal: Principal = ops_auth) -> Dict[str, Any]:
@@ -283,19 +424,51 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
             workflow=req.workflow,
             ofp_release=ofp,
             provenance_ledger=req.provenance_ledger,
+            airline_id=principal.airline_id,
+            code_manifest=req.code_manifest or registry.get_code_manifest(),
+            valid_minutes=req.valid_minutes,
         )
         return {"ok": True, "release": rec}
 
     @application.get("/api/releases")
     def list_releases(limit: int = 50, principal: Principal = any_auth) -> Dict[str, Any]:
-        return {"releases": store.list_releases(limit=min(limit, 200))}
+        return {"releases": store.list_releases(limit=min(limit, 200), airline_id=principal.airline_id)}
 
     @application.get("/api/releases/{release_id}")
     def get_release(release_id: str, principal: Principal = any_auth) -> Dict[str, Any]:
-        rec = store.get_release(release_id)
+        rec = store.get_release(release_id, airline_id=principal.airline_id)
         if rec is None:
             raise HTTPException(status_code=404, detail=f"Release not found: {release_id}")
         return {"release": rec}
+
+    @application.get("/api/releases/{release_id}/fpl")
+    def get_release_fpl(release_id: str, principal: Principal = any_auth) -> Dict[str, Any]:
+        rec = store.get_release(release_id, airline_id=principal.airline_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail=f"Release not found: {release_id}")
+        ofp_with_hash = {**rec["ofp_release"], "audit_hash": rec["audit_hash"]}
+        return {"ok": True, "release_id": release_id, **generate_icao_fpl(ofp_with_hash)}
+
+    @application.post("/api/releases/{release_id}/override")
+    def override_release_check(
+        release_id: str,
+        req: OverridePayload,
+        principal: Principal = chief_auth,
+    ) -> Dict[str, Any]:
+        try:
+            updated = store.add_override(
+                release_id=release_id,
+                check_code=req.check_code,
+                approver_id=principal.user_id,
+                approver_name=req.approver_name or principal.name,
+                approver_role=principal.role,
+                license_no=req.license_no or principal.license_no,
+                justification=req.justification,
+                airline_id=principal.airline_id,
+            )
+            return {"ok": True, "release": updated}
+        except SignoffError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @application.post("/api/releases/{release_id}/signoff")
     def signoff_release(
@@ -306,8 +479,13 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
         target_role = req.role.strip().upper()
         if target_role not in ("DISPATCHER", "CAPTAIN"):
             raise HTTPException(status_code=400, detail="Sign-off role must be DISPATCHER or CAPTAIN.")
-        # Enforce RBAC separation of duties: DISPATCHER cannot sign as CAPTAIN and vice versa
-        if principal.role != "ADMIN" and principal.role != target_role:
+        # Enforce RBAC separation of duties: CHIEF_DISPATCHER may sign as DISPATCHER; ADMIN may act in dev/admin
+        can_sign = (
+            principal.role == "ADMIN"
+            or principal.role == target_role
+            or (principal.role == "CHIEF_DISPATCHER" and target_role == "DISPATCHER")
+        )
+        if not can_sign:
             raise HTTPException(
                 status_code=403,
                 detail=f"RBAC Separation of Duties: principal role '{principal.role}' cannot sign as '{target_role}'.",
@@ -321,6 +499,28 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
                 license_no=req.license_no or principal.license_no,
                 expected_audit_hash=req.expected_audit_hash,
                 remarks=req.remarks,
+                airline_id=principal.airline_id,
+            )
+            return {"ok": True, "release": updated}
+        except SignoffError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @application.post("/api/releases/{release_id}/flight-follow")
+    def flight_follow_report(
+        release_id: str,
+        req: FlightFollowingPayload,
+        principal: Principal = ops_auth,
+    ) -> Dict[str, Any]:
+        try:
+            updated = store.add_flight_following_report(
+                release_id=release_id,
+                reporter_id=principal.user_id,
+                fix_ident=req.fix_ident,
+                actual_fl=req.actual_fl,
+                actual_efob_kg=req.actual_efob_kg,
+                eta_delta_min=req.eta_delta_min,
+                notes=req.notes,
+                airline_id=principal.airline_id,
             )
             return {"ok": True, "release": updated}
         except SignoffError as exc:
@@ -328,7 +528,7 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
 
     @application.get("/api/audit/events")
     def audit_events(limit: int = 80, principal: Principal = any_auth) -> Dict[str, Any]:
-        return {"events": store.list_audit_events(limit=min(limit, 300))}
+        return {"events": store.list_audit_events(limit=min(limit, 300), airline_id=principal.airline_id)}
 
     @application.post("/api/layout")
     def auto_layout(req: LayoutPayload, principal: Principal = ops_auth) -> Dict[str, Dict[str, int]]:

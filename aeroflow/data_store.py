@@ -25,7 +25,7 @@ def _file_digest(path: Path) -> str:
 def load_airports_with_meta() -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Any]]:
     # Prefer concurrency-safe SQLite WAL synced snapshot if present
     store = get_default_store()
-    if store is not None:
+    if store is not None and store.db_path.exists():
         snap = store.get_dataset_snapshot("airports")
         if snap is not None:
             return snap
@@ -64,9 +64,25 @@ def load_navdata_with_meta() -> Tuple[Dict[str, Any], Dict[str, Any]]:
     meta.setdefault("content_sha256", digest)
     meta.setdefault("dataset_version", f"NAVDB-{digest[:8]}")
 
-    # Merge live-synced OurAirports navaids from SQLite WAL if available
+    # Merge live-synced OurAirports navaids & imported ARINC 424 records from SQLite WAL if available
     store = get_default_store()
-    if store is not None:
+    if store is not None and store.db_path.exists():
+        arinc_snap = store.get_dataset_snapshot("navdata")
+        if arinc_snap is not None:
+            arinc_nav, arinc_meta = arinc_snap
+            merged_wpts = {**nav.get("waypoints", {}), **arinc_nav.get("waypoints", {})}
+            merged_awys = list(nav.get("airways", [])) + list(arinc_nav.get("airways", []))
+            merged_procs = {**nav.get("procedures", {}), **arinc_nav.get("procedures", {})}
+            nav = {**nav, "waypoints": merged_wpts, "airways": merged_awys, "procedures": merged_procs}
+            if arinc_meta.get("airac_cycle"):
+                meta["airac_cycle"] = arinc_meta["airac_cycle"]
+            meta["provider"] = arinc_meta.get("provider", "arinc424_imported")
+            meta["mode"] = arinc_meta.get("mode", "ARINC424_CIFP")
+            meta["dataset_version"] = arinc_meta.get("dataset_version", meta["dataset_version"])
+            meta["content_sha256"] = hashlib.sha256(
+                f"{meta['content_sha256']}:{arinc_meta.get('content_sha256', '')}".encode("utf-8")
+            ).hexdigest()[:16]
+
         snap = store.get_dataset_snapshot("navaids")
         if snap is not None:
             synced_navaids, nav_meta = snap
@@ -77,7 +93,7 @@ def load_navdata_with_meta() -> Tuple[Dict[str, Any], Dict[str, Any]]:
             nav = {**nav, "waypoints": merged_wpts, "synced_navaids_count": len(synced_navaids)}
             meta["navaids_synced_version"] = nav_meta.get("dataset_version")
             meta["content_sha256"] = hashlib.sha256(
-                f"{digest}:{nav_meta.get('content_sha256', '')}".encode("utf-8")
+                f"{meta['content_sha256']}:{nav_meta.get('content_sha256', '')}".encode("utf-8")
             ).hexdigest()[:16]
     return nav, meta
 
@@ -127,14 +143,19 @@ def load_mel_items() -> Dict[str, Dict[str, Any]]:
     return data
 
 
+load_mel_catalog = load_mel_items
+
+
 def get_registry_versions() -> Dict[str, str]:
     """Return deterministic SHA-256 versions of all active datasets (SQLite WAL snapshots + baseline JSON)."""
     store = get_default_store()
-    apt_ver = (store.get_dataset_version("airports") if store else None) or _file_digest(DATA_DIR / "airports" / "airports.json")
-    navaid_ver = (store.get_dataset_version("navaids") if store else None) or "BASELINE"
+    has_db = store is not None and store.db_path.exists()
+    apt_ver = (store.get_dataset_version("airports") if has_db else None) or _file_digest(DATA_DIR / "airports" / "airports.json")
+    arinc_ver = (store.get_dataset_version("navdata") if has_db else None) or "BASE"
+    navaid_ver = (store.get_dataset_version("navaids") if has_db else None) or "BASELINE"
     versions: Dict[str, str] = {
         "airports": apt_ver,
-        "navdata": f"{_file_digest(DATA_DIR / 'navdata' / 'airways.json')}:{navaid_ver}",
+        "navdata": f"{_file_digest(DATA_DIR / 'navdata' / 'airways.json')}:{arinc_ver}:{navaid_ver}",
         "mel": _file_digest(DATA_DIR / "mel" / "mel_items.json"),
     }
     for code in list_aircraft_codes():
