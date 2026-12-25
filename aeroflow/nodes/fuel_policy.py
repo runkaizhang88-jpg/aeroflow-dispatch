@@ -5,19 +5,23 @@ from __future__ import annotations
 from typing import Any, Dict, Optional
 
 from aeroflow.engine.types import DispatchNode
-from aeroflow.physics.performance import evaluate_tankering, solve_iterative_fuel_plan
+from aeroflow.physics.performance import (
+    evaluate_tankering,
+    optimize_redispatch_decision_point,
+    solve_iterative_fuel_plan,
+)
 
 
 class FuelPolicyNode(DispatchNode):
     NODE_TYPE = "FuelPolicy"
     TITLE = "燃油政策解算"
-    SUBTITLE = "Fuel · Tankering · Redispatch"
+    SUBTITLE = "Fuel · DP Sweep · Volume"
     CATEGORY = "Performance & Fuel"
-    STANDARD_REF = "CCAR-121.631 / 121.645 / ICAO Annex 6"
-    DESCRIPTION = "基于统一载重舱单 ZFW、机龄性能因子（PF）、阶梯爬升节油、二次放行（Redispatch）、3% ERA/孤立机场政策与经济背油（Tankering）算法进行重量-耗油迭代收敛。"
+    STANDARD_REF = "CCAR-121.631 / B044 / 121.645 / ASTM D1655"
+    DESCRIPTION = "基于统一载重舱单 ZFW、动态二次放行决策点（DP）寻优、温度相关 Jet A-1 密度与容积上限（Volume-Limited）、机龄性能因子（PF）、3% ERA/孤立机场政策与经济背油算法进行迭代解算。"
     SPEC_NOTES = [
-        "支持 CCAR-121.645 常规 5%/10%、3% ERA 不可预期油量以及孤立机场 2 小时巡航储备油政策。",
-        "经济背油（Tankering）：对比起降两地航油单价与多载油引起的额外巡航耗油，自动输出推荐背油量与净省美元。",
+        "动态二次放行（CCAR-121.631 / B044）：自动扫描航路所有候选决策点（DP），求解总起飞油量最小的最优 DP 航路点与最低通过剩油。",
+        "温度-容积校核：依据 ASTM D1655 Jet A-1 热膨胀密度计算燃油升数，高温条件下严格执行油箱容积上限拦截。",
     ]
     WIDGET = "fuel_bar"
 
@@ -43,7 +47,8 @@ class FuelPolicyNode(DispatchNode):
                 {"value": "ISOLATED_2HR", "label": "CCAR-121.645 孤立机场 (2h 巡航备油)"},
             ],
         },
-        {"name": "enable_redispatch", "label": "启用二次放行油量优化 (CCAR-121.631)", "type": "boolean", "default": False},
+        {"name": "enable_redispatch", "label": "启用动态二次放行 DP 寻优 (CCAR-121.631 / B044)", "type": "boolean", "default": False},
+        {"name": "fuel_temp_c", "label": "航油加注温度 (Jet A-1 密度/容积校核)", "type": "number", "default": 15, "min": -35, "max": 45, "step": 5, "unit": "°C"},
         {"name": "extra_fuel_kg", "label": "机长/签派额外燃油", "type": "number", "default": 300, "min": 0, "max": 12000, "step": 100, "unit": "kg"},
         {"name": "taxi_extra_min", "label": "预计地面滑行延误增量", "type": "number", "default": 0, "min": 0, "max": 60, "step": 5, "unit": "min"},
         {"name": "apu_ground_min", "label": "地面 APU 运行时长", "type": "number", "default": 25, "min": 0, "max": 90, "step": 5, "unit": "min"},
@@ -76,15 +81,13 @@ class FuelPolicyNode(DispatchNode):
             altn_eet_for_fuel = float(route["altn_eet_min"])
 
         step_save = float((route.get("step_climb") or {}).get("est_fuel_saved_kg", 0.0))
-        redispatch_req = bool(params.get("enable_redispatch", False)) and (
-            bool(task.get("redispatch_dest1")) or float(route["route_dist_nm"]) >= 2500.0
-        )
-        redispatch_frac = 0.55 if redispatch_req else 1.0
+        fuel_temp_c = float(params.get("fuel_temp_c") if params.get("fuel_temp_c") is not None else 15.0)
         base_extra = float(params.get("extra_fuel_kg") or 0.0)
         taxi_extra = float(params.get("taxi_extra_min") or 0.0)
         apu_min = float(params.get("apu_ground_min") or 25.0)
 
-        plan = solve_iterative_fuel_plan(
+        # Baseline full-route calculation (used to sweep dynamic Redispatch Decision Points)
+        base_plan = solve_iterative_fuel_plan(
             aircraft=ac,
             route=route,
             alternate_required=bool(altn["alternate_required"]) and not isolated,
@@ -94,9 +97,47 @@ class FuelPolicyNode(DispatchNode):
             taxi_extra_min=taxi_extra,
             altn_eet_override_min=altn_eet_for_fuel,
             step_climb_saving_kg=step_save,
-            redispatch_contingency_frac=redispatch_frac,
+            redispatch_contingency_frac=1.0,
             isolated_aerodrome=isolated,
             apu_ground_min=apu_min,
+            fuel_temp_c=fuel_temp_c,
+        )
+
+        redispatch_req = bool(params.get("enable_redispatch", False)) and (
+            bool(task.get("redispatch_dest1")) or float(route["route_dist_nm"]) >= 1500.0
+        )
+        redispatch_dp: Optional[Dict[str, Any]] = None
+        redispatch_frac = 1.0
+        if redispatch_req:
+            redispatch_dp = optimize_redispatch_decision_point(
+                aircraft=ac,
+                route=route,
+                dest1_apt=task.get("redispatch_dest1"),
+                contingency_pct=max(pct, 0.10),
+                std_trip_kg=float(base_plan["trip_kg"]),
+                altn2_fuel_kg=float(base_plan["alternate_kg"]),
+                final_reserve_kg=float(base_plan["final_reserve_kg"]),
+            )
+            redispatch_frac = float(redispatch_dp.get("effective_contingency_frac", 0.55))
+
+        plan = (
+            solve_iterative_fuel_plan(
+                aircraft=ac,
+                route=route,
+                alternate_required=bool(altn["alternate_required"]) and not isolated,
+                est_zfw_kg=float(manifest["zfw_kg"]),
+                contingency_pct=pct,
+                extra_fuel_kg=base_extra,
+                taxi_extra_min=taxi_extra,
+                altn_eet_override_min=altn_eet_for_fuel,
+                step_climb_saving_kg=step_save,
+                redispatch_contingency_frac=redispatch_frac,
+                isolated_aerodrome=isolated,
+                apu_ground_min=apu_min,
+                fuel_temp_c=fuel_temp_c,
+            )
+            if redispatch_req
+            else base_plan
         )
 
         # Economic Fuel Tankering evaluation
@@ -124,9 +165,9 @@ class FuelPolicyNode(DispatchNode):
                 redispatch_contingency_frac=redispatch_frac,
                 isolated_aerodrome=isolated,
                 apu_ground_min=apu_min,
+                fuel_temp_c=fuel_temp_c,
             )
 
-        # Quantify CCAR-121.631 Redispatch savings vs standard 10% international reserve
         redispatch_saved_kg = 0
         if redispatch_req:
             std_plan = solve_iterative_fuel_plan(
@@ -142,6 +183,7 @@ class FuelPolicyNode(DispatchNode):
                 redispatch_contingency_frac=1.0,
                 isolated_aerodrome=False,
                 apu_ground_min=apu_min,
+                fuel_temp_c=fuel_temp_c,
             )
             redispatch_saved_kg = max(0, std_plan["block_fuel_kg"] - plan["block_fuel_kg"])
 
@@ -153,6 +195,7 @@ class FuelPolicyNode(DispatchNode):
         plan["policy_code"] = f"{rule}+REDISP" if redispatch_req else rule
         plan["redispatch_enabled"] = redispatch_req
         plan["redispatch_dest1_icao"] = task["redispatch_dest1"]["icao"] if (redispatch_req and task.get("redispatch_dest1")) else None
+        plan["redispatch_dp"] = redispatch_dp
         plan["redispatch_saved_kg"] = redispatch_saved_kg
         plan["tankering"] = tanker_eval
         plan["etp_fob_kg"] = etp_fob_kg

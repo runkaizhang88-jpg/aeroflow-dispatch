@@ -1,12 +1,25 @@
 """
-Aircraft cruise kinematics, Cost Index optimization, Step-Climb optimizer,
-fixed-point iterative weight-to-burn fuel solver, Tail-Specific Performance Factor (PF),
-3% ERA / Isolated Aerodrome Reserve, Fuel Tankering Economics, and CCAR-121.631 Redispatch.
+Aircraft Cruise Kinematics, Cost Index & Step-Climb Optimization,
+Temperature-Dependent Jet A-1 Density / Volumetric Tank Limits,
+Dynamic CCAR-121.631 / B044 Redispatch Decision Point (DP) Optimizer,
+3% ERA / Isolated Aerodrome Reserve, and Fuel Tankering Economics (v4.0).
 """
 
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple
+
+from aeroflow.physics.geodesy import haversine_nm
+
+
+def jet_a1_density_kg_l(fuel_temp_c: float = 15.0) -> float:
+    """
+    ASTM D1655 Jet A-1 temperature-dependent density (kg/L).
+    Reference density 0.804 kg/L at 15C; thermal expansion ~0.00072 kg/L per degC.
+    Hot fuel expands, reducing maximum fuel mass that fits inside fixed tank volume!
+    """
+    rho = 0.804 - 0.00072 * (float(fuel_temp_c) - 15.0)
+    return round(max(0.755, min(0.845, rho)), 4)
 
 
 def compute_cost_index_cruise(
@@ -38,6 +51,7 @@ def optimize_step_climb(
     levels_by_fl: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     track_deg: float = 0.0,
     step_fl_override: Optional[int] = None,
+    force_disable: bool = False,
 ) -> Dict[str, Any]:
     """
     Evaluate optimal RVSM step-climb schedule (+2000 ft Imperial or +600 m CAAC Metric RVSM)
@@ -52,7 +66,7 @@ def optimize_step_climb(
     weight_ratio = est_tow_kg / max(mtow, 1.0)
     candidate_step_fl = min(max_fl, int(step_fl_override) if step_fl_override else (planned_fl + 20))
 
-    if route_dist_nm < 850 or candidate_step_fl <= planned_fl or planned_fl >= max_fl:
+    if force_disable or route_dist_nm < 850 or candidate_step_fl <= planned_fl or planned_fl >= max_fl:
         return {
             "step_climb_recommended": False,
             "initial_fl": planned_fl,
@@ -102,6 +116,139 @@ def optimize_step_climb(
     }
 
 
+def optimize_redispatch_decision_point(
+    *,
+    aircraft: Dict[str, Any],
+    route: Dict[str, Any],
+    dest1_apt: Optional[Dict[str, Any]],
+    contingency_pct: float,
+    std_trip_kg: float,
+    altn2_fuel_kg: float,
+    final_reserve_kg: float,
+) -> Dict[str, Any]:
+    """
+    CCAR-121.631 / OpSpec B044 Dynamic Redispatch Decision Point (DP) Optimizer.
+
+    Sweeps every eligible enroute waypoint along the flight track (typically 45%..88% of total route)
+    as candidate Decision Points (DP). For each candidate DP:
+      - Computes leg fuel DEP -> DP (`trip_to_dp`) and DP -> DEST_2 (`trip_dp_to_dest2`)
+      - Computes diversion leg fuel DP -> DEST_1 (`trip_dp_to_dest1`) + DEST_1 alternate (`altn1_fuel`)
+      - Under B044 / CCAR-121.631, required minimum takeoff fuel must satisfy BOTH:
+        (A) Original Dispatch to DEST_1:
+            Trip(DEP->DP) + Trip(DP->DEST_1) + Cont(DEP->DP->DEST_1) + Altn_1 + FinRes
+        (B) Redispatch at DP to DEST_2:
+            Trip(DEP->DP) + Trip(DP->DEST_2) + Cont(DP->DEST_2) + Altn_2 + FinRes
+      - Finds the exact optimal DP waypoint minimizing max(A, B) while maximizing contingency savings
+        versus standard full-route contingency (`std_trip_kg * contingency_pct`).
+    """
+    navlog = route.get("navlog") or []
+    total_dist_nm = max(1.0, float(route.get("route_dist_nm", 1.0)))
+    base_burn_hr = float(aircraft["performance"]["cruise_fuel_burn_kg_hr"])
+    gs_kt = max(320.0, float(route.get("avg_gs_kt", 450.0)))
+    cont_rate = max(0.05, float(contingency_pct))
+
+    if len(navlog) < 3 or total_dist_nm < 1200.0:
+        return {
+            "optimized": False,
+            "reason": "Route too short or insufficient waypoints for B044 Redispatch DP optimization",
+            "optimal_dp_fix": None,
+            "optimal_dp_frac": 1.0,
+            "effective_contingency_frac": 1.0,
+            "required_takeoff_fuel_kg": round(std_trip_kg * (1.0 + cont_rate) + altn2_fuel_kg + final_reserve_kg),
+            "fuel_saved_kg": 0,
+            "candidates_evaluated": 0,
+        }
+
+    # Standard non-redispatch baseline takeoff fuel
+    std_total_req = std_trip_kg + std_trip_kg * cont_rate + altn2_fuel_kg + final_reserve_kg
+
+    best: Optional[Dict[str, Any]] = None
+    candidates: List[Dict[str, Any]] = []
+
+    for wp in navlog[1:-1]:
+        cum_nm = float(wp.get("cum_dist_nm", 0.0))
+        frac = cum_nm / total_dist_nm
+        if frac < 0.42 or frac > 0.90:
+            continue
+
+        trip_to_dp = std_trip_kg * frac
+        trip_dp_to_dest2 = std_trip_kg * (1.0 - frac)
+        # B044 contingency applies ONLY to remaining segment DP -> DEST_2 (subject to 5-min floor)
+        cont_dp_dest2 = max(350.0, trip_dp_to_dest2 * cont_rate)
+        req_to_dest2 = trip_to_dp + trip_dp_to_dest2 + cont_dp_dest2 + altn2_fuel_kg + final_reserve_kg
+
+        # Compute diversion fuel from DP to intermediate Redispatch Destination (DEST_1)
+        if dest1_apt and "lat" in dest1_apt and "lon" in dest1_apt:
+            d_dp_dest1_nm = haversine_nm(
+                float(wp["lat"]), float(wp["lon"]),
+                float(dest1_apt["lat"]), float(dest1_apt["lon"]),
+            ) * 1.04
+            dest1_icao = str(dest1_apt["icao"])
+        else:
+            # Synthesize an enroute intermediate diversion airport ~180 NM off-track if none explicitly selected
+            d_dp_dest1_nm = 180.0
+            dest1_icao = "ENRT-DEST1"
+
+        trip_dp_dest1 = (d_dp_dest1_nm / gs_kt) * base_burn_hr + 240.0
+        cont_to_dest1 = max(350.0, (trip_to_dp + trip_dp_dest1) * min(cont_rate, 0.05))
+        altn1_fuel = max(900.0, altn2_fuel_kg * 0.72)
+        req_to_dest1 = trip_to_dp + trip_dp_dest1 + cont_to_dest1 + altn1_fuel + final_reserve_kg
+
+        governing_req = max(req_to_dest2, req_to_dest1)
+        governing_leg = "DEST_2_CONTINUATION" if req_to_dest2 >= req_to_dest1 else "DEST_1_DIVERSION"
+        saved_kg = round(std_total_req - governing_req)
+
+        # Effective contingency fraction relative to full trip
+        eff_cont_kg = max(350.0, governing_req - std_trip_kg - altn2_fuel_kg - final_reserve_kg)
+        eff_cont_frac = max(0.25, min(1.0, eff_cont_kg / max(std_trip_kg * cont_rate, 1.0)))
+
+        cand = {
+            "dp_fix": str(wp["fix"]),
+            "dp_frac": round(frac, 3),
+            "cum_dist_nm": round(cum_nm, 1),
+            "dist_dp_to_dest1_nm": round(d_dp_dest1_nm, 1),
+            "dest1_icao": dest1_icao,
+            "req_dest2_kg": round(req_to_dest2),
+            "req_dest1_kg": round(req_to_dest1),
+            "governing_req_kg": round(governing_req),
+            "governing_leg": governing_leg,
+            "fuel_saved_kg": max(0, saved_kg),
+            "effective_contingency_frac": round(eff_cont_frac, 3),
+            "min_fob_at_dp_kg": round(governing_req - trip_to_dp),
+        }
+        candidates.append(cand)
+        if best is None or cand["governing_req_kg"] < best["governing_req_kg"]:
+            best = cand
+
+    if not best:
+        return {
+            "optimized": False,
+            "reason": "No enroute waypoint fell in 42%..90% DP search window",
+            "optimal_dp_fix": None,
+            "optimal_dp_frac": 1.0,
+            "effective_contingency_frac": 0.55,
+            "required_takeoff_fuel_kg": round(std_total_req),
+            "fuel_saved_kg": 0,
+            "candidates_evaluated": 0,
+        }
+
+    return {
+        "optimized": True,
+        "standard_ref": "CCAR-121.631 / OpSpec B044 Dynamic DP Sweep",
+        "optimal_dp_fix": best["dp_fix"],
+        "optimal_dp_frac": best["dp_frac"],
+        "dest1_icao": best["dest1_icao"],
+        "dist_dp_to_dest1_nm": best["dist_dp_to_dest1_nm"],
+        "min_fob_at_dp_kg": best["min_fob_at_dp_kg"],
+        "governing_leg": best["governing_leg"],
+        "effective_contingency_frac": best["effective_contingency_frac"],
+        "required_takeoff_fuel_kg": best["governing_req_kg"],
+        "fuel_saved_kg": best["fuel_saved_kg"],
+        "candidates_evaluated": len(candidates),
+        "candidates": candidates,
+    }
+
+
 def evaluate_tankering(
     *,
     dep_fuel_price_usd_kg: float,
@@ -122,10 +269,8 @@ def evaluate_tankering(
             "net_savings_usd": 0.0,
             "break_even_ratio": 1.0,
         }
-    # Carry penalty fraction over flight duration (~3.5% per hour * sensitivity ratio)
     flight_hr = max(0.3, eet_min / 60.0)
     carry_burn_frac = min(0.45, flight_hr * max(0.025, burn_sensitivity_per_1000kg * 1.15))
-    # Break-even condition: dest_price * (1 - carry_burn_frac) > dep_price
     break_even_ratio = round(1.0 / max(1.0 - carry_burn_frac, 0.2), 3)
     actual_ratio = dest_fuel_price_usd_kg / dep_fuel_price_usd_kg
 
@@ -165,14 +310,16 @@ def solve_iterative_fuel_plan(
     redispatch_contingency_frac: float = 1.0,
     isolated_aerodrome: bool = False,
     apu_ground_min: float = 25.0,
+    fuel_temp_c: float = 15.0,
+    trim_tank_drag_saving_pct: float = 0.0,
 ) -> Dict[str, Any]:
     """
     Fixed-point iterative fuel solver accounting for:
     - Tail-specific Performance Factor (PF aging burn multiplier)
-    - Weight-to-burn feedback + climb/descent multi-level winds
-    - Step-climb savings & CCAR-121.631 Redispatch contingency
+    - Weight-to-burn feedback + climb/descent multi-level winds + Trim Tank cruise drag savings
+    - Step-climb savings & dynamic CCAR-121.631 Redispatch DP contingency
     - 3% ERA / SCF contingency or Isolated Aerodrome 2-hour cruise reserve
-    - Dynamic taxi + APU burn
+    - Temperature-dependent Jet A-1 density & volumetric tank limit enforcement
     """
     perf = aircraft["performance"]
     lim = aircraft["limits"]
@@ -183,7 +330,8 @@ def solve_iterative_fuel_plan(
     base_burn_hr = float(perf["cruise_fuel_burn_kg_hr"])
     hold_burn_hr = float(perf["holding_fuel_kg_hr"])
     pf_mult = 1.0 + float(eff.get("performance_factor_pct", 0.0)) / 100.0
-    mel_burn_mult = float(eff["cruise_burn_multiplier"]) * pf_mult
+    trim_mult = max(0.97, 1.0 - max(0.0, float(trim_tank_drag_saving_pct)) / 100.0)
+    mel_burn_mult = float(eff["cruise_burn_multiplier"]) * pf_mult * trim_mult
     ci_fl_mult = float(route["ci_fl_burn_mult"])
 
     climb_wind_kt = float(route.get("climb_wind_comp_kt", route.get("wind_comp_kt", 0.0)))
@@ -197,7 +345,7 @@ def solve_iterative_fuel_plan(
     altn_eet_min = float(altn_eet_override_min if altn_eet_override_min is not None else route["altn_eet_min"])
     altn_hr = altn_eet_min / 60.0 if (alternate_required and not isolated_aerodrome) else 0.0
 
-    # Dynamic Taxi + APU ground burn (~120 kg/hr narrowbody, ~260 kg/hr widebody)
+    # Dynamic Taxi + APU ground burn
     apu_hr_kg = 260.0 if float(lim["mtow_kg"]) > 150000 else 120.0
     apu_burn_kg = round((max(0.0, apu_ground_min) / 60.0) * apu_hr_kg)
     taxi_fuel = (
@@ -207,17 +355,16 @@ def solve_iterative_fuel_plan(
         + apu_burn_kg * 0.35
     )
 
-    # CCAR-121.645 Isolated Aerodrome: 2 hours normal cruise fuel in lieu of alternate + final reserve
     if isolated_aerodrome:
         final_reserve = base_burn_hr * 2.0 * mel_burn_mult
     else:
-        final_reserve = hold_burn_hr * 0.5  # 30 minutes at 1500 ft holding speed
+        final_reserve = hold_burn_hr * 0.5
 
-    min_contingency = hold_burn_hr * (5.0 / 60.0)  # CCAR-121 / ICAO 5-min floor
+    min_contingency = hold_burn_hr * (5.0 / 60.0)
 
     trip_kg = climb_fuel + base_burn_hr * cruise_hr * ci_fl_mult * mel_burn_mult + descent_fuel - max(0.0, step_climb_saving_kg)
     altn_kg = (base_burn_hr * 0.92 * altn_hr + 220.0) if (alternate_required and not isolated_aerodrome) else 0.0
-    contingency_kg = max(min_contingency, trip_kg * contingency_pct * max(0.35, min(1.0, redispatch_contingency_frac)))
+    contingency_kg = max(min_contingency, trip_kg * contingency_pct * max(0.25, min(1.0, redispatch_contingency_frac)))
 
     iterations = 0
     weight_burn_mult = 1.0
@@ -230,7 +377,7 @@ def solve_iterative_fuel_plan(
         new_cruise_fuel = base_burn_hr * cruise_hr * ci_fl_mult * mel_burn_mult * weight_burn_mult
         new_trip = max(400.0, climb_fuel + new_cruise_fuel + descent_fuel - max(0.0, step_climb_saving_kg))
         new_altn = (base_burn_hr * 0.92 * weight_burn_mult * altn_hr + 220.0) if (alternate_required and not isolated_aerodrome) else 0.0
-        new_cont = max(min_contingency, new_trip * contingency_pct * max(0.35, min(1.0, redispatch_contingency_frac)))
+        new_cont = max(min_contingency, new_trip * contingency_pct * max(0.25, min(1.0, redispatch_contingency_frac)))
 
         if abs(new_trip - trip_kg) < 1.5 and abs(new_cont - contingency_kg) < 1.0:
             trip_kg, altn_kg, contingency_kg = new_trip, new_altn, new_cont
@@ -243,7 +390,16 @@ def solve_iterative_fuel_plan(
 
     avg_burn_rate = max(600.0, base_burn_hr * mel_burn_mult * weight_burn_mult)
     endurance_min = round((takeoff_fuel / avg_burn_rate) * 60.0)
-    max_fuel_kg = float(lim["max_fuel_kg"])
+
+    # Temperature-dependent Jet A-1 volumetric tank capacity enforcement
+    max_fuel_mass_kg = float(lim["max_fuel_kg"])
+    max_tank_volume_l = float(lim.get("max_fuel_volume_l", max_fuel_mass_kg / 0.804))
+    density = jet_a1_density_kg_l(fuel_temp_c)
+    volumetric_max_kg = round(max_tank_volume_l * density)
+    effective_max_fuel_kg = min(round(max_fuel_mass_kg), volumetric_max_kg)
+    block_fuel_volume_l = round(block_fuel / density)
+    volume_limited = volumetric_max_kg < round(max_fuel_mass_kg)
+    within_tank = (block_fuel <= max_fuel_mass_kg) and (block_fuel_volume_l <= max_tank_volume_l)
 
     return {
         "taxi_kg": round(taxi_fuel),
@@ -257,8 +413,15 @@ def solve_iterative_fuel_plan(
         "min_takeoff_fuel_kg": round(min_takeoff_fuel),
         "takeoff_fuel_kg": round(takeoff_fuel),
         "block_fuel_kg": round(block_fuel),
-        "max_fuel_kg": round(max_fuel_kg),
-        "within_tank_limit": block_fuel <= max_fuel_kg,
+        "max_fuel_kg": round(effective_max_fuel_kg),
+        "structural_max_fuel_kg": round(max_fuel_mass_kg),
+        "fuel_temp_c": round(float(fuel_temp_c), 1),
+        "fuel_density_kg_l": density,
+        "block_fuel_volume_l": block_fuel_volume_l,
+        "max_tank_volume_l": round(max_tank_volume_l),
+        "volumetric_max_fuel_kg": volumetric_max_kg,
+        "volume_limited": volume_limited,
+        "within_tank_limit": within_tank,
         "endurance_min": endurance_min,
         "performance_factor_pct": float(eff.get("performance_factor_pct", 0.0)),
         "weight_burn_multiplier": round(weight_burn_mult, 4),

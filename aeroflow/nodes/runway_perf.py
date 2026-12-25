@@ -103,7 +103,11 @@ class RunwayPerfNode(DispatchNode):
         wx = inputs["wx_data"]
         notam = inputs.get("notam_data") or {"by_airport": {}}
         by_apt = notam.get("by_airport", {})
-        actual_tow = (context or {}).get("actual_tow_kg")
+        ctx = context or {}
+        actual_tow = ctx.get("actual_tow_kg")
+        flap_param = str(ctx.get("flap_override") or params.get("flap_setting", "AUTO"))
+        dep_ntm = by_apt.get(task["dep"]["icao"])
+        dest_ntm = by_apt.get(task["dest"]["icao"])
 
         perf = solve_runway_performance(
             aircraft=ac,
@@ -111,8 +115,8 @@ class RunwayPerfNode(DispatchNode):
             dest_apt=task["dest"],
             dep_wx=wx["dep"],
             dest_wx=wx["dest"],
-            dep_notam=by_apt.get(task["dep"]["icao"]),
-            dest_notam=by_apt.get(task["dest"]["icao"]),
+            dep_notam=dep_ntm,
+            dest_notam=dest_ntm,
             dep_surface=str(params.get("dep_surface", "AUTO")),
             dest_surface=str(params.get("dest_surface", "AUTO")),
             dep_slope_pct=float(params.get("dep_slope_pct") or 0.0),
@@ -120,24 +124,28 @@ class RunwayPerfNode(DispatchNode):
             stopway_m=float(params.get("stopway_m") or 0.0),
             obstacle_height_ft=float(params.get("obstacle_height_ft") or 0.0),
             obstacle_dist_m=float(params.get("obstacle_dist_m") or 4000.0),
-            flap_setting=str(params.get("flap_setting", "AUTO")),
+            flap_setting=flap_param,
             packs_on=bool(params.get("packs_on", True)),
             anti_ice=str(params.get("anti_ice", "OFF")),
             actual_tow_kg=float(actual_tow) if actual_tow else None,
+            dep_snowtam=(dep_ntm or {}).get("snowtam_rcr"),
+            dest_snowtam=(dest_ntm or {}).get("snowtam_rcr"),
         )
 
         flex_lbl = f"FLX {perf['flex_temp_c']}°C" if perf["flex_temp_c"] is not None else "TOGA"
+        acr = perf["acr_pcr"]
         return {
             "rwy_perf": perf,
             "_kpi": [
                 {"k": "PERF MTOW", "v": f"{perf['operational_mtow_kg']} kg"},
                 {"k": "FLAP / THR", "v": f"{perf['selected_flap'].replace('FLAP_', 'F')} · {flex_lbl}"},
                 {"k": "V1/VR/V2", "v": f"{perf['v1_kt']}/{perf['vr_kt']}/{perf['v2_kt']}"},
-                {"k": "RWYCC", "v": f"{perf['dep_rwycc']} / {perf['dest_rwycc']}"},
+                {"k": "ACR / PCR", "v": f"{acr['aircraft_acr']:.0f}/{acr['runway_pcr']} ({perf['perf_model_source'][:5]})"},
             ],
             "_ui": perf,
             "_summary": (
-                f"MTOW {perf['operational_mtow_kg']}kg ({perf['to_limiting_factor']}) · "
-                f"{perf['selected_flap']} {flex_lbl} · V {perf['v1_kt']}/{perf['vr_kt']}/{perf['v2_kt']} · RWYCC {perf['dep_rwycc']}/{perf['dest_rwycc']}"
+                f"[{perf['perf_model_source']}] MTOW {perf['operational_mtow_kg']}kg ({perf['to_limiting_factor']}) · "
+                f"{perf['selected_flap']} {flex_lbl} · V {perf['v1_kt']}/{perf['vr_kt']}/{perf['v2_kt']} · "
+                f"eTOD {perf['etod_obstacles_checked']} obs · ACR {acr['aircraft_acr']:.0f}/PCR {acr['runway_pcr']}"
             ),
         }
