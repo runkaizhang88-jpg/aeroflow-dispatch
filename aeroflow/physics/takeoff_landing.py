@@ -99,6 +99,7 @@ def solve_runway_performance(
     dest_snowtam: Optional[Dict[str, Any]] = None,
     oem_scap_package: Optional[Dict[str, Any]] = None,
     pcr_override: Optional[Dict[str, Any]] = None,
+    dest_displaced_threshold_m: float = 0.0,
 ) -> Dict[str, Any]:
     """
     Compute full CCAR-121.189/191/195 takeoff & landing performance envelope using
@@ -287,7 +288,14 @@ def solve_runway_performance(
             flex_temp_c = cand_flex
 
     # Destination Landing Field Length Limit (LFL-MLW) & Approach Climb Limit
-    dest_lda_m = float((dest_notam or {}).get("lda_override_m") or dest_apt["longest_rwy_m"])
+    # Directional displaced threshold reduces landing LDA ONLY (full runway remains available for takeoff TORA)
+    base_dest_rwy_m = float((dest_notam or {}).get("lda_override_m") or dest_apt["longest_rwy_m"])
+    disp_thr_m = max(0.0, float(dest_displaced_threshold_m or dest_apt.get("displaced_threshold_m", 0.0)))
+    if (dest_notam or {}).get("lda_override_m"):
+        # NOTAM already declares exact revised LDA
+        dest_lda_m = base_dest_rwy_m
+    else:
+        dest_lda_m = max(800.0, base_dest_rwy_m - disp_thr_m)
     dest_da_ft = float(dest_wx.get("density_alt_ft", dest_apt["elev_ft"]))
     dest_wc = dest_wx.get("wind_components", {})
     dest_hw = float(dest_wc.get("headwind_kt", 0.0))
@@ -348,6 +356,7 @@ def solve_runway_performance(
         "segmented_slope_pct": round(eff_slope_pct, 3),
         "slope_profile": slope_analysis,
         "req_toda_m": best_eval["req_toda_m"],
+        "dest_displaced_threshold_m": round(disp_thr_m),
         "dest_lda_m": round(dest_lda_m),
         "req_lda_m": round(req_lda_at_struct_mlw),
         "dep_density_alt_ft": round(dep_da_ft),

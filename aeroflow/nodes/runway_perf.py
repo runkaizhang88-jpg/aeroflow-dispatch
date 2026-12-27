@@ -11,13 +11,13 @@ from aeroflow.physics.takeoff_landing import solve_runway_performance
 class RunwayPerfNode(DispatchNode):
     NODE_TYPE = "RunwayPerf"
     TITLE = "起降性能计算"
-    SUBTITLE = "GRF RWYCC · Flex · V-Speeds"
+    SUBTITLE = "BADA4/SCAP · eTOD · ACR/PCR · GRF"
     CATEGORY = "Performance & Fuel"
-    STANDARD_REF = "CCAR-25.121 / ICAO GRF / CCAR-121.189"
-    DESCRIPTION = "基于 ICAO GRF RWYCC 0–6 道面评估、净空道/停止道（CWY/SWY）、多襟翼自动择优、引气惩罚、刹车能量（VMBE）与胎速限制，输出受限 MTOW/MLW、灵活温度（Flex）及起飞 V1/VR/V2 速度。"
+    STANDARD_REF = "CCAR-25.121 / ICAO Annex 14,15 / GRF"
+    DESCRIPTION = "基于 EUROCONTROL BADA 4 / OEM SCAP、ICAO eTOD 障碍物净航迹、ACR/PCR 道面承重、GRF RWYCC 0–6 道面评估、净空道/停止道（CWY/SWY）、着陆内移入口与多襟翼择优，输出受限 MTOW/MLW、Flex 温度与 V1/VR/V2。"
     SPEC_NOTES = [
         "支持闭环耦合求解：接收实际收敛起飞全重（actual_tow_kg）后重算精确 Flex 减推力温度与 V1/VR/V2 速度。",
-        "RWYCC 0（积水冰面/摩擦系数极低）严格触发起降阻断门禁。",
+        "RWYCC 0（积水冰面/摩擦系数极低）与超限 ACR/PCR 严格触发不可豁免阻断门禁；着陆内移入口仅扣减对应着陆 LDA。",
     ]
     WIDGET = "rwy_perf_panel"
 
@@ -88,6 +88,7 @@ class RunwayPerfNode(DispatchNode):
         {"name": "dep_slope_pct", "label": "起飞跑道坡度 (+上坡/-下坡)", "type": "number", "default": 0.0, "min": -2.0, "max": 2.0, "step": 0.2, "unit": "%"},
         {"name": "clearway_m", "label": "起飞净空道 (CWY)", "type": "number", "default": 0, "min": 0, "max": 600, "step": 50, "unit": "m"},
         {"name": "stopway_m", "label": "起飞停止道 (SWY)", "type": "number", "default": 0, "min": 0, "max": 300, "step": 30, "unit": "m"},
+        {"name": "dest_displaced_threshold_m", "label": "着陆内移入口 (仅扣 LDA)", "type": "number", "default": 0, "min": 0, "max": 1200, "step": 50, "unit": "m"},
         {"name": "obstacle_height_ft", "label": "起飞净空障碍物高度", "type": "number", "default": 0, "min": 0, "max": 2000, "step": 50, "unit": "ft"},
         {"name": "obstacle_dist_m", "label": "障碍物距跑道端距离", "type": "number", "default": 4000, "min": 500, "max": 15000, "step": 500, "unit": "m"},
     ]
@@ -122,6 +123,7 @@ class RunwayPerfNode(DispatchNode):
             dep_slope_pct=float(params.get("dep_slope_pct") or 0.0),
             clearway_m=float(params.get("clearway_m") or 0.0),
             stopway_m=float(params.get("stopway_m") or 0.0),
+            dest_displaced_threshold_m=float(params.get("dest_displaced_threshold_m") or 0.0),
             obstacle_height_ft=float(params.get("obstacle_height_ft") or 0.0),
             obstacle_dist_m=float(params.get("obstacle_dist_m") or 4000.0),
             flap_setting=flap_param,

@@ -39,10 +39,23 @@ WX_CODES: Dict[str, Dict[str, Any]] = {
     "SN": {"desc": "Snow", "wet": True, "ts": False, "icing": True},
     "-SN": {"desc": "Light Snow", "wet": True, "ts": False, "icing": True},
     "SHSN": {"desc": "Snow Showers", "wet": True, "ts": False, "icing": True},
+    "SHRASN": {"desc": "Rain & Snow Showers", "wet": True, "ts": False, "icing": True},
+    "SNRA": {"desc": "Snow & Rain Mix", "wet": True, "ts": False, "icing": True},
+    "VCSH": {"desc": "Showers in Vicinity", "wet": False, "ts": False, "icing": False},
+    "BLSN": {"desc": "Blowing Snow", "wet": True, "ts": False, "icing": True},
+    "DRSN": {"desc": "Drifting Snow", "wet": True, "ts": False, "icing": True},
     "FG": {"desc": "Fog", "wet": False, "ts": False, "icing": False},
+    "BCFG": {"desc": "Patches of Fog", "wet": False, "ts": False, "icing": False},
+    "PRFG": {"desc": "Partial Fog", "wet": False, "ts": False, "icing": False},
+    "MIFG": {"desc": "Shallow Fog", "wet": False, "ts": False, "icing": False},
     "FZFG": {"desc": "Freezing Fog", "wet": False, "ts": False, "icing": True},
     "BR": {"desc": "Mist", "wet": False, "ts": False, "icing": False},
     "HZ": {"desc": "Haze", "wet": False, "ts": False, "icing": False},
+    "SQ": {"desc": "Squalls", "wet": False, "ts": True, "icing": False},
+    "SS": {"desc": "Sandstorm", "wet": False, "ts": False, "icing": False},
+    "DS": {"desc": "Duststorm", "wet": False, "ts": False, "icing": False},
+    "SA": {"desc": "Sand", "wet": False, "ts": False, "icing": False},
+    "DU": {"desc": "Widespread Dust", "wet": False, "ts": False, "icing": False},
 }
 
 SM_TO_M = 1609.34
@@ -53,14 +66,18 @@ def compute_runway_wind_components(
     wind_dir_deg: Optional[int],
     wind_speed_kt: int,
     gust_kt: Optional[int] = None,
-) -> Dict[str, float]:
+    wind_variable: bool = False,
+) -> Dict[str, Any]:
     """Decompose surface wind into runway headwind/tailwind and crosswind components."""
     if wind_dir_deg is None or wind_speed_kt <= 0:
+        peak_vrb = float(max(wind_speed_kt, gust_kt or 0)) if (wind_variable and wind_speed_kt > 0) else 0.0
         return {
             "headwind_kt": 0.0,
             "tailwind_kt": 0.0,
             "crosswind_kt": 0.0,
             "peak_crosswind_kt": 0.0,
+            "wind_variable": bool(wind_variable),
+            "variable_uncertainty_kt": round(peak_vrb, 1),
         }
     angle_rad = math.radians((wind_dir_deg - runway_hdg_deg + 540.0) % 360.0 - 180.0)
     hw = wind_speed_kt * math.cos(angle_rad)
@@ -72,6 +89,8 @@ def compute_runway_wind_components(
         "tailwind_kt": round(max(0.0, -hw), 1),
         "crosswind_kt": round(xw, 1),
         "peak_crosswind_kt": round(peak_xw, 1),
+        "wind_variable": False,
+        "variable_uncertainty_kt": 0.0,
     }
 
 
@@ -295,10 +314,18 @@ def parse_metar(
         rvr_reports.append({"runway": rwy_id, "rvr_m": rvr_m, "trend": rm.group(7) or "N", "raw": rm.group(0)})
     lowest_rvr_m = min((r["rvr_m"] for r in rvr_reports), default=None)
 
+    wind_variable = wind_dir_str == "VRB"
     wind_components = (
-        compute_runway_wind_components(runway_hdg_deg, wind_dir_deg, wind_kt, gust_kt)
+        compute_runway_wind_components(runway_hdg_deg, wind_dir_deg, wind_kt, gust_kt, wind_variable=wind_variable)
         if runway_hdg_deg is not None
-        else {"headwind_kt": 0.0, "tailwind_kt": 0.0, "crosswind_kt": 0.0, "peak_crosswind_kt": 0.0}
+        else {
+            "headwind_kt": 0.0,
+            "tailwind_kt": 0.0,
+            "crosswind_kt": 0.0,
+            "peak_crosswind_kt": 0.0,
+            "wind_variable": wind_variable,
+            "variable_uncertainty_kt": float(max(wind_kt, gust_kt or 0)) if wind_variable else 0.0,
+        }
     )
 
     expires_iso = iso_utc(obs_dt + timedelta(minutes=max_age_min)) if obs_dt else None
@@ -337,6 +364,7 @@ def parse_metar(
         "ceiling_m": ceiling_m,
         "wind_dir": wind_dir_str,
         "wind_dir_deg": wind_dir_deg,
+        "wind_variable": wind_variable,
         "wind_kt": wind_kt,
         "gust_kt": gust_kt,
         "wind_components": wind_components,

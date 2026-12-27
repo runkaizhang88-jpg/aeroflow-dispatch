@@ -27,6 +27,7 @@ CATEGORY_ORDER = [
     "Navigation & Policy",
     "Performance & Fuel",
     "Release & Analysis",
+    "Monitoring & Diversion",
 ]
 
 

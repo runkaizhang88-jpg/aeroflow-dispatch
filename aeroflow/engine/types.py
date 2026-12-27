@@ -23,6 +23,8 @@ SOCKET_TYPES: Dict[str, Dict[str, str]] = {
     "COMPLIANCE": {"label": "Release Gate", "label_zh": "放行审定", "color": "#ef4444"},
     "OFP_RELEASE": {"label": "OFP", "label_zh": "放行文件", "color": "#cbd5e1"},
     "DIFF_REPORT": {"label": "Comparison", "label_zh": "方案对比", "color": "#84cc16"},
+    "FLIGHT_WATCH": {"label": "Flight Watch", "label_zh": "空中监控", "color": "#f59e0b"},
+    "DIVERT_PLAN": {"label": "Diversion", "label_zh": "改航决策", "color": "#ec4899"},
 }
 
 

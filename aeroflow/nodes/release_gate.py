@@ -224,8 +224,9 @@ class ReleaseGateNode(DispatchNode):
                 "title": "4D 受限空域与 SIGMET 净空", "detail": "计划航路在各点高度层与飞越时间窗内均未侵入受限空域或 SIGMET。",
             })
 
-        # 6. WND-LIM: Surface Crosswind & Tailwind Envelope
+        # 6. WND-LIM: Surface Crosswind, Tailwind & VRB Variable Wind Envelope
         wind_fails: List[str] = []
+        wind_warns: List[str] = []
         for role_key, label in (("dep", task["dep"]["icao"]), ("dest", task["dest"]["icao"])):
             w = wx[role_key]
             wc = w["wind_components"]
@@ -234,10 +235,18 @@ class ReleaseGateNode(DispatchNode):
                 wind_fails.append(f"{label} 侧风 {wc['peak_crosswind_kt']}kt > 限值 {xw_lim:.0f}kt")
             if wc["tailwind_kt"] > eff["max_tailwind_kt"]:
                 wind_fails.append(f"{label} 顺风 {wc['tailwind_kt']}kt > 限值 {eff['max_tailwind_kt']:.0f}kt")
+            if w.get("wind_variable") and float(wc.get("variable_uncertainty_kt", w.get("wind_kt", 0))) >= 6.0:
+                vrb_spd = wc.get("variable_uncertainty_kt", w.get("wind_kt", 0))
+                wind_warns.append(f"{label} VRB 变向风 {vrb_spd}kt（风向不确定，侧风/顺风按保守零顶风评估）")
         if wind_fails:
             checks.append({
                 "code": "WND-LIM", "clause": "AFM Wind Envelope", "status": "FAIL",
                 "title": "跑道风分量超限", "detail": "；".join(wind_fails),
+            })
+        elif wind_warns:
+            checks.append({
+                "code": "WND-LIM", "clause": "AFM Wind Envelope (VRB)", "status": "WARN",
+                "title": "跑道变向风 (VRB) 不确定性提示", "detail": "；".join(wind_warns),
             })
         else:
             dxw = wx["dest"]["wind_components"]["peak_crosswind_kt"]
