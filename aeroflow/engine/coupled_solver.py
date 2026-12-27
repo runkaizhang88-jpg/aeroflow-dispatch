@@ -25,6 +25,7 @@ v4.0 Engineering Solution:
 from __future__ import annotations
 
 import copy
+import threading
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 
@@ -76,6 +77,8 @@ def _solve_continuous_branch(
     disable_step_climb: bool,
     max_iterations: int,
     tow_tolerance_kg: float,
+    on_iteration: Optional[Callable[[Dict[str, Any]], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
     """Run damped relaxation + cycle-guarded fixed-point convergence for one locked discrete branch."""
     tow_in = initial_tow
@@ -88,8 +91,11 @@ def _solve_continuous_branch(
     delta_tow = 99999.0
     trace: List[Dict[str, Any]] = []
     iterations = 0
+    branch_label = f"{flap_override or 'AUTO'}:{'NO_STEP' if disable_step_climb else 'STEP_OPT'}"
 
     for it in range(1, max_iterations + 1):
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Coupled solver cancelled by client disconnect.")
         iterations = it
         hints: Dict[str, Any] = {
             "actual_tow_kg": round(tow_in),
@@ -122,6 +128,19 @@ def _solve_continuous_branch(
                 "omega": round(omega, 2),
             }
         )
+        if on_iteration is not None:
+            on_iteration(
+                {
+                    "event": "coupled_iteration",
+                    "wb_id": wb_id,
+                    "branch_id": branch_label,
+                    "iteration": it,
+                    "tow_in_kg": round(tow_in),
+                    "tow_out_kg": round(tow_out),
+                    "delta_tow_kg": round(delta_tow, 1),
+                    "omega": round(omega, 2),
+                }
+            )
 
         if delta_tow <= tow_tolerance_kg:
             converged = True
@@ -195,6 +214,8 @@ def run_coupled_convergence(
     outputs_store: Dict[str, Dict[str, Any]],
     max_iterations: int = 6,
     tow_tolerance_kg: float = 25.0,
+    on_iteration: Optional[Callable[[Dict[str, Any]], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
     """
     Hybrid Discrete-Branch + Under-Relaxed Aitken Coupled Solver.
@@ -262,6 +283,8 @@ def run_coupled_convergence(
             disable_step_climb=no_step,
             max_iterations=max_iterations,
             tow_tolerance_kg=tow_tolerance_kg,
+            on_iteration=on_iteration,
+            cancel_event=cancel_event,
         )
         branch_results.append(res)
 

@@ -108,6 +108,7 @@ class AppSettings:
     max_metar_age_min: int = 90
     max_nodes_per_request: int = 200
     max_edges_per_request: int = 500
+    stream_timeout_sec: float = 90.0
     # Configurable external provider endpoints (supports commercial / self-hosted / WAFS feeds)
     noaa_base_url: str = "https://aviationweather.gov/api/data"
     open_meteo_url: str = "https://api.open-meteo.com/v1/forecast"
@@ -252,6 +253,7 @@ def load_settings() -> AppSettings:
         max_metar_age_min=int(os.environ.get("AEROFLOW_MAX_METAR_AGE_MIN", "90")),
         max_nodes_per_request=int(os.environ.get("AEROFLOW_MAX_NODES", "200")),
         max_edges_per_request=int(os.environ.get("AEROFLOW_MAX_EDGES", "500")),
+        stream_timeout_sec=max(5.0, min(600.0, float(os.environ.get("AEROFLOW_STREAM_TIMEOUT_SEC", "90")))),
         noaa_base_url=os.environ.get("AEROFLOW_NOAA_URL", "https://aviationweather.gov/api/data").strip().rstrip("/"),
         open_meteo_url=os.environ.get("AEROFLOW_OPEN_METEO_URL", "https://api.open-meteo.com/v1/forecast").strip(),
         open_meteo_api_key=os.environ.get("AEROFLOW_OPEN_METEO_API_KEY", "").strip(),

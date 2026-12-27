@@ -5,13 +5,16 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import queue
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import Depends, FastAPI, HTTPException
+import anyio
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -29,7 +32,7 @@ from aeroflow.config import AppSettings, load_settings
 from aeroflow.data_store import get_registry_versions, load_airports_with_meta, load_navdata_with_meta
 from aeroflow.engine.layout import compute_layered_layout
 from aeroflow.engine.registry import NodeRegistry
-from aeroflow.engine.runner import DAGExecutionEngine, GraphValidationError
+from aeroflow.engine.runner import DAGExecutionEngine, ExecutionCancelledError, GraphValidationError
 from aeroflow.occ.arinc633 import export_arinc633_xml, parse_arinc633_xml
 from aeroflow.observability import METRICS
 from aeroflow.physics.arinc424 import parse_arinc424_records
@@ -450,6 +453,91 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @application.post("/api/execute/stream")
+    async def execute_workflow_stream(
+        req: ExecutePayload,
+        request: Request,
+        principal: Principal = ops_auth,
+    ) -> StreamingResponse:
+        """
+        Real-time Server-Sent Events (SSE) streaming DAG execution endpoint.
+        Pushes per-node start/done/error and coupled-solver iteration telemetry live,
+        with client-disconnect cancellation and bounded timeout protection.
+        """
+        nodes = req.workflow.get("nodes", [])
+        edges = req.workflow.get("edges", [])
+        if len(nodes) > cfg.max_nodes_per_request:
+            raise HTTPException(status_code=413, detail=f"Workflow exceeds max node limit ({cfg.max_nodes_per_request}).")
+        if len(edges) > cfg.max_edges_per_request:
+            raise HTTPException(status_code=413, detail=f"Workflow exceeds max edge limit ({cfg.max_edges_per_request}).")
+
+        ev_queue: queue.Queue = queue.Queue()
+        cancel_ev = threading.Event()
+        sentinel = object()
+
+        def on_event(ev: Dict[str, Any]) -> None:
+            if not cancel_ev.is_set():
+                ev_queue.put(ev)
+
+        def worker() -> None:
+            try:
+                res = engine.execute(
+                    req.workflow,
+                    force_recompute=req.force_recompute,
+                    reference_utc=req.reference_utc,
+                    force_refresh_external=req.force_refresh_external,
+                    on_event=on_event,
+                    cancel_event=cancel_ev,
+                )
+                if not cancel_ev.is_set():
+                    ev_queue.put({"event": "final", "result": res})
+            except ExecutionCancelledError:
+                pass
+            except GraphValidationError as exc:
+                ev_queue.put({"event": "error", "status_code": 400, "detail": str(exc)})
+            except KeyError as exc:
+                ev_queue.put({"event": "error", "status_code": 404, "detail": str(exc)})
+            except Exception as exc:
+                ev_queue.put({"event": "error", "status_code": 500, "detail": str(exc)})
+            finally:
+                ev_queue.put(sentinel)
+
+        threading.Thread(target=worker, daemon=True, name="aeroflow-sse-worker").start()
+
+        async def event_generator():
+            deadline = time.monotonic() + float(cfg.stream_timeout_sec)
+            try:
+                while True:
+                    if await request.is_disconnected():
+                        cancel_ev.set()
+                        break
+                    remain = deadline - time.monotonic()
+                    if remain <= 0:
+                        cancel_ev.set()
+                        yield f"data: {json.dumps({'event': 'error', 'status_code': 504, 'detail': 'Stream execution timed out.'}, ensure_ascii=False)}\n\n"
+                        break
+                    try:
+                        item = await anyio.to_thread.run_sync(lambda: ev_queue.get(timeout=min(0.25, max(0.05, remain))))
+                    except queue.Empty:
+                        continue
+                    if item is sentinel:
+                        break
+                    yield f"data: {json.dumps(item, ensure_ascii=False, default=str)}\n\n"
+                    if isinstance(item, dict) and item.get("event") in ("final", "error"):
+                        break
+            finally:
+                cancel_ev.set()
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     # ---------------- Persistent OFP Releases, Ed25519 PKI Dual Sign-Off, Overrides & Flight Following ----------------
 

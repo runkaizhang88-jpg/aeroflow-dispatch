@@ -11,10 +11,11 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import threading
 import time
 from collections import defaultdict, deque
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from aeroflow.adapters.base import iso_utc, parse_iso_utc, utc_now
 from aeroflow.data_store import get_registry_versions
@@ -22,9 +23,15 @@ from aeroflow.engine.coupled_solver import find_coupled_chains, run_coupled_conv
 from aeroflow.engine.registry import NodeRegistry
 from aeroflow.observability import METRICS
 
+MAX_NODE_CACHE_ENTRIES = 512
+
 
 class GraphValidationError(ValueError):
     """Raised when a workflow violates DAG acyclicity, port typing, or required inputs."""
+
+
+class ExecutionCancelledError(RuntimeError):
+    """Raised when a streaming workflow execution is cancelled via client disconnect or timeout."""
 
 
 def compute_digest(payload: Any) -> str:
@@ -54,6 +61,8 @@ class DAGExecutionEngine:
         allow_live_fetch: Optional[bool] = None,
         force_refresh_external: bool = False,
         enable_coupled_convergence: bool = True,
+        on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
         if force_recompute:
             self.clear_cache()
@@ -161,6 +170,14 @@ class DAGExecutionEngine:
         cached_nids: set[str] = set()
         total_evaluations = 0
 
+        def _emit(payload: Dict[str, Any]) -> None:
+            if on_event is not None:
+                on_event(payload)
+
+        def _check_cancel() -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ExecutionCancelledError("Workflow execution cancelled by client.")
+
         def _cache_entry_valid_for_time(cached_entry: Dict[str, Any]) -> bool:
             valid_until_str = cached_entry.get("cache_valid_until_utc")
             if not valid_until_str:
@@ -168,8 +185,16 @@ class DAGExecutionEngine:
             vu_dt = parse_iso_utc(str(valid_until_str))
             return vu_dt is None or ref_dt < vu_dt
 
-        def _run_single_node(nid: str, *, allow_cache: bool, extra_ctx: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        def _run_single_node(
+            nid: str,
+            *,
+            allow_cache: bool,
+            extra_ctx: Optional[Dict[str, Any]] = None,
+            phase: str = "topo",
+            step_index: int = 0,
+        ) -> Dict[str, Any]:
             nonlocal total_evaluations
+            _check_cancel()
             inst = instances[nid]
             params = self._resolve_params(inst, node_map[nid].get("params", {}))
             node_ctx = {**context, **(extra_ctx or {})}
@@ -207,6 +232,19 @@ class DAGExecutionEngine:
                 }
             )
 
+            if phase != "coupled":
+                _emit(
+                    {
+                        "event": "node_start",
+                        "node_id": nid,
+                        "node_type": inst.NODE_TYPE,
+                        "title": inst.TITLE,
+                        "phase": phase,
+                        "index": step_index,
+                        "total": len(topo_order),
+                    }
+                )
+
             cached = self._cache.get(nid)
             if (
                 allow_cache
@@ -236,12 +274,39 @@ class DAGExecutionEngine:
                     "provenance": prov,
                     "outputs": self._format_outputs(inst, outputs_store[nid]),
                 }
+                if phase != "coupled":
+                    _emit(
+                        {
+                            "event": "node_done",
+                            "node_id": nid,
+                            "node_type": inst.NODE_TYPE,
+                            "title": inst.TITLE,
+                            "phase": phase,
+                            "index": step_index,
+                            "total": len(topo_order),
+                            "status": "CACHED",
+                            "cache_hit": True,
+                            "duration_ms": 0.0,
+                            "summary": cached["summary"],
+                            "kpi": cached["kpi"],
+                        }
+                    )
                 return results[nid]
 
             t0 = time.perf_counter()
             try:
                 raw = inst.execute(resolved_inputs, params, node_ctx)
             except Exception as exc:
+                _emit(
+                    {
+                        "event": "node_error",
+                        "node_id": nid,
+                        "node_type": inst.NODE_TYPE,
+                        "title": inst.TITLE,
+                        "phase": phase,
+                        "error": str(exc),
+                    }
+                )
                 raise RuntimeError(f"[{inst.TITLE}] execution failed: {exc}") from exc
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             executed_nids.add(nid)
@@ -271,6 +336,8 @@ class DAGExecutionEngine:
             }
             if allow_cache:
                 self._cache[nid] = entry
+                while len(self._cache) > MAX_NODE_CACHE_ENTRIES:
+                    self._cache.pop(next(iter(self._cache)))
             outputs_store[nid] = copy.deepcopy(clean_out)
             if prov:
                 provenance_by_node[nid] = {"node_id": nid, "title": inst.TITLE, **prov}
@@ -288,11 +355,37 @@ class DAGExecutionEngine:
                 "provenance": prov,
                 "outputs": self._format_outputs(inst, outputs_store[nid]),
             }
+            if phase != "coupled":
+                _emit(
+                    {
+                        "event": "node_done",
+                        "node_id": nid,
+                        "node_type": inst.NODE_TYPE,
+                        "title": inst.TITLE,
+                        "phase": phase,
+                        "index": step_index,
+                        "total": len(topo_order),
+                        "status": "EXECUTED",
+                        "cache_hit": False,
+                        "duration_ms": elapsed_ms,
+                        "summary": entry["summary"],
+                        "kpi": entry["kpi"],
+                    }
+                )
             return results[nid]
 
+        _emit(
+            {
+                "event": "start",
+                "total_nodes": len(topo_order),
+                "order": topo_order,
+                "reference_utc": context["reference_utc"],
+            }
+        )
+
         # Pass 1: Standard topological pass
-        for nid in topo_order:
-            _run_single_node(nid, allow_cache=True)
+        for idx, nid in enumerate(topo_order, start=1):
+            _run_single_node(nid, allow_cache=True, phase="topo", step_index=idx)
 
         # Pass 2: Bidirectional Closed-Loop Coupled Convergence (Route <-> RunwayPerf <-> Fuel <-> W&B)
         # Only triggers when upstream nodes were freshly executed (preserves 100% cache hit on identical replays)
@@ -302,14 +395,17 @@ class DAGExecutionEngine:
             chains = find_coupled_chains(topo_order, node_types, incoming)
             downstream_to_refresh: List[str] = []
             for ch in chains:
+                _check_cancel()
                 chain_ids = [x for x in (ch["route"], ch["rwy"], ch["fuel"], ch["wb"]) if x]
                 if any(not results[cid]["cache_hit"] for cid in chain_ids):
                     rep = run_coupled_convergence(
                         chain=ch,
                         execute_node_fn=lambda target_nid, hints: _run_single_node(
-                            target_nid, allow_cache=False, extra_ctx=hints
+                            target_nid, allow_cache=False, extra_ctx=hints, phase="coupled"
                         ),
                         outputs_store=outputs_store,
+                        on_iteration=_emit,
+                        cancel_event=cancel_event,
                     )
                     coupled_reports.append(rep)
                     wb_nid = ch.get("wb")
@@ -319,7 +415,7 @@ class DAGExecutionEngine:
                         if isinstance(results[wb_nid].get("outputs", {}).get("loadsheet", {}).get("value"), dict):
                             results[wb_nid]["outputs"]["loadsheet"]["value"]["coupled_convergence"] = copy.deepcopy(rep)
                     max_coupled_iters = max(max_coupled_iters, int(rep.get("iterations", 1)))
-                    # Mark downstream ReleaseGate / OFPBuilder / ScenarioDiff nodes to refresh with converged outputs
+                    # Mark downstream ReleaseGate / OFPBuilder / ScenarioDiff / FlightWatch / Divert nodes to refresh
                     q_down = deque(chain_ids)
                     seen_down = set(chain_ids)
                     while q_down:
@@ -331,9 +427,9 @@ class DAGExecutionEngine:
                                     downstream_to_refresh.append(nxt)
                                 q_down.append(nxt)
             if downstream_to_refresh:
-                for nid in topo_order:
+                for idx, nid in enumerate(topo_order, start=1):
                     if nid in downstream_to_refresh:
-                        _run_single_node(nid, allow_cache=False)
+                        _run_single_node(nid, allow_cache=False, phase="refresh", step_index=idx)
 
         provenance_ledger = [provenance_by_node[nid] for nid in topo_order if nid in provenance_by_node]
         total_ms = round((time.perf_counter() - started) * 1000.0, 2)
