@@ -124,7 +124,7 @@ class TestSecurityRBACAndDualSignoff(unittest.TestCase):
             code, hdrs, body = asgi_request(app, "GET", "/api/health")
             self.assertEqual(code, 200)
             payload = json.loads(body)
-            self.assertEqual(payload["node_count"], 15)
+            self.assertEqual(payload["node_count"], 17)
             self.assertEqual(payload["storage_engine"], "sqlite-wal")
             self.assertEqual(hdrs.get("x-frame-options"), "DENY")
 
@@ -133,7 +133,7 @@ class TestSecurityRBACAndDualSignoff(unittest.TestCase):
 
             code_ok, _, body_ok = asgi_request(app, "GET", "/api/nodes", headers={"Authorization": f"Bearer {secret}"})
             self.assertEqual(code_ok, 200)
-            self.assertEqual(len(json.loads(body_ok)["nodes"]), 15)
+            self.assertEqual(len(json.loads(body_ok)["nodes"]), 17)
 
             code_res, _, body_res = asgi_request(app, "GET", "/api/resilience/status", headers={"X-API-Key": secret})
             self.assertEqual(code_res, 200)

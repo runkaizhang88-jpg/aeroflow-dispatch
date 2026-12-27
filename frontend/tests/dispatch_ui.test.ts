@@ -237,3 +237,60 @@ test("esc prevents HTML/XSS injection and shortUtc formats ISO timestamps", () =
   assert.equal(shortUtc("2026-12-24T17:30:00Z"), "12-24T17:30Z");
   assert.equal(shortUtc(null), "-");
 });
+
+import { parseSseChunks, rankNodeSchemas } from "../src/sse";
+import type { NodeSchema } from "../src/types";
+
+test("parseSseChunks handles split network frames, CRLF, and preserves incomplete trailing buffer", () => {
+  const chunk1 = 'data: {"event":"start","total_nodes":3}\r\n\r\ndata: {"event":"node_start","node_id":"n1"';
+  const r1 = parseSseChunks(chunk1);
+  assert.equal(r1.events.length, 1);
+  assert.equal(r1.events[0].event, "start");
+  assert.equal(r1.events[0].total_nodes, 3);
+  assert.ok(r1.remainder.includes('"node_id":"n1"'));
+
+  const chunk2 = r1.remainder + ',"title":"FlightWatch"}\n\n: heartbeat\n\ndata: {"event":"coupled_iteration","iteration":2,"delta_tow_kg":11.5}\n\n';
+  const r2 = parseSseChunks(chunk2);
+  assert.equal(r2.events.length, 2);
+  assert.equal(r2.events[0].event, "node_start");
+  assert.equal(r2.events[0].node_id, "n1");
+  assert.equal(r2.events[1].event, "coupled_iteration");
+  assert.equal(r2.events[1].delta_tow_kg, 11.5);
+  assert.equal(r2.remainder, "");
+});
+
+test("parseSseChunks safely skips malformed JSON frames without throwing", () => {
+  const res = parseSseChunks('data: {broken_json}\n\ndata: {"event":"node_done","node_id":"wx","cache_hit":true}\n\n');
+  assert.equal(res.events.length, 1);
+  assert.equal(res.events[0].node_id, "wx");
+  assert.equal(res.events[0].cache_hit, true);
+});
+
+test("rankNodeSchemas ranks prefix/exact node_type and title matches ahead of broad substring hits", () => {
+  const mk = (node_type: string, title: string, subtitle: string, category: string): NodeSchema => ({
+    node_type,
+    title,
+    subtitle,
+    category,
+    standard_ref: "ICAO Annex 6",
+    description: "",
+    spec_notes: [],
+    inputs: [],
+    outputs: [],
+    params: [],
+  });
+  const list = [
+    mk("RouteNavlog", "4D 航路领航", "4D A* · Divert ETP", "Navigation & Policy"),
+    mk("DivertDecision", "空中改航决策", "4D Reachability · ACR/PCR", "Monitoring & Diversion"),
+    mk("FlightWatch", "空中运行监控", "4D Navlog Watch · MIN/MAYDAY FUEL", "Monitoring & Diversion"),
+  ];
+  const ranked = rankNodeSchemas(list, "divert");
+  assert.equal(ranked.length, 2);
+  assert.equal(ranked[0].node_type, "DivertDecision");
+
+  const multi = rankNodeSchemas(list, "mayday 监控");
+  assert.equal(multi.length, 1);
+  assert.equal(multi[0].node_type, "FlightWatch");
+
+  assert.equal(rankNodeSchemas(list, "").length, 3);
+});

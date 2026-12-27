@@ -26,14 +26,16 @@ class TestDAGAndSafetyInvariants(unittest.TestCase):
         self.registry.discover()
         self.engine = DAGExecutionEngine(self.registry, allow_live_fetch=False)
 
-    def test_plugin_discovery_15_modules(self) -> None:
+    def test_plugin_discovery_17_modules(self) -> None:
         schema = self.registry.schemas()
         self.assertEqual(schema["errors"], [])
-        self.assertEqual(len(schema["nodes"]), 15)
+        self.assertEqual(len(schema["nodes"]), 17)
         node_types = {n["node_type"] for n in schema["nodes"]}
         self.assertIn("PayloadManifest", node_types)
         self.assertIn("UpperAirGrid", node_types)
         self.assertIn("RunwayPerf", node_types)
+        self.assertIn("FlightWatch", node_types)
+        self.assertIn("DivertDecision", node_types)
 
     def test_standard_trunk_and_incremental_cache(self) -> None:
         wf = load_preset("01_trunk_standard_zbaa_zsss.json")

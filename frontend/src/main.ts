@@ -4,7 +4,7 @@
 
 import {
   clearCacheApi,
-  executeWorkflowApi,
+  executeWorkflowStreamApi,
   fetchHealth,
   fetchPrincipal,
   fetchSchemas,
@@ -23,9 +23,12 @@ import {
   renderNodes,
   runAutoLayout,
   screenToStage,
+  setNodeLiveStatus,
   zoomCenter,
 } from "./canvas";
+import { closeContextMenu, showContextMenu } from "./context_menu";
 import { renderInspector } from "./inspector";
+import { rankNodeSchemas } from "./sse";
 import {
   archiveCurrentRelease,
   initOfpModalCallbacks,
@@ -218,6 +221,10 @@ function renderSocketLegend(): void {
 
 /* -------------------- Execution -------------------- */
 
+let _isExecuting = false;
+let _paletteMatches: NodeSchema[] = [];
+let _paletteFocusIdx = 0;
+
 function scheduleAutoRun(): void {
   if (!getDom().chkAutoRun.checked) return;
   if (state.autoTimer !== null) window.clearTimeout(state.autoTimer);
@@ -227,11 +234,37 @@ function scheduleAutoRun(): void {
 }
 
 async function executeGraph(force = false, refreshExternal = false): Promise<void> {
+  if (_isExecuting) return;
+  _isExecuting = true;
   const dom = getDom();
   dom.btnRun.classList.add("is-busy");
+  dom.btnForceRun.classList.add("is-busy");
   dom.btnRefreshLive.classList.add("is-busy");
+  dom.btnRun.disabled = true;
+  dom.btnForceRun.disabled = true;
+  dom.btnRefreshLive.disabled = true;
   try {
-    const resp = await executeWorkflowApi(state.workflow, force, refreshExternal);
+    const resp = await executeWorkflowStreamApi(
+      state.workflow,
+      force,
+      refreshExternal,
+      (ev) => {
+        if (ev.event === "node_start" && ev.node_id) {
+          setNodeLiveStatus(ev.node_id, "running", "RUN...");
+          dom.telemetryPill.innerHTML = `<span class="tele-run">SSE ${ev.index || 0}/${ev.total || state.workflow.nodes.length}</span><span>·</span><span>${esc(ev.title || ev.node_type || "")}</span>`;
+        } else if (ev.event === "node_done" && ev.node_id) {
+          setNodeLiveStatus(
+            ev.node_id,
+            ev.cache_hit ? "cached" : "executed",
+            ev.cache_hit ? "CACHE" : `${ev.duration_ms ?? 0}ms`
+          );
+        } else if (ev.event === "node_error" && ev.node_id) {
+          setNodeLiveStatus(ev.node_id, "error", "ERR");
+        } else if (ev.event === "coupled_iteration") {
+          dom.telemetryPill.innerHTML = `<span class="tele-run">COUPLED IT#${ev.iteration || 1}</span><span>·</span><span>Δ${ev.delta_tow_kg ?? 0}kg</span>`;
+        }
+      }
+    );
     state.results = resp.results || {};
     state.telemetry = resp.telemetry || null;
     state.provenanceLedger = resp.provenance_ledger || [];
@@ -259,25 +292,32 @@ async function executeGraph(force = false, refreshExternal = false): Promise<voi
         <span>#${esc(t.audit_hash.slice(0, 6))}</span>
       `;
       if (refreshExternal) {
-        toast(`外部实况已刷新并重算完成 (${t.total_ms}ms)`, "success");
+        toast(`外部实况已刷新并流式重算完成 (${t.total_ms}ms)`, "success");
       } else if (t.cached_count > 0 && t.executed_count > 0) {
-        toast(`Incremental run: ${t.cached_count} cached, ${t.executed_count} recomputed (${t.total_ms}ms)`, "success");
+        toast(`Incremental SSE run: ${t.cached_count} cached, ${t.executed_count} recomputed (${t.total_ms}ms)`, "success");
       }
     }
   } catch (err) {
     toast(err instanceof Error ? err.message : String(err), "error", 5000);
   } finally {
+    _isExecuting = false;
     dom.btnRun.classList.remove("is-busy");
+    dom.btnForceRun.classList.remove("is-busy");
     dom.btnRefreshLive.classList.remove("is-busy");
+    dom.btnRun.disabled = false;
+    dom.btnForceRun.disabled = false;
+    dom.btnRefreshLive.disabled = false;
   }
 }
 
-/* -------------------- Command Palette -------------------- */
+/* -------------------- Command Palette (Tab / Ctrl+K / Double-Click) -------------------- */
 
 function openPalette(stagePos: { x: number; y: number } | null = null): void {
+  closeContextMenu();
   const dom = getDom();
   state.paletteStagePos = stagePos;
   dom.paletteInput.value = "";
+  _paletteFocusIdx = 0;
   renderPaletteItems("");
   dom.paletteBackdrop.hidden = false;
   dom.paletteInput.focus();
@@ -285,15 +325,13 @@ function openPalette(stagePos: { x: number; y: number } | null = null): void {
 
 function renderPaletteItems(query: string): void {
   const dom = getDom();
-  const q = query.trim().toLowerCase();
-  const matches = state.schemaList.filter((s) =>
-    `${s.title} ${s.subtitle} ${s.node_type} ${s.category}`.toLowerCase().includes(q)
-  );
+  _paletteMatches = rankNodeSchemas(state.schemaList, query);
+  _paletteFocusIdx = Math.min(_paletteFocusIdx, Math.max(0, _paletteMatches.length - 1));
   dom.paletteList.innerHTML = "";
-  for (const s of matches) {
+  _paletteMatches.forEach((s, idx) => {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "palette-row";
+    btn.className = `palette-row${idx === _paletteFocusIdx ? " is-focused" : ""}`;
     btn.innerHTML = `
       <div>
         <div style="font-weight:600;font-size:12.5px">${esc(s.title)}</div>
@@ -301,12 +339,18 @@ function renderPaletteItems(query: string): void {
       </div>
       <span class="mono-chip">${esc(s.category)}</span>
     `;
+    btn.addEventListener("mouseenter", () => {
+      _paletteFocusIdx = idx;
+      dom.paletteList.querySelectorAll(".palette-row").forEach((el, i) => {
+        el.classList.toggle("is-focused", i === idx);
+      });
+    });
     btn.addEventListener("click", () => {
       dom.paletteBackdrop.hidden = true;
       addNode(s.node_type, state.paletteStagePos);
     });
     dom.paletteList.appendChild(btn);
-  }
+  });
 }
 
 /* -------------------- Export / Import -------------------- */
@@ -466,9 +510,34 @@ function bindEvents(): void {
     if (e.target === dom.releasesBackdrop) dom.releasesBackdrop.hidden = true;
   });
 
-  // Command palette
+  // Command palette (Ctrl+K / Tab / Double-Click + Arrow/Enter navigation)
   dom.btnPalette.addEventListener("click", () => openPalette(null));
-  dom.paletteInput.addEventListener("input", () => renderPaletteItems(dom.paletteInput.value));
+  dom.paletteInput.addEventListener("input", () => {
+    _paletteFocusIdx = 0;
+    renderPaletteItems(dom.paletteInput.value);
+  });
+  dom.paletteInput.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (_paletteMatches.length > 0) {
+        _paletteFocusIdx = (_paletteFocusIdx + 1) % _paletteMatches.length;
+        renderPaletteItems(dom.paletteInput.value);
+      }
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (_paletteMatches.length > 0) {
+        _paletteFocusIdx = (_paletteFocusIdx - 1 + _paletteMatches.length) % _paletteMatches.length;
+        renderPaletteItems(dom.paletteInput.value);
+      }
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      const picked = _paletteMatches[_paletteFocusIdx];
+      if (picked) {
+        dom.paletteBackdrop.hidden = true;
+        addNode(picked.node_type, state.paletteStagePos);
+      }
+    }
+  });
   dom.paletteBackdrop.addEventListener("click", (e) => {
     if (e.target === dom.paletteBackdrop) dom.paletteBackdrop.hidden = true;
   });
@@ -490,12 +559,31 @@ function bindEvents(): void {
     if (f && f.name.endsWith(".json")) importFile(f);
   });
 
-  // Canvas pan & double-click palette
+  // Canvas pan, right-click context menu & double-click palette
   dom.viewport.addEventListener("mousedown", (e) => {
     if ((e.target as HTMLElement).closest(".node-card")) return;
     if (e.button !== 0 && e.button !== 1) return;
     state.panning = { sx: e.clientX, sy: e.clientY, ox: state.view.x, oy: state.view.y };
     dom.viewport.classList.add("is-panning");
+  });
+  dom.viewport.addEventListener("contextmenu", (e) => {
+    if ((e.target as HTMLElement).closest(".node-card")) return;
+    e.preventDefault();
+    const pt = screenToStage(e.clientX, e.clientY);
+    const dropPos = { x: Math.round(pt.x), y: Math.round(pt.y) };
+    showContextMenu(e.clientX, e.clientY, [
+      { label: "在此处添加节点...", shortcut: "Tab", onSelect: () => openPalette(dropPos) },
+      { label: "流式执行工作流 (SSE)", shortcut: "Ctrl+↵", onSelect: () => void executeGraph(false, false) },
+      { label: "强制全量重算", onSelect: () => void executeGraph(true, false) },
+      { label: "拓扑层级自动排版", dividerBefore: true, onSelect: () => void runAutoLayout() },
+      { label: "适应画布视图", shortcut: "F", onSelect: fitView },
+      {
+        label: "清除节点执行缓存",
+        onSelect: () => {
+          void clearCacheApi().then(() => toast("Execution cache cleared", "info"));
+        },
+      },
+    ]);
   });
   dom.viewport.addEventListener("dblclick", (e) => {
     if ((e.target as HTMLElement).closest(".node-card")) return;
@@ -561,6 +649,11 @@ function bindEvents(): void {
       openPalette(null);
       return;
     }
+    if (!editing && e.key === "Tab" && dom.ofpBackdrop.hidden && dom.releasesBackdrop.hidden && dom.authBackdrop.hidden) {
+      e.preventDefault();
+      openPalette(null);
+      return;
+    }
     if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
       e.preventDefault();
       void executeGraph(false);
@@ -570,6 +663,7 @@ function bindEvents(): void {
       dom.paletteBackdrop.hidden = true;
       dom.ofpBackdrop.hidden = true;
       dom.releasesBackdrop.hidden = true;
+      closeContextMenu();
       clearWire();
       return;
     }

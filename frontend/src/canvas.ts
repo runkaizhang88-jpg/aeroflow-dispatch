@@ -3,6 +3,7 @@
    ========================================================================== */
 
 import { autoLayoutApi } from "./api";
+import { showContextMenu } from "./context_menu";
 import { renderInstrument } from "./instruments";
 import { esc, getDom, state, toast, uid } from "./state";
 import type { WorkflowNode } from "./types";
@@ -63,6 +64,34 @@ export function addNode(nodeType: string, customPos: { x: number; y: number } | 
   });
 }
 
+export function duplicateNode(nodeId: string): void {
+  const orig = state.workflow.nodes.find((n) => n.id === nodeId);
+  if (!orig) return;
+  const clone: WorkflowNode = {
+    id: uid("n"),
+    type: orig.type,
+    position: { x: Math.round(orig.position.x + 36), y: Math.round(orig.position.y + 36) },
+    params: JSON.parse(JSON.stringify(orig.params || {})),
+  };
+  state.workflow.nodes.push(clone);
+  state.selectedNodeId = clone.id;
+  renderNodes();
+  requestAnimationFrame(() => {
+    renderEdges();
+    _callbacks.onRenderInspector();
+  });
+  toast(`已复制节点 ${state.schemas[orig.type]?.title || orig.type}`, "info", 1800);
+}
+
+export function disconnectNodeEdges(nodeId: string): void {
+  const before = state.workflow.edges.length;
+  state.workflow.edges = state.workflow.edges.filter((e) => e.source !== nodeId && e.target !== nodeId);
+  if (state.workflow.edges.length !== before) {
+    renderEdges();
+    toast("已断开该节点全部连线", "info", 1600);
+  }
+}
+
 export function removeNode(nodeId: string): void {
   state.workflow.nodes = state.workflow.nodes.filter((n) => n.id !== nodeId);
   state.workflow.edges = state.workflow.edges.filter((e) => e.source !== nodeId && e.target !== nodeId);
@@ -73,6 +102,28 @@ export function removeNode(nodeId: string): void {
     renderEdges();
     _callbacks.onRenderInspector();
   });
+}
+
+export function setNodeLiveStatus(
+  nodeId: string,
+  liveState: "running" | "executed" | "cached" | "error",
+  label?: string
+): void {
+  const card = getDom().nodesLayer.querySelector<HTMLElement>(`.node-card[data-node-id="${CSS.escape(nodeId)}"]`);
+  if (!card) return;
+  card.classList.toggle("is-running", liveState === "running");
+  const chip = card.querySelector<HTMLElement>(".exec-chip");
+  if (!chip) return;
+  chip.className = `exec-chip ${liveState}`;
+  if (liveState === "running") {
+    chip.textContent = label || "RUN...";
+  } else if (liveState === "cached") {
+    chip.textContent = "CACHE";
+  } else if (liveState === "error") {
+    chip.textContent = "ERR";
+  } else {
+    chip.textContent = label || "OK";
+  }
 }
 
 export function syncSelectionHighlight(): void {
@@ -102,9 +153,16 @@ function buildNodeElement(node: WorkflowNode): HTMLDivElement | null {
   card.dataset.nodeId = node.id;
   if (
     schema.widget &&
-    ["route_map", "fuel_bar", "cg_envelope", "compliance_matrix", "scenario_diff", "rwy_perf_panel"].includes(
-      schema.widget
-    )
+    [
+      "route_map",
+      "fuel_bar",
+      "cg_envelope",
+      "compliance_matrix",
+      "scenario_diff",
+      "rwy_perf_panel",
+      "flight_watch_panel",
+      "divert_panel",
+    ].includes(schema.widget)
   ) {
     card.classList.add("is-instrument");
   }
@@ -122,6 +180,18 @@ function buildNodeElement(node: WorkflowNode): HTMLDivElement | null {
       syncSelectionHighlight();
       _callbacks.onRenderInspector();
     }
+  });
+  card.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    state.selectedNodeId = node.id;
+    syncSelectionHighlight();
+    _callbacks.onRenderInspector();
+    showContextMenu(e.clientX, e.clientY, [
+      { label: `复制节点 · ${schema.title}`, shortcut: "Dup", onSelect: () => duplicateNode(node.id) },
+      { label: "断开该节点全部连线", onSelect: () => disconnectNodeEdges(node.id) },
+      { label: "删除节点", shortcut: "Del", danger: true, dividerBefore: true, onSelect: () => removeNode(node.id) },
+    ]);
   });
 
   // 1. Header

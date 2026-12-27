@@ -28,7 +28,7 @@ export interface ParamOption {
 export interface NodeParamSchema {
   name: string;
   label: string;
-  type: "string" | "number" | "boolean" | "select" | "textarea";
+  type: "string" | "text" | "number" | "boolean" | "select" | "textarea";
   default: unknown;
   min?: number;
   max?: number;
@@ -152,6 +152,30 @@ export interface ExecuteResponse {
   provenance_ledger: ProvenanceEntry[];
   reference_utc: string;
   code_manifest?: Record<string, unknown>;
+}
+
+export interface StreamExecutionEvent {
+  event: "start" | "node_start" | "node_done" | "node_error" | "coupled_iteration" | "final" | "error";
+  node_id?: string;
+  node_type?: string;
+  title?: string;
+  phase?: string;
+  index?: number;
+  total?: number;
+  total_nodes?: number;
+  order?: string[];
+  status?: string;
+  cache_hit?: boolean;
+  duration_ms?: number;
+  summary?: string;
+  kpi?: KpiItem[];
+  iteration?: number;
+  branch_id?: string;
+  delta_tow_kg?: number;
+  error?: string;
+  detail?: string;
+  status_code?: number;
+  result?: ExecuteResponse;
 }
 
 export interface ComplianceCheck {

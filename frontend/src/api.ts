@@ -2,6 +2,7 @@
    AeroFlow Dispatch Studio — Typed API Client (RBAC, Persistence, Resilience)
    ========================================================================== */
 
+import { parseSseChunks } from "./sse";
 import { showAuthModal, state } from "./state";
 import type {
   AuditEventRecord,
@@ -15,6 +16,7 @@ import type {
   ProvenanceEntry,
   ProviderResilienceTelemetry,
   SocketMeta,
+  StreamExecutionEvent,
   WorkflowDefinition,
   WorkflowSummaryItem,
 } from "./types";
@@ -81,6 +83,88 @@ export async function executeWorkflowApi(
       force_refresh_external: forceRefreshExternal,
     }),
   });
+}
+
+export async function executeWorkflowStreamApi(
+  workflow: WorkflowDefinition,
+  forceRecompute = false,
+  forceRefreshExternal = false,
+  onEvent?: (ev: StreamExecutionEvent) => void,
+  signal?: AbortSignal
+): Promise<ExecuteResponse> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Accept: "text/event-stream",
+  };
+  if (state.apiKey) {
+    headers["Authorization"] = `Bearer ${state.apiKey}`;
+  }
+
+  const resp = await fetch("/api/execute/stream", {
+    method: "POST",
+    headers,
+    signal,
+    body: JSON.stringify({
+      workflow,
+      force_recompute: forceRecompute,
+      force_refresh_external: forceRefreshExternal,
+    }),
+  });
+
+  if (resp.status === 401) {
+    const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+    state.apiKey = "";
+    sessionStorage.removeItem("aeroflow_api_key");
+    showAuthModal(String(data.detail || "API Key / RBAC 令牌验证失败，请重新输入。"), false);
+    throw new Error(String(data.detail || "Unauthorized (401)"));
+  }
+  if (resp.status === 404 || !resp.body) {
+    return executeWorkflowApi(workflow, forceRecompute, forceRefreshExternal);
+  }
+  if (!resp.ok) {
+    const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+    throw new Error(String(data.detail || `HTTP ${resp.status}`));
+  }
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let finalResp: ExecuteResponse | null = null;
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const parsed = parseSseChunks(buffer);
+    buffer = parsed.remainder;
+    for (const ev of parsed.events) {
+      onEvent?.(ev);
+      if (ev.event === "error") {
+        throw new Error(String(ev.detail || ev.error || "Stream execution failed"));
+      }
+      if (ev.event === "final" && ev.result) {
+        finalResp = ev.result;
+      }
+    }
+  }
+
+  if (buffer.trim()) {
+    const tail = parseSseChunks(buffer + "\n\n");
+    for (const ev of tail.events) {
+      onEvent?.(ev);
+      if (ev.event === "error") {
+        throw new Error(String(ev.detail || ev.error || "Stream execution failed"));
+      }
+      if (ev.event === "final" && ev.result) {
+        finalResp = ev.result;
+      }
+    }
+  }
+
+  if (!finalResp) {
+    throw new Error("Stream closed before receiving final execution result.");
+  }
+  return finalResp;
 }
 
 export async function autoLayoutApi(

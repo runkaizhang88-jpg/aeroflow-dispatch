@@ -1,5 +1,55 @@
 "use strict";
 (() => {
+  // src/sse.ts
+  function parseSseChunks(buffer) {
+    const normalized = buffer.replace(/\r\n/g, "\n");
+    const blocks = normalized.split("\n\n");
+    const remainder = blocks.pop() ?? "";
+    const events = [];
+    for (const block of blocks) {
+      const dataLines = [];
+      for (const rawLine of block.split("\n")) {
+        if (rawLine.startsWith("data:")) {
+          dataLines.push(rawLine.slice(5).trimStart());
+        }
+      }
+      if (dataLines.length === 0) continue;
+      const jsonStr = dataLines.join("\n").trim();
+      if (!jsonStr) continue;
+      try {
+        const parsed = JSON.parse(jsonStr);
+        if (parsed && typeof parsed.event === "string") {
+          events.push(parsed);
+        }
+      } catch {
+      }
+    }
+    return { events, remainder };
+  }
+  function rankNodeSchemas(schemas, query) {
+    const q = query.trim().toLowerCase();
+    if (!q) return [...schemas];
+    const tokens = q.split(/\s+/).filter(Boolean);
+    const scored = [];
+    for (const s of schemas) {
+      const typeL = s.node_type.toLowerCase();
+      const titleL = s.title.toLowerCase();
+      const subL = s.subtitle.toLowerCase();
+      const catL = s.category.toLowerCase();
+      const hay = `${typeL} ${titleL} ${subL} ${catL} ${(s.standard_ref || "").toLowerCase()}`;
+      if (!tokens.every((t) => hay.includes(t))) continue;
+      let score = 0;
+      if (typeL === q || titleL === q) score += 100;
+      else if (typeL.startsWith(q) || titleL.startsWith(q)) score += 60;
+      else if (typeL.includes(q) || titleL.includes(q)) score += 35;
+      if (catL.includes(q)) score += 15;
+      if (subL.includes(q)) score += 10;
+      scored.push({ score, schema: s });
+    }
+    scored.sort((a, b) => b.score - a.score || a.schema.node_type.localeCompare(b.schema.node_type));
+    return scored.map((x) => x.schema);
+  }
+
   // src/state.ts
   var state = {
     socketTypes: {},
@@ -188,6 +238,75 @@
       })
     });
   }
+  async function executeWorkflowStreamApi(workflow, forceRecompute = false, forceRefreshExternal = false, onEvent, signal) {
+    const headers = {
+      "Content-Type": "application/json",
+      Accept: "text/event-stream"
+    };
+    if (state.apiKey) {
+      headers["Authorization"] = `Bearer ${state.apiKey}`;
+    }
+    const resp = await fetch("/api/execute/stream", {
+      method: "POST",
+      headers,
+      signal,
+      body: JSON.stringify({
+        workflow,
+        force_recompute: forceRecompute,
+        force_refresh_external: forceRefreshExternal
+      })
+    });
+    if (resp.status === 401) {
+      const data = await resp.json().catch(() => ({}));
+      state.apiKey = "";
+      sessionStorage.removeItem("aeroflow_api_key");
+      showAuthModal(String(data.detail || "API Key / RBAC \u4EE4\u724C\u9A8C\u8BC1\u5931\u8D25\uFF0C\u8BF7\u91CD\u65B0\u8F93\u5165\u3002"), false);
+      throw new Error(String(data.detail || "Unauthorized (401)"));
+    }
+    if (resp.status === 404 || !resp.body) {
+      return executeWorkflowApi(workflow, forceRecompute, forceRefreshExternal);
+    }
+    if (!resp.ok) {
+      const data = await resp.json().catch(() => ({}));
+      throw new Error(String(data.detail || `HTTP ${resp.status}`));
+    }
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let finalResp = null;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parsed = parseSseChunks(buffer);
+      buffer = parsed.remainder;
+      for (const ev of parsed.events) {
+        onEvent?.(ev);
+        if (ev.event === "error") {
+          throw new Error(String(ev.detail || ev.error || "Stream execution failed"));
+        }
+        if (ev.event === "final" && ev.result) {
+          finalResp = ev.result;
+        }
+      }
+    }
+    if (buffer.trim()) {
+      const tail = parseSseChunks(buffer + "\n\n");
+      for (const ev of tail.events) {
+        onEvent?.(ev);
+        if (ev.event === "error") {
+          throw new Error(String(ev.detail || ev.error || "Stream execution failed"));
+        }
+        if (ev.event === "final" && ev.result) {
+          finalResp = ev.result;
+        }
+      }
+    }
+    if (!finalResp) {
+      throw new Error("Stream closed before receiving final execution result.");
+    }
+    return finalResp;
+  }
   async function autoLayoutApi(nodes, edges) {
     return apiRequest("/api/layout", {
       method: "POST",
@@ -250,6 +369,66 @@
       method: "POST",
       body: JSON.stringify(payload)
     });
+  }
+
+  // src/context_menu.ts
+  var activeMenu = null;
+  function closeContextMenu() {
+    if (activeMenu) {
+      activeMenu.remove();
+      activeMenu = null;
+    }
+  }
+  function showContextMenu(clientX, clientY, items) {
+    closeContextMenu();
+    if (items.length === 0) return;
+    const menu = document.createElement("div");
+    menu.className = "ctx-menu";
+    menu.setAttribute("role", "menu");
+    for (const item of items) {
+      if (item.dividerBefore) {
+        const hr = document.createElement("div");
+        hr.className = "ctx-sep";
+        menu.appendChild(hr);
+      }
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `ctx-item${item.danger ? " is-danger" : ""}`;
+      btn.setAttribute("role", "menuitem");
+      const lbl = document.createElement("span");
+      lbl.textContent = item.label;
+      btn.appendChild(lbl);
+      if (item.shortcut) {
+        const sc = document.createElement("span");
+        sc.className = "ctx-key";
+        sc.textContent = item.shortcut;
+        btn.appendChild(sc);
+      }
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        closeContextMenu();
+        item.onSelect();
+      });
+      menu.appendChild(btn);
+    }
+    document.body.appendChild(menu);
+    activeMenu = menu;
+    const rect = menu.getBoundingClientRect();
+    const x = Math.min(clientX, Math.max(8, window.innerWidth - rect.width - 10));
+    const y = Math.min(clientY, Math.max(8, window.innerHeight - rect.height - 10));
+    menu.style.left = `${x}px`;
+    menu.style.top = `${y}px`;
+  }
+  if (typeof window !== "undefined") {
+    window.addEventListener("mousedown", (e) => {
+      if (activeMenu && !activeMenu.contains(e.target)) {
+        closeContextMenu();
+      }
+    });
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") closeContextMenu();
+    });
+    window.addEventListener("blur", closeContextMenu);
   }
 
   // src/instruments.ts
@@ -455,6 +634,66 @@
         </tbody>
       </table>
       <div class="diff-rec">${esc(ui.recommendation)}</div>
+    `;
+      return el;
+    }
+    if (widget === "flight_watch_panel") {
+      const pct = Math.max(0, Math.min(100, Number(ui.progress_pct || 0)));
+      const fuelState = String(ui.fuel_state || "NOMINAL");
+      const overall = String(ui.overall_status || "NOMINAL");
+      const stateCls = overall === "CRITICAL" ? "NO-GO" : overall === "WARN" ? "CAUTION" : "GO";
+      const delta = Number(ui.fuel_delta_kg || 0);
+      const estLdg = Number(ui.est_landing_fuel_kg || 0);
+      const minLine = Number(ui.min_fuel_line_kg || 0);
+      const resLine = Number(ui.final_reserve_kg || 0);
+      const rdAct = String(ui.redispatch_action || "N/A");
+      el.innerHTML = `
+      <div class="verdict-bar ${stateCls}" style="margin-bottom:6px">
+        <span>${esc(fuelState.replace(/_/g, " "))} \xB7 ${esc(ui.nearest_fix)} FL${esc(ui.current_fl)}</span>
+        <span style="font-family:var(--mono)">${pct.toFixed(0)}%</span>
+      </div>
+      <div class="watch-progress-track">
+        <div class="watch-progress-fill ${stateCls}" style="width:${pct.toFixed(1)}%"></div>
+      </div>
+      <div class="strip-row">
+        <span>${esc(ui.dep_icao)} \u2192 ${esc(ui.dest_icao)}</span>
+        <span>REM ${esc(ui.dist_to_dest_nm)}NM \xB7 ETE ${esc(ui.eta_remaining_min)}m</span>
+      </div>
+      <div class="strip-row">
+        <span>EFOB \u0394 ${delta >= 0 ? "+" : ""}${delta}kg</span>
+        <span>LDG ${estLdg} / MIN ${minLine} / RES ${resLine}kg</span>
+      </div>
+      ${rdAct !== "N/A" ? `<div class="strip-row"><span>REDISPATCH DP</span><span class="tag-chip">${esc(rdAct)}</span></div>` : ""}
+      <div class="watch-note">${esc(ui.dest_status_note || "")}</div>
+    `;
+      return el;
+    }
+    if (widget === "divert_panel") {
+      const action = String(ui.action || "CONTINUE");
+      const bannerCls = action === "MAYDAY_NEAREST_SUITABLE" ? "NO-GO" : action === "DIVERT" ? "CAUTION" : "GO";
+      const alts = ui.alternates || [];
+      const rows = alts.slice(0, 4).map((a) => {
+        const ok = Boolean(a.feasible);
+        const tagCls = ok ? "ok" : "danger";
+        const tagTxt = ok ? `${a.score}` : "NO";
+        return `
+          <tr>
+            <td style="font-weight:700;color:${ok ? "var(--ink-1)" : "var(--ink-3)"}">${esc(a.icao)}</td>
+            <td>${esc(a.dist_nm)}NM \xB7 ${esc(a.ete_min)}m</td>
+            <td>${esc(a.pred_ldg_efob_kg)}kg</td>
+            <td><span class="tag-chip ${tagCls}" title="${esc(a.disqualify_reason || a.wx_summary || "FEASIBLE")}">${esc(tagTxt)}</span></td>
+          </tr>`;
+      }).join("");
+      el.innerHTML = `
+      <div class="verdict-bar ${bannerCls}" style="margin-bottom:6px">
+        <span>${esc(action === "DIVERT" ? `DIVERT \u2192 ${ui.recommended_icao || "-"}` : action.replace(/_/g, " "))}</span>
+        <span style="font-family:var(--mono)">${esc(ui.feasible_count)}/${esc(ui.total_evaluated)} OK</span>
+      </div>
+      <table class="diff-table divert-table">
+        <thead><tr><th>ICAO</th><th>DIST / ETE</th><th>LDG EFOB</th><th>SCORE</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+      <div class="diff-rec">${esc(ui.directive || "")}</div>
     `;
       return el;
     }
@@ -754,6 +993,32 @@
       _callbacks.onRenderInspector();
     });
   }
+  function duplicateNode(nodeId) {
+    const orig = state.workflow.nodes.find((n) => n.id === nodeId);
+    if (!orig) return;
+    const clone = {
+      id: uid("n"),
+      type: orig.type,
+      position: { x: Math.round(orig.position.x + 36), y: Math.round(orig.position.y + 36) },
+      params: JSON.parse(JSON.stringify(orig.params || {}))
+    };
+    state.workflow.nodes.push(clone);
+    state.selectedNodeId = clone.id;
+    renderNodes();
+    requestAnimationFrame(() => {
+      renderEdges();
+      _callbacks.onRenderInspector();
+    });
+    toast(`\u5DF2\u590D\u5236\u8282\u70B9 ${state.schemas[orig.type]?.title || orig.type}`, "info", 1800);
+  }
+  function disconnectNodeEdges(nodeId) {
+    const before = state.workflow.edges.length;
+    state.workflow.edges = state.workflow.edges.filter((e) => e.source !== nodeId && e.target !== nodeId);
+    if (state.workflow.edges.length !== before) {
+      renderEdges();
+      toast("\u5DF2\u65AD\u5F00\u8BE5\u8282\u70B9\u5168\u90E8\u8FDE\u7EBF", "info", 1600);
+    }
+  }
   function removeNode(nodeId) {
     state.workflow.nodes = state.workflow.nodes.filter((n) => n.id !== nodeId);
     state.workflow.edges = state.workflow.edges.filter((e) => e.source !== nodeId && e.target !== nodeId);
@@ -764,6 +1029,23 @@
       renderEdges();
       _callbacks.onRenderInspector();
     });
+  }
+  function setNodeLiveStatus(nodeId, liveState, label) {
+    const card = getDom().nodesLayer.querySelector(`.node-card[data-node-id="${CSS.escape(nodeId)}"]`);
+    if (!card) return;
+    card.classList.toggle("is-running", liveState === "running");
+    const chip = card.querySelector(".exec-chip");
+    if (!chip) return;
+    chip.className = `exec-chip ${liveState}`;
+    if (liveState === "running") {
+      chip.textContent = label || "RUN...";
+    } else if (liveState === "cached") {
+      chip.textContent = "CACHE";
+    } else if (liveState === "error") {
+      chip.textContent = "ERR";
+    } else {
+      chip.textContent = label || "OK";
+    }
   }
   function syncSelectionHighlight() {
     getDom().nodesLayer.querySelectorAll(".node-card").forEach((el) => {
@@ -785,9 +1067,16 @@
     const card = document.createElement("div");
     card.className = "node-card";
     card.dataset.nodeId = node.id;
-    if (schema.widget && ["route_map", "fuel_bar", "cg_envelope", "compliance_matrix", "scenario_diff", "rwy_perf_panel"].includes(
-      schema.widget
-    )) {
+    if (schema.widget && [
+      "route_map",
+      "fuel_bar",
+      "cg_envelope",
+      "compliance_matrix",
+      "scenario_diff",
+      "rwy_perf_panel",
+      "flight_watch_panel",
+      "divert_panel"
+    ].includes(schema.widget)) {
       card.classList.add("is-instrument");
     }
     if (state.selectedNodeId === node.id) card.classList.add("is-selected");
@@ -802,6 +1091,18 @@
         syncSelectionHighlight();
         _callbacks.onRenderInspector();
       }
+    });
+    card.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      state.selectedNodeId = node.id;
+      syncSelectionHighlight();
+      _callbacks.onRenderInspector();
+      showContextMenu(e.clientX, e.clientY, [
+        { label: `\u590D\u5236\u8282\u70B9 \xB7 ${schema.title}`, shortcut: "Dup", onSelect: () => duplicateNode(node.id) },
+        { label: "\u65AD\u5F00\u8BE5\u8282\u70B9\u5168\u90E8\u8FDE\u7EBF", onSelect: () => disconnectNodeEdges(node.id) },
+        { label: "\u5220\u9664\u8282\u70B9", shortcut: "Del", danger: true, dividerBefore: true, onSelect: () => removeNode(node.id) }
+      ]);
     });
     const head = document.createElement("div");
     head.className = "node-head";
@@ -2525,6 +2826,9 @@
       el.appendChild(span);
     }
   }
+  var _isExecuting = false;
+  var _paletteMatches = [];
+  var _paletteFocusIdx = 0;
   function scheduleAutoRun() {
     if (!getDom().chkAutoRun.checked) return;
     if (state.autoTimer !== null) window.clearTimeout(state.autoTimer);
@@ -2533,11 +2837,37 @@
     }, 320);
   }
   async function executeGraph(force = false, refreshExternal = false) {
+    if (_isExecuting) return;
+    _isExecuting = true;
     const dom = getDom();
     dom.btnRun.classList.add("is-busy");
+    dom.btnForceRun.classList.add("is-busy");
     dom.btnRefreshLive.classList.add("is-busy");
+    dom.btnRun.disabled = true;
+    dom.btnForceRun.disabled = true;
+    dom.btnRefreshLive.disabled = true;
     try {
-      const resp = await executeWorkflowApi(state.workflow, force, refreshExternal);
+      const resp = await executeWorkflowStreamApi(
+        state.workflow,
+        force,
+        refreshExternal,
+        (ev) => {
+          if (ev.event === "node_start" && ev.node_id) {
+            setNodeLiveStatus(ev.node_id, "running", "RUN...");
+            dom.telemetryPill.innerHTML = `<span class="tele-run">SSE ${ev.index || 0}/${ev.total || state.workflow.nodes.length}</span><span>\xB7</span><span>${esc(ev.title || ev.node_type || "")}</span>`;
+          } else if (ev.event === "node_done" && ev.node_id) {
+            setNodeLiveStatus(
+              ev.node_id,
+              ev.cache_hit ? "cached" : "executed",
+              ev.cache_hit ? "CACHE" : `${ev.duration_ms ?? 0}ms`
+            );
+          } else if (ev.event === "node_error" && ev.node_id) {
+            setNodeLiveStatus(ev.node_id, "error", "ERR");
+          } else if (ev.event === "coupled_iteration") {
+            dom.telemetryPill.innerHTML = `<span class="tele-run">COUPLED IT#${ev.iteration || 1}</span><span>\xB7</span><span>\u0394${ev.delta_tow_kg ?? 0}kg</span>`;
+          }
+        }
+      );
       state.results = resp.results || {};
       state.telemetry = resp.telemetry || null;
       state.provenanceLedger = resp.provenance_ledger || [];
@@ -2562,37 +2892,42 @@
         <span>#${esc(t.audit_hash.slice(0, 6))}</span>
       `;
         if (refreshExternal) {
-          toast(`\u5916\u90E8\u5B9E\u51B5\u5DF2\u5237\u65B0\u5E76\u91CD\u7B97\u5B8C\u6210 (${t.total_ms}ms)`, "success");
+          toast(`\u5916\u90E8\u5B9E\u51B5\u5DF2\u5237\u65B0\u5E76\u6D41\u5F0F\u91CD\u7B97\u5B8C\u6210 (${t.total_ms}ms)`, "success");
         } else if (t.cached_count > 0 && t.executed_count > 0) {
-          toast(`Incremental run: ${t.cached_count} cached, ${t.executed_count} recomputed (${t.total_ms}ms)`, "success");
+          toast(`Incremental SSE run: ${t.cached_count} cached, ${t.executed_count} recomputed (${t.total_ms}ms)`, "success");
         }
       }
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), "error", 5e3);
     } finally {
+      _isExecuting = false;
       dom.btnRun.classList.remove("is-busy");
+      dom.btnForceRun.classList.remove("is-busy");
       dom.btnRefreshLive.classList.remove("is-busy");
+      dom.btnRun.disabled = false;
+      dom.btnForceRun.disabled = false;
+      dom.btnRefreshLive.disabled = false;
     }
   }
   function openPalette(stagePos = null) {
+    closeContextMenu();
     const dom = getDom();
     state.paletteStagePos = stagePos;
     dom.paletteInput.value = "";
+    _paletteFocusIdx = 0;
     renderPaletteItems("");
     dom.paletteBackdrop.hidden = false;
     dom.paletteInput.focus();
   }
   function renderPaletteItems(query) {
     const dom = getDom();
-    const q = query.trim().toLowerCase();
-    const matches = state.schemaList.filter(
-      (s) => `${s.title} ${s.subtitle} ${s.node_type} ${s.category}`.toLowerCase().includes(q)
-    );
+    _paletteMatches = rankNodeSchemas(state.schemaList, query);
+    _paletteFocusIdx = Math.min(_paletteFocusIdx, Math.max(0, _paletteMatches.length - 1));
     dom.paletteList.innerHTML = "";
-    for (const s of matches) {
+    _paletteMatches.forEach((s, idx) => {
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "palette-row";
+      btn.className = `palette-row${idx === _paletteFocusIdx ? " is-focused" : ""}`;
       btn.innerHTML = `
       <div>
         <div style="font-weight:600;font-size:12.5px">${esc(s.title)}</div>
@@ -2600,12 +2935,18 @@
       </div>
       <span class="mono-chip">${esc(s.category)}</span>
     `;
+      btn.addEventListener("mouseenter", () => {
+        _paletteFocusIdx = idx;
+        dom.paletteList.querySelectorAll(".palette-row").forEach((el, i) => {
+          el.classList.toggle("is-focused", i === idx);
+        });
+      });
       btn.addEventListener("click", () => {
         dom.paletteBackdrop.hidden = true;
         addNode(s.node_type, state.paletteStagePos);
       });
       dom.paletteList.appendChild(btn);
-    }
+    });
   }
   function exportAuditBundle() {
     const ofp = findOfpResult(state.activeOfpNodeId);
@@ -2745,7 +3086,32 @@
       if (e.target === dom.releasesBackdrop) dom.releasesBackdrop.hidden = true;
     });
     dom.btnPalette.addEventListener("click", () => openPalette(null));
-    dom.paletteInput.addEventListener("input", () => renderPaletteItems(dom.paletteInput.value));
+    dom.paletteInput.addEventListener("input", () => {
+      _paletteFocusIdx = 0;
+      renderPaletteItems(dom.paletteInput.value);
+    });
+    dom.paletteInput.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (_paletteMatches.length > 0) {
+          _paletteFocusIdx = (_paletteFocusIdx + 1) % _paletteMatches.length;
+          renderPaletteItems(dom.paletteInput.value);
+        }
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (_paletteMatches.length > 0) {
+          _paletteFocusIdx = (_paletteFocusIdx - 1 + _paletteMatches.length) % _paletteMatches.length;
+          renderPaletteItems(dom.paletteInput.value);
+        }
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        const picked = _paletteMatches[_paletteFocusIdx];
+        if (picked) {
+          dom.paletteBackdrop.hidden = true;
+          addNode(picked.node_type, state.paletteStagePos);
+        }
+      }
+    });
     dom.paletteBackdrop.addEventListener("click", (e) => {
       if (e.target === dom.paletteBackdrop) dom.paletteBackdrop.hidden = true;
     });
@@ -2767,6 +3133,25 @@
       if (e.button !== 0 && e.button !== 1) return;
       state.panning = { sx: e.clientX, sy: e.clientY, ox: state.view.x, oy: state.view.y };
       dom.viewport.classList.add("is-panning");
+    });
+    dom.viewport.addEventListener("contextmenu", (e) => {
+      if (e.target.closest(".node-card")) return;
+      e.preventDefault();
+      const pt = screenToStage(e.clientX, e.clientY);
+      const dropPos = { x: Math.round(pt.x), y: Math.round(pt.y) };
+      showContextMenu(e.clientX, e.clientY, [
+        { label: "\u5728\u6B64\u5904\u6DFB\u52A0\u8282\u70B9...", shortcut: "Tab", onSelect: () => openPalette(dropPos) },
+        { label: "\u6D41\u5F0F\u6267\u884C\u5DE5\u4F5C\u6D41 (SSE)", shortcut: "Ctrl+\u21B5", onSelect: () => void executeGraph(false, false) },
+        { label: "\u5F3A\u5236\u5168\u91CF\u91CD\u7B97", onSelect: () => void executeGraph(true, false) },
+        { label: "\u62D3\u6251\u5C42\u7EA7\u81EA\u52A8\u6392\u7248", dividerBefore: true, onSelect: () => void runAutoLayout() },
+        { label: "\u9002\u5E94\u753B\u5E03\u89C6\u56FE", shortcut: "F", onSelect: fitView },
+        {
+          label: "\u6E05\u9664\u8282\u70B9\u6267\u884C\u7F13\u5B58",
+          onSelect: () => {
+            void clearCacheApi().then(() => toast("Execution cache cleared", "info"));
+          }
+        }
+      ]);
     });
     dom.viewport.addEventListener("dblclick", (e) => {
       if (e.target.closest(".node-card")) return;
@@ -2828,6 +3213,11 @@
         openPalette(null);
         return;
       }
+      if (!editing && e.key === "Tab" && dom.ofpBackdrop.hidden && dom.releasesBackdrop.hidden && dom.authBackdrop.hidden) {
+        e.preventDefault();
+        openPalette(null);
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
         e.preventDefault();
         void executeGraph(false);
@@ -2837,6 +3227,7 @@
         dom.paletteBackdrop.hidden = true;
         dom.ofpBackdrop.hidden = true;
         dom.releasesBackdrop.hidden = true;
+        closeContextMenu();
         clearWire();
         return;
       }

@@ -250,6 +250,72 @@ export function renderInstrument(
     return el;
   }
 
+  if (widget === "flight_watch_panel") {
+    const pct = Math.max(0, Math.min(100, Number(ui.progress_pct || 0)));
+    const fuelState = String(ui.fuel_state || "NOMINAL");
+    const overall = String(ui.overall_status || "NOMINAL");
+    const stateCls = overall === "CRITICAL" ? "NO-GO" : overall === "WARN" ? "CAUTION" : "GO";
+    const delta = Number(ui.fuel_delta_kg || 0);
+    const estLdg = Number(ui.est_landing_fuel_kg || 0);
+    const minLine = Number(ui.min_fuel_line_kg || 0);
+    const resLine = Number(ui.final_reserve_kg || 0);
+    const rdAct = String(ui.redispatch_action || "N/A");
+    el.innerHTML = `
+      <div class="verdict-bar ${stateCls}" style="margin-bottom:6px">
+        <span>${esc(fuelState.replace(/_/g, " "))} · ${esc(ui.nearest_fix)} FL${esc(ui.current_fl)}</span>
+        <span style="font-family:var(--mono)">${pct.toFixed(0)}%</span>
+      </div>
+      <div class="watch-progress-track">
+        <div class="watch-progress-fill ${stateCls}" style="width:${pct.toFixed(1)}%"></div>
+      </div>
+      <div class="strip-row">
+        <span>${esc(ui.dep_icao)} → ${esc(ui.dest_icao)}</span>
+        <span>REM ${esc(ui.dist_to_dest_nm)}NM · ETE ${esc(ui.eta_remaining_min)}m</span>
+      </div>
+      <div class="strip-row">
+        <span>EFOB Δ ${delta >= 0 ? "+" : ""}${delta}kg</span>
+        <span>LDG ${estLdg} / MIN ${minLine} / RES ${resLine}kg</span>
+      </div>
+      ${rdAct !== "N/A" ? `<div class="strip-row"><span>REDISPATCH DP</span><span class="tag-chip">${esc(rdAct)}</span></div>` : ""}
+      <div class="watch-note">${esc(ui.dest_status_note || "")}</div>
+    `;
+    return el;
+  }
+
+  if (widget === "divert_panel") {
+    const action = String(ui.action || "CONTINUE");
+    const bannerCls =
+      action === "MAYDAY_NEAREST_SUITABLE" ? "NO-GO" : action === "DIVERT" ? "CAUTION" : "GO";
+    const alts = (ui.alternates as Array<Record<string, unknown>>) || [];
+    const rows = alts
+      .slice(0, 4)
+      .map((a) => {
+        const ok = Boolean(a.feasible);
+        const tagCls = ok ? "ok" : "danger";
+        const tagTxt = ok ? `${a.score}` : "NO";
+        return `
+          <tr>
+            <td style="font-weight:700;color:${ok ? "var(--ink-1)" : "var(--ink-3)"}">${esc(a.icao)}</td>
+            <td>${esc(a.dist_nm)}NM · ${esc(a.ete_min)}m</td>
+            <td>${esc(a.pred_ldg_efob_kg)}kg</td>
+            <td><span class="tag-chip ${tagCls}" title="${esc(a.disqualify_reason || a.wx_summary || "FEASIBLE")}">${esc(tagTxt)}</span></td>
+          </tr>`;
+      })
+      .join("");
+    el.innerHTML = `
+      <div class="verdict-bar ${bannerCls}" style="margin-bottom:6px">
+        <span>${esc(action === "DIVERT" ? `DIVERT → ${ui.recommended_icao || "-"}` : action.replace(/_/g, " "))}</span>
+        <span style="font-family:var(--mono)">${esc(ui.feasible_count)}/${esc(ui.total_evaluated)} OK</span>
+      </div>
+      <table class="diff-table divert-table">
+        <thead><tr><th>ICAO</th><th>DIST / ETE</th><th>LDG EFOB</th><th>SCORE</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+      <div class="diff-rec">${esc(ui.directive || "")}</div>
+    `;
+    return el;
+  }
+
   return el;
 }
 
