@@ -1,19 +1,21 @@
 # AeroFlow Dispatch
 
-**Industrial Modular DAG Flight Dispatch & Operational Flight Planning Engine (`v5.0.0`)**
+**Industrial Modular DAG Flight Dispatch & Operational Flight Planning Engine (`v6.0.0`)**
 
-AeroFlow Dispatch is an enterprise, node-based Directed Acyclic Graph (DAG) flight dispatch, Operational Flight Planning (OFP), and in-flight operational monitoring workstation engineered around **CCAR-121**, **ICAO Annex 3 / 6 / 14 / 15**, **ICAO Doc 4444**, **ICAO GRF**, **AIXM 5.1**, and **ARINC 424-20 / 633-3** operational standards.
+AeroFlow Dispatch is an enterprise, node-based Directed Acyclic Graph (DAG) flight dispatch, Operational Flight Planning (OFP), and in-flight operational monitoring workstation engineered around **CCAR-121 / CCAR-25**, **ICAO Annex 3 / 6 / 14 / 15**, **ICAO Doc 4444**, **ICAO GRF**, **AIXM 5.1**, **ARINC 424-20 / 633-3**, **IATA AHM 517/518**, and **RTCA DO-200B** operational standards.
 
 ![AeroFlow Dispatch Studio Overview](docs/screenshots/studio_overview.png)
 
 ---
 
-## Core Architecture (`v5.0.0`)
+## Core Architecture (`v6.0.0`)
 
-### 1. Contract-Verified SSE DAG Kernel & Anti-Oscillation Coupled Solver
-- **Pydantic v2 Port Contracts (`aeroflow/contracts/ports.py`)**: Every DAG node output is schema-validated at runtime before crossing downstream ports, eliminating silent dict-key drift.
-- **Cancelable SSE Streaming Execution & Thread-Safe LRU Cache (`POST /api/execute/stream`, `aeroflow/engine/runner.py`)**: Bounded `ThreadPoolExecutor` streams live per-node lifecycle frames (`start`, `node_start`, `node_done`, `node_error`, `coupled_iteration`, `final`) with client-disconnect cancellation (`ExecutionCancelledError`), configurable stream timeout, and `RLock`-protected tenant-scoped (`airline_id`) LRU Merkle cache (`MAX_NODE_CACHE_ENTRIES = 512`).
-- **Hybrid Discrete-Branch + Signed Aitken Coupled Solver (`aeroflow/engine/coupled_solver.py`)**: Resolves non-convex physical coupling (`RouteNavlog ↔ RunwayPerf ↔ FuelPolicy ↔ WeightBalance`) until `|ΔTOW| ≤ 25 kg` and synchronizes winning-branch outputs, KPIs, and `audit_hash`.
+### 1. Runway-End Performance, CCAR-25 3-Curve Unbalanced Field Length & Coupled Solver
+- **Runway-End Survey DB & CCAR-25.109/113 3-Curve Takeoff Solver (`aeroflow/physics/performance_models.py`, `takeoff_landing.py`)**: Composite `(ICAO, RunwayIdent)` runway-end database (36R vs 18L independent TORA/TODA/ASDA/LDA, directional slopes, eTOD Area 2a/2b obstacles, PCR; zero fake `GENERIC_SCREEN` fallback; unsurveyed runways fail closed in production); aircraft-specific flap tables (`CONF_1F/2/3`, `FLAP_1/5/15`, `FLAP_5/15/20`); numerical ground-roll integration for AEO/OEI/ASD (2.0 s recognition + wet reverse credit) outputting `[V1_min, V1_max]`; `PerformanceEngineAdapter` ABC (`OpenTEMAdapter` vs `SCAPSubprocessAdapter`).
+- **2,000-ft Climb/Descent, 1.3g Buffet OPT/MAX FL, ETOPS Leg Integration, DEM Plateau O2 & 3-Envelope W&B (`performance.py`, `dem.py`, `weight_balance.py`)**: Altitude-step climb/descent integration, aerodynamic 1.3g buffet ceiling, leg-by-leg ETOPS 3-scenario CFS wind/icing integration, offline 5 NM corridor DEM depressurization oxygen envelope, DEST_1 weather-gated B044 Redispatch, independent `zfw_envelope` / `tow_envelope` / `lw_envelope` verification, and **IATA AHM 517/518 Loadsheet & LDM** export.
+- **ARINC 424-20+ 132-Byte Parser, AIRAC Dual-Cycle Cutover, Company Routes, Item D NOTAM & AFTN Bus (`arinc424.py`, `notam.py`, `gateways/bus.py`)**: Full 132-byte record parser (`EA/D/DB/ER/PG/PC/PD/PE/PF/UC/UR/AS`), zero-downtime `ACTIVE/STAGED` AIRAC cutover with DO-200B CRC32, ATMB Company Routes + Great-Circle Corridor pruning, ICAO NOTAM Item D composite time windows, and AFTN/AMHS `FILED -> ACK/REJ/MAN/CTOT` state machine.
+- **5-Level OpsSpecs, CMS Part P FDTL, EFB Sync, Encrypted PKI, CMS RFC 3161, WORM & DO-200B (`rules/`, `workers/`, `storage/worm.py`, `integrity/do200b.py`)**: 5-level versioned OpsSpecs rule engine with statutory floor enforcement, automatic CMS CCAR-121 Part P FDTL (WOCL, 28d/365d caps, 90d recency), EFB bidirectional sync API, encrypted private keys at rest, CMS/PKCS#7 RFC 3161 `id-kp-timeStamping` EKU verification, strict `connect_tenant` RLS checkout, decoupled `DispatchJobQueue`, CCAR-121.695 WORM Compliance Vault, RTCA DO-200B CRC32 data chain integrity, and Golden Master V&V benchmark suite.
+- **Pydantic v2 Port Contracts & Hybrid Coupled Solver (`aeroflow/contracts/ports.py`, `aeroflow/engine/runner.py`, `coupled_solver.py`)**: Every DAG node output is schema-validated at runtime; post-convergence LRU cache commit guarantees bit-identical `audit_hash` across cold and warm replays.
 - **Open TEM Performance, ICAO eTOD & ACR/PCR (`aeroflow/physics/performance_models.py`, `takeoff_landing.py`)**: Reference Total-Energy Model (`OPEN_TEM_POLAR`, tropopause-clamped ISA) + optional OEM SCAP import, fail-closed OEI Net Flight Path binary-search RTOW (returns `0 kg` / `NO-GO` when empty aircraft cannot clear obstacles — zero artificial floor clamping), segmented slope, separated `TORA` vs displaced-threshold `LDA`, CCAR-121.195 dispatch landing factors (60% dry / 115% wet) separated from arrival GRF LDTA, DEP & DEST ACR/PCR hard gate (`PCR-PAV`), multi-flap auto-selection, Flex temperature, `V1/VR/V2`, Jet A-1 density/volume limits, and airframe-accurate Trim Tank gating (`has_trim_tank`).
 
 ### 2. 18-Point Fail-Closed CCAR-121 Gate & 4D RK2 Fuel Integration

@@ -1572,6 +1572,31 @@
     }
     return { total: releases.length, go, caution, nogo, jointReleased };
   }
+  function renderOccFleetGanttSvg(flights) {
+    const w = 820;
+    const rowH = 24;
+    const topPad = 22;
+    const leftPad = 152;
+    const rightPad = 16;
+    const plotW = w - leftPad - rightPad;
+    const h = Math.max(82, topPad + flights.length * rowH + 10);
+    const ticks = [];
+    for (let hr = 0; hr <= 24; hr += 3) {
+      const x = leftPad + hr / 24 * plotW;
+      ticks.push(
+        `<line x1="${x.toFixed(1)}" y1="${topPad - 4}" x2="${x.toFixed(1)}" y2="${h - 6}" stroke="#233246" stroke-width="1"/><text x="${x.toFixed(1)}" y="13" text-anchor="middle" fill="#7c93ad" font-size="9.5" font-family="monospace">${String(hr).padStart(2, "0")}Z</text>`
+      );
+    }
+    const rows = flights.map((fl, idx) => {
+      const y = topPad + idx * rowH;
+      const x1 = leftPad + Math.max(0, Math.min(23.5, fl.startHourUtc)) / 24 * plotW;
+      const bw = Math.max(30, Math.min(24 - fl.startHourUtc, Math.max(1, fl.durationHr)) / 24 * plotW);
+      const dec = (fl.decision || "STANDBY").toUpperCase();
+      const fill = dec === "GO" ? "#10b981" : dec === "CAUTION" ? "#f59e0b" : dec === "NO-GO" ? "#ef4444" : "#38bdf8";
+      return `<text x="8" y="${y + 15}" fill="#dbe7f3" font-size="10" font-family="monospace">${esc(fl.flightNo)} ${esc(fl.route)}</text><rect x="${x1.toFixed(1)}" y="${y + 3}" width="${bw.toFixed(1)}" height="16" rx="4" fill="${fill}" fill-opacity="0.88"/><text x="${(x1 + 5).toFixed(1)}" y="${y + 14.5}" fill="#06111c" font-size="9" font-weight="700" font-family="monospace">${esc(dec)}</text>`;
+    }).join("");
+    return `<svg class="occ-gantt-svg" viewBox="0 0 ${w} ${h}" width="100%" style="background:#0a1320;border:1px solid var(--line-1);border-radius:6px;display:block">${ticks.join("")}${rows}</svg>`;
+  }
   async function openOccDeskModal() {
     const dom = getDom();
     dom.occDeskBackdrop.hidden = false;
@@ -1583,6 +1608,19 @@
     try {
       const { releases } = await listReleasesApi(50);
       const counts = buildOccDeskSummaryCounts(releases);
+      const ganttFlights = state.workflows.map((wf, i) => {
+        const b = _batchSummary[wf.id];
+        return {
+          id: wf.id,
+          flightNo: `AFL${101 + i}`,
+          route: wf.id.slice(0, 14),
+          decision: b ? b.decision : "STANDBY",
+          startHourUtc: (2 + i * 3) % 18,
+          durationHr: wf.id.includes("longhaul") ? 11.5 : 2.5
+        };
+      });
+      const alertFlights = ganttFlights.filter((f) => f.decision === "NO-GO" || f.decision === "CAUTION");
+      const alertBanner = alertFlights.length > 0 ? `<div style="background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.45);border-radius:6px;padding:8px 12px;margin-bottom:12px;font-size:12px;color:#fecaca"><strong>\u26A0 \u5F02\u5E38\u9A71\u52A8\u544A\u8B66\u961F\u5217 (${alertFlights.length})\uFF1A</strong> ${alertFlights.map((a) => `${esc(a.flightNo)} [${esc(a.decision)}]`).join(" \xB7 ")}</div>` : `<div style="background:rgba(16,185,129,0.10);border:1px solid rgba(16,185,129,0.35);border-radius:6px;padding:8px 12px;margin-bottom:12px;font-size:12px;color:#a7f3d0"><strong>\u2713 \u5F02\u5E38\u9A71\u52A8\u544A\u8B66\u961F\u5217\u6E05\u96F6\uFF1A</strong> \u5F53\u524D\u673A\u961F\u65E0\u5F85\u5904\u7406 NO-GO / CAUTION \u544A\u8B66\u3002</div>`;
       const releaseRows = releases.length === 0 ? `<tr><td colspan="7" style="text-align:center;color:var(--ink-3);padding:16px">\u6682\u65E0\u5F52\u6863\u653E\u884C\u5355 \u2014 \u53EF\u5728\u4E0B\u65B9\u9884\u8BBE\u822A\u73ED\u5E2D\u4F4D\u6279\u91CF\u89E3\u7B97\u6216\u6253\u5F00\u4EFB\u610F\u822A\u73ED\u5F52\u6863\u3002</td></tr>` : releases.map((r) => {
         const lc = String(r.lifecycle_state || r.status || "PLANNED");
         const reg = String(r.aircraft_reg || "-");
@@ -1595,7 +1633,7 @@
                   <td><span class="mono-chip">${esc(lc)}</span></td>
                   <td><span class="mono-chip">${esc(r.status)}</span></td>
                   <td>
-                    <button type="button" class="btn btn-secondary btn-occ-signoff" data-rid="${esc(r.release_id)}" style="height:24px;padding:0 8px;font-size:11px">\u53CC\u7B7E / OCC</button>
+                    <button type="button" class="btn btn-secondary btn-occ-signoff" data-rid="${esc(r.release_id)}" style="height:24px;padding:0 8px;font-size:11px">\u53CC\u7B7E / EFB</button>
                   </td>
                 </tr>
               `;
@@ -1615,11 +1653,20 @@
         `;
       }).join("");
       dom.occDeskBody.innerHTML = `
-      <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:14px">
+      <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:12px">
         <div style="background:var(--bg-2);border:1px solid var(--line-1);border-radius:6px;padding:10px 12px;display:flex;flex-direction:column;gap:4px"><span style="font-size:11px;color:var(--ink-3)">\u5F52\u6863\u653E\u884C\u5355</span><span style="font-size:18px;font-weight:700;font-family:var(--mono)">${counts.total}</span></div>
         <div style="background:var(--bg-2);border:1px solid var(--line-1);border-radius:6px;padding:10px 12px;display:flex;flex-direction:column;gap:4px"><span style="font-size:11px;color:var(--ink-3)">GO / CAUTION</span><span style="font-size:18px;font-weight:700;font-family:var(--mono);color:var(--ok)">${counts.go} / ${counts.caution}</span></div>
         <div style="background:var(--bg-2);border:1px solid var(--line-1);border-radius:6px;padding:10px 12px;display:flex;flex-direction:column;gap:4px"><span style="font-size:11px;color:var(--ink-3)">NO-GO \u62E6\u622A</span><span style="font-size:18px;font-weight:700;font-family:var(--mono);color:var(--err)">${counts.nogo}</span></div>
         <div style="background:var(--bg-2);border:1px solid var(--line-1);border-radius:6px;padding:10px 12px;display:flex;flex-direction:column;gap:4px"><span style="font-size:11px;color:var(--ink-3)">\u5DF2\u5B8C\u6210\u53CC\u7B7E</span><span style="font-size:18px;font-weight:700;font-family:var(--mono);color:var(--accent)">${counts.jointReleased}</span></div>
+      </div>
+
+      ${alertBanner}
+
+      <div class="ofp-section" style="margin-bottom:14px">
+        <div class="ofp-section-head">
+          <h4>OCC \u673A\u961F\u8FD0\u884C\u7518\u7279\u56FE (24H UTC Fleet Gantt Timeline)</h4>
+        </div>
+        ${renderOccFleetGanttSvg(ganttFlights)}
       </div>
 
       <div class="ofp-section">

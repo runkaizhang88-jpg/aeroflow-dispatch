@@ -295,7 +295,7 @@ test("rankNodeSchemas ranks prefix/exact node_type and title matches ahead of br
   assert.equal(rankNodeSchemas(list, "").length, 3);
 });
 
-import { buildOccDeskSummaryCounts } from "../src/occ_desk";
+import { buildOccDeskSummaryCounts, renderOccFleetGanttSvg } from "../src/occ_desk";
 
 test("renderInteractive2DChartSvg renders true 2D crosswind barb even when wind_comp is zero", () => {
   const ofp = sampleOfp(false);
@@ -341,4 +341,15 @@ test("buildOccDeskSummaryCounts aggregates GO/CAUTION/NO-GO and joint-released c
     { release_id: "R3", flight_no: "AFL303", dep_icao: "ZBAA", dest_icao: "ZULS", version: 1, audit_hash: "c", decision: "NO-GO", status: "DRAFT", created_at_utc: "", created_by: "d1", signoffs: [] },
   ]);
   assert.deepEqual(counts, { total: 3, go: 1, caution: 1, nogo: 1, jointReleased: 1 });
+});
+
+test("renderOccFleetGanttSvg renders 24H UTC timeline bars colored by dispatch decision", () => {
+  const svg = renderOccFleetGanttSvg([
+    { id: "p1", flightNo: "AFL101", route: "ZBAA-ZSSS", decision: "GO", startHourUtc: 2, durationHr: 2.5 },
+    { id: "p2", flightNo: "AFL102", route: "ZBAA-ZGGG", decision: "NO-GO", startHourUtc: 6, durationHr: 3.0 },
+  ]);
+  assert.ok(svg.includes("occ-gantt-svg"));
+  assert.ok(svg.includes("AFL101 ZBAA-ZSSS"));
+  assert.ok(svg.includes("#10b981"));
+  assert.ok(svg.includes("#ef4444"));
 });
