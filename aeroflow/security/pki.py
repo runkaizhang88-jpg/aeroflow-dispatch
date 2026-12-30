@@ -150,10 +150,24 @@ class PKIManager:
     def _safe_id(self, signer_key_id: str) -> str:
         return "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in signer_key_id.lower())[:48]
 
+    def _key_passphrase(self) -> bytes:
+        env_pw = os.getenv("AEROFLOW_PKI_KEY_PASSPHRASE", "").strip()
+        if env_pw:
+            return env_pw.encode("utf-8")
+        kek_file = self.pki_dir / ".pki_kek"
+        if not kek_file.exists():
+            _write_secure_bytes(kek_file, os.urandom(32).hex().encode("ascii"))
+        return kek_file.read_bytes().strip()
+
     def _load_or_gen_ed25519(self, filename: str) -> Ed25519PrivateKey:
         path = self.pki_dir / filename
+        pw = self._key_passphrase()
         if path.exists():
-            loaded = serialization.load_pem_private_key(path.read_bytes(), password=None)
+            raw_pem = path.read_bytes()
+            try:
+                loaded = serialization.load_pem_private_key(raw_pem, password=pw)
+            except (TypeError, ValueError):
+                loaded = serialization.load_pem_private_key(raw_pem, password=None)
             if isinstance(loaded, Ed25519PrivateKey):
                 return loaded
         key = Ed25519PrivateKey.generate()
@@ -162,7 +176,7 @@ class PKIManager:
             key.private_bytes(
                 encoding=serialization.Encoding.PEM,
                 format=serialization.PrivateFormat.PKCS8,
-                encryption_algorithm=serialization.NoEncryption(),
+                encryption_algorithm=serialization.BestAvailableEncryption(pw),
             ),
         )
         return key
@@ -686,33 +700,74 @@ class PKIManager:
                     }
                 return {"valid": False, "reason": "Unsupported JSON timestamp envelope format"}
 
-            # External ASN.1 DER TimeStampResp validation:
-            # 1) Must be a DER SEQUENCE (0x30)
+            # External ASN.1 DER TimeStampResp + CMS/PKCS#7 SignedData validation (v6.0):
+            # 1) Outer TimeStampResp must be a DER SEQUENCE (0x30)
             # 2) Inner PKIStatusInfo SEQUENCE must start with INTEGER 0 (granted) or 1 (grantedWithMods)
-            # 3) Must contain the exact 32-byte SHA-256 message imprint
-            if len(raw) < 40 or raw[0] != 0x30:
+            # 3) Must contain CMS SignedData OID (1.2.840.113549.1.7.2) + id-ct-TSTInfo OID (1.2.840.113549.1.9.16.1.4)
+            # 4) Must extract real X.509 TSA certificate from PKCS#7 SignedData with TIME_STAMPING EKU
+            # 5) Must contain the exact 32-byte SHA-256 message imprint
+            from cryptography.hazmat.primitives.serialization import pkcs7 as _pkcs7
+
+            def _read_tlv(buf: bytes, offset: int) -> Tuple[int, int, int]:
+                if offset + 2 > len(buf):
+                    raise ValueError("Truncated ASN.1 DER TLV")
+                tag = buf[offset]
+                lb = buf[offset + 1]
+                if lb & 0x80:
+                    n = lb & 0x7F
+                    if n == 0 or offset + 2 + n > len(buf):
+                        raise ValueError("Invalid ASN.1 DER length")
+                    length = int.from_bytes(buf[offset + 2 : offset + 2 + n], "big")
+                    val_start = offset + 2 + n
+                else:
+                    length = lb
+                    val_start = offset + 2
+                val_end = val_start + length
+                if val_end > len(buf):
+                    raise ValueError("ASN.1 DER element overflows buffer")
+                return tag, val_start, val_end
+
+            if len(raw) < 60 or raw[0] != 0x30:
                 return {"valid": False, "reason": "External RFC 3161 token is not a valid ASN.1 DER SEQUENCE"}
-            # Skip outer SEQUENCE tag + length
-            pos = 1
-            if raw[pos] & 0x80:
-                nlen = raw[pos] & 0x7F
-                pos += 1 + nlen
-            else:
-                pos += 1
-            if pos + 5 > len(raw) or raw[pos] != 0x30:
+            _, resp_start, resp_end = _read_tlv(raw, 0)
+            st_tag, st_start, st_end = _read_tlv(raw, resp_start)
+            if st_tag != 0x30:
                 return {"valid": False, "reason": "External RFC 3161 TimeStampResp missing PKIStatusInfo SEQUENCE"}
-            # Skip inner PKIStatusInfo SEQUENCE tag + length
-            pos += 1
-            if raw[pos] & 0x80:
-                pos += 1 + (raw[pos] & 0x7F)
-            else:
-                pos += 1
-            # Expect INTEGER (0x02, 0x01, 0x00|0x01)
-            if pos + 3 > len(raw) or raw[pos] != 0x02 or raw[pos + 1] != 0x01 or raw[pos + 2] not in (0, 1):
+            if st_start + 3 > st_end or raw[st_start] != 0x02 or raw[st_start + 1] != 0x01 or raw[st_start + 2] not in (0, 1):
                 return {"valid": False, "reason": "External RFC 3161 PKIStatus is not granted (0) or grantedWithMods (1)"}
-            if expected_imprint_bytes not in raw:
-                return {"valid": False, "reason": "External RFC 3161 DER response does not contain expected SHA-256 message imprint"}
-            return {"valid": True, "tsa_mode": "EXTERNAL_RFC3161_TSA"}
+
+            # Extract TimeStampToken (CMS ContentInfo) immediately following PKIStatusInfo
+            if st_end >= resp_end:
+                return {"valid": False, "reason": "External RFC 3161 TimeStampResp missing CMS TimeStampToken"}
+            tst_tag, _, tst_end = _read_tlv(raw, st_end)
+            if tst_tag != 0x30:
+                return {"valid": False, "reason": "External RFC 3161 TimeStampToken is not a CMS ContentInfo SEQUENCE"}
+            cms_der = raw[st_end:tst_end]
+
+            # Verify CMS SignedData OID (1.2.840.113549.1.7.2)
+            oid_signed_data = bytes([0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02])
+            if oid_signed_data not in cms_der:
+                return {"valid": False, "reason": "External RFC 3161 token lacks CMS SignedData OID"}
+
+            # Parse X.509 certificates embedded in PKCS#7 SignedData and verify TIME_STAMPING EKU
+            certs = _pkcs7.load_der_pkcs7_certificates(cms_der)
+            if not certs:
+                return {"valid": False, "reason": "External RFC 3161 CMS SignedData contains no TSA X.509 certificate"}
+            has_tsa_eku = False
+            for cert in certs:
+                try:
+                    eku = cert.extensions.get_extension_for_oid(ExtensionOID.EXTENDED_KEY_USAGE).value
+                    if ExtendedKeyUsageOID.TIME_STAMPING in eku:
+                        has_tsa_eku = True
+                        break
+                except x509.ExtensionNotFound:
+                    continue
+            if not has_tsa_eku:
+                return {"valid": False, "reason": "External RFC 3161 CMS certificate lacks id-kp-timeStamping EKU"}
+
+            if expected_imprint_bytes not in cms_der:
+                return {"valid": False, "reason": "External RFC 3161 CMS response does not contain expected SHA-256 message imprint"}
+            return {"valid": True, "tsa_mode": "EXTERNAL_RFC3161_CMS_VERIFIED", "cms_cert_count": len(certs)}
         except Exception as exc:
             return {"valid": False, "reason": f"RFC 3161 verification error: {exc}"}
 

@@ -174,6 +174,31 @@ class StorageBackend:
         conn.execute("PRAGMA busy_timeout=8000;")
         return DBConnectionWrapper(conn, "sqlite")
 
+    def connect_tenant(self, airline_id: str) -> DBConnectionWrapper:
+        """
+        Strict RLS tenant-scoped connection checkout (v6.0):
+        - Rejects empty/blank airline_id with PermissionError (prevents pool cross-tenant leakage).
+        - On PostgreSQL, executes transaction-scoped `SET LOCAL app.airline_id` and resets GUC
+          before returning the connection to `psycopg_pool`.
+        """
+        tid = (airline_id or "").strip().upper()
+        if not tid:
+            raise PermissionError("Tenant context (airline_id) is mandatory for RLS-protected database access.")
+        wrapper = self.connect()
+        if self.dialect == "postgresql":
+            wrapper.execute("SELECT set_config('app.airline_id', ?, true)", (tid,))
+            orig_close = wrapper.close
+
+            def _safe_close() -> None:
+                try:
+                    wrapper.execute("RESET app.airline_id")
+                except Exception:
+                    pass
+                orig_close()
+
+            wrapper.close = _safe_close  # type: ignore[method-assign]
+        return wrapper
+
     def info(self) -> Dict[str, Any]:
         return {
             "dialect": self.dialect,
@@ -181,4 +206,5 @@ class StorageBackend:
             "connection_pooled": bool(self._pg_pool is not None),
             "distributed_locking": self.dialect == "postgresql",
             "row_level_security": self.dialect == "postgresql",
+            "strict_tenant_rls_checkout": True,
         }

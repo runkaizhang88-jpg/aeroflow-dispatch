@@ -870,6 +870,139 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
     def occ_events(release_id: Optional[str] = None, limit: int = 60, principal: Principal = any_auth) -> Dict[str, Any]:
         return {"events": store.list_occ_events(release_id=release_id, airline_id=principal.airline_id, limit=min(limit, 200))}
 
+    # ---------------- EFB Bidirectional Sync, AFTN State Machine & OpsSpecs (v6.0) ----------------
+
+    @application.post("/api/occ/efb/dispatch-package")
+    def efb_dispatch_package(payload: Dict[str, Any], principal: Principal = ops_auth) -> Dict[str, Any]:
+        """Generate & dispatch an EFB flight briefing package (OFP + Navlog + LDM + Audit Hash) to cockpit EFB."""
+        release_id = str(payload.get("release_id") or "").strip()
+        if not release_id:
+            raise HTTPException(status_code=400, detail="release_id is required")
+        rel = store.get_release(release_id, airline_id=principal.airline_id)
+        if not rel:
+            raise HTTPException(status_code=404, detail=f"Release not found: {release_id}")
+        ofp = rel.get("ofp_release") or {}
+        pkg_id = f"EFB-{release_id[-8:].upper()}-V{rel.get('version', 1)}"
+        pkg = {
+            "package_id": pkg_id,
+            "release_id": release_id,
+            "flight_no": rel.get("flight_no"),
+            "dep_icao": rel.get("dep_icao"),
+            "dest_icao": rel.get("dest_icao"),
+            "audit_hash": rel.get("audit_hash"),
+            "decision": rel.get("decision"),
+            "block_fuel_kg": ofp.get("block_fuel_kg"),
+            "zfw_kg": ofp.get("zfw_kg"),
+            "tow_kg": ofp.get("tow_kg"),
+            "route_str": ofp.get("route_str"),
+            "icao_fpl": ofp.get("icao_fpl"),
+            "navlog": ofp.get("navlog") or [],
+            "dispatched_by": principal.user_id,
+            "status": "SENT_TO_EFB",
+        }
+        store.log_audit_event(
+            event_type="EFB_DISPATCH_PACKAGE",
+            actor_id=principal.user_id,
+            actor_role=principal.role,
+            resource_id=release_id,
+            airline_id=principal.airline_id,
+            summary=f"EFB package {pkg_id} dispatched for {rel.get('flight_no')}",
+            metadata={"package_id": pkg_id, "audit_hash": rel.get("audit_hash")},
+        )
+        return {"ok": True, "efb_package": pkg}
+
+    @application.post("/api/occ/efb/pilot-ack")
+    def efb_pilot_ack(payload: Dict[str, Any], principal: Principal = ops_auth) -> Dict[str, Any]:
+        """Receive cockpit EFB pilot acknowledgement, measured FOB (kg), and optional PIC sign-off linkage."""
+        release_id = str(payload.get("release_id") or "").strip()
+        if not release_id:
+            raise HTTPException(status_code=400, detail="release_id is required")
+        rel = store.get_release(release_id, airline_id=principal.airline_id)
+        if not rel:
+            raise HTTPException(status_code=404, detail=f"Release not found: {release_id}")
+        measured_fob = payload.get("measured_fob_kg")
+        pilot_note = str(payload.get("note") or "EFB PIC acknowledged")
+        ack = {
+            "release_id": release_id,
+            "flight_no": rel.get("flight_no"),
+            "pilot_id": str(payload.get("pilot_id") or principal.user_id),
+            "measured_fob_kg": float(measured_fob) if measured_fob is not None else None,
+            "accepted": bool(payload.get("accepted", True)),
+            "note": pilot_note,
+        }
+        store.log_audit_event(
+            event_type="EFB_PILOT_ACK",
+            actor_id=principal.user_id,
+            actor_role=principal.role,
+            resource_id=release_id,
+            airline_id=principal.airline_id,
+            summary=f"EFB PIC ACK for {rel.get('flight_no')} (FOB={ack['measured_fob_kg']} kg)",
+            metadata=ack,
+        )
+        return {"ok": True, "pilot_ack": ack}
+
+    @application.post("/api/occ/aftn/file")
+    def occ_aftn_file(payload: Dict[str, Any], principal: Principal = ops_auth) -> Dict[str, Any]:
+        from aeroflow.gateways.bus import get_default_bus
+        bus = get_default_bus()
+        rec = bus.aftn.file_fpl(
+            flight_no=str(payload.get("flight_no") or "AFL000"),
+            dep_icao=str(payload.get("dep_icao") or "ZBAA"),
+            dest_icao=str(payload.get("dest_icao") or "ZSSS"),
+            eobt_utc=str(payload.get("eobt_utc") or "0800"),
+            fpl_text=str(payload.get("fpl_text") or ""),
+            release_id=payload.get("release_id"),
+        )
+        return {"ok": True, "filing": rec}
+
+    @application.post("/api/occ/aftn/receipt")
+    def occ_aftn_receipt(payload: Dict[str, Any], principal: Principal = ops_auth) -> Dict[str, Any]:
+        from aeroflow.gateways.bus import get_default_bus
+        bus = get_default_bus()
+        try:
+            rec = bus.aftn.apply_receipt(
+                str(payload.get("filing_id") or ""),
+                str(payload.get("msg_type") or "ACK"),
+                detail=str(payload.get("detail") or ""),
+                ctot_utc=payload.get("ctot_utc"),
+                new_eobt_utc=payload.get("new_eobt_utc"),
+            )
+            return {"ok": True, "filing": rec}
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @application.get("/api/rules/opsspecs")
+    def get_opsspecs(
+        aircraft_code: str = "B737-800",
+        aircraft_reg: str = "",
+        airport_icao: str = "",
+        runway_ident: str = "",
+        principal: Principal = any_auth,
+    ) -> Dict[str, Any]:
+        from aeroflow.rules.opsspecs import get_default_opsspecs_engine
+        return get_default_opsspecs_engine().resolve(
+            airline_id=principal.airline_id,
+            aircraft_code=aircraft_code,
+            aircraft_reg=aircraft_reg,
+            airport_icao=airport_icao,
+            runway_ident=runway_ident,
+        )
+
+    @application.post("/api/rules/opsspecs/override")
+    def set_opsspecs_override(payload: Dict[str, Any], principal: Principal = admin_ops_auth) -> Dict[str, Any]:
+        from aeroflow.rules.opsspecs import get_default_opsspecs_engine
+        try:
+            evt = get_default_opsspecs_engine().set_override(
+                level=str(payload.get("level") or "AIRLINE"),
+                key=str(payload.get("key") or principal.airline_id),
+                rules=dict(payload.get("rules") or {}),
+                actor_id=principal.user_id,
+                reason=str(payload.get("reason") or ""),
+            )
+            return {"ok": True, "event": evt}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @application.get("/api/audit/events")
     def audit_events(limit: int = 80, principal: Principal = any_auth) -> Dict[str, Any]:
         return {"events": store.list_audit_events(limit=min(limit, 300), airline_id=principal.airline_id)}
