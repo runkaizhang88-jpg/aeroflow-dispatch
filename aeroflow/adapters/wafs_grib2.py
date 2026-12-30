@@ -224,6 +224,19 @@ def interpolate_vertical_column_pchip(
 # ---------------------------------------------------------------------------
 
 
+def _encode_grib2_signed32(val: int) -> int:
+    """WMO GRIB2 32-bit Sign-Magnitude encoding (bit 31 = sign, bits 0..30 = magnitude)."""
+    if val < 0:
+        return 0x80000000 | (abs(int(val)) & 0x7FFFFFFF)
+    return int(val) & 0x7FFFFFFF
+
+
+def _decode_grib2_signed32(raw: int) -> int:
+    """WMO GRIB2 32-bit Sign-Magnitude decoding (handles Southern & Western Hemisphere coords)."""
+    mag = raw & 0x7FFFFFFF
+    return -mag if (raw & 0x80000000) else mag
+
+
 def encode_wafs_grib2_message(
     *,
     param_category: int,
@@ -238,10 +251,11 @@ def encode_wafs_grib2_message(
     nj: int,
     values: List[float],
     center_id: int = 74,
+    scan_mode: int = 0x40,
 ) -> bytes:
     """
     Encode a spec-compliant WMO GRIB Edition 2 binary message (Template 3.0 Regular Lat/Lon,
-    Template 4.0 Analysis/Forecast, Template 5.0 Simple Packing 16-bit) for testing & data exchange.
+    Template 4.0 Analysis/Forecast, Template 5.0 Simple Packing 16-bit) using WMO Sign-Magnitude coordinates.
     """
     if len(values) != ni * nj:
         raise ValueError(f"Expected {ni * nj} grid values, got {len(values)}")
@@ -257,37 +271,30 @@ def encode_wafs_grib2_message(
     assert len(sec1) == 21
 
     # Section 3: Grid Definition Template 3.0 Regular Lat/Lon (72 bytes exact)
-    lat2_deg = lat1_deg + (nj - 1) * dlat_deg
-    lon2_deg = lon1_deg + (ni - 1) * dlon_deg
-    # Octets 1-4: len=72, 5: sec=3, 6: source=0, 7-10: num_pts, 11: opt_list=0, 12: interp=0, 13-14: template=0
-    # Octet 15: earth_shape=6, 16-30: 15 zero bytes (sphere/oblate params)
-    # Octets 31-34: Ni, 35-38: Nj, 39-42: basic_angle=0, 43-46: subdiv=0
-    # Octets 47-50: La1 (1e-6 deg signed), 51-54: Lo1 (1e-6 deg), 55: res_flags=48
-    # Octets 56-59: La2, 60-63: Lo2, 64-67: Di, 68-71: Dj, 72: scan_mode=0x40 (+i, +j)
+    lat_step = abs(dlat_deg) if (scan_mode & 0x40) else -abs(dlat_deg)
+    lat2_deg = lat1_deg + (nj - 1) * lat_step
+    lon2_deg = lon1_deg + (ni - 1) * abs(dlon_deg)
+    # Octets 47-50: La1 (WMO sign-magnitude 1e-6 deg), 51-54: Lo1 (WMO sign-magnitude 1e-6 deg)
     sec3 = (
         struct.pack(">IBBIBBH", 72, 3, 0, ni * nj, 0, 0, 0)
         + struct.pack(">B", 6)
         + (b"\x00" * 15)
         + struct.pack(
-            ">IIIIiiBiiIIB",
+            ">IIIIIIBIIIIB",
             ni, nj, 0, 0,
-            round(lat1_deg * 1_000_000),
-            round((lon1_deg % 360.0) * 1_000_000),
+            _encode_grib2_signed32(round(lat1_deg * 1_000_000)),
+            _encode_grib2_signed32(round((lon1_deg % 360.0) * 1_000_000)),
             48,
-            round(lat2_deg * 1_000_000),
-            round((lon2_deg % 360.0) * 1_000_000),
+            _encode_grib2_signed32(round(lat2_deg * 1_000_000)),
+            _encode_grib2_signed32(round((lon2_deg % 360.0) * 1_000_000)),
             round(abs(dlon_deg) * 1_000_000),
             round(abs(dlat_deg) * 1_000_000),
-            0x40,
+            scan_mode & 0xFF,
         )
     )
     assert len(sec3) == 72
 
     # Section 4: Product Definition Template 4.0 (34 bytes total)
-    # Octets 1-4: len=34, 5: sec=4, 6-7: nv=0, 8-9: template=0
-    # 10: cat, 11: num, 12: gen_proc=2, 13: bg_proc=0, 14: fcst_proc=0, 15-16: cutoff_hr=0, 17: cutoff_min=0
-    # 18: time_unit=1(hr), 19-22: fcst_time=6, 23: surf1_type=100(isobaric Pa), 24: scale1=0, 25-28: val1=level_hpa*100
-    # 29: surf2_type=255, 30: scale2=0, 31-34: val2=0
     sec4 = struct.pack(
         ">IBHHBBBBBHBBIBBIBBI",
         34, 4, 0, 0,
@@ -326,7 +333,11 @@ def encode_wafs_grib2_message(
 
 
 def parse_grib2_messages(raw_bytes: bytes) -> List[Dict[str, Any]]:
-    """Decode one or more WMO GRIB Edition 2 messages (Sections 0–8) into structured 0.25-deg lat/lon grids."""
+    """
+    Decode WMO GRIB Edition 2 messages (Sections 0–8) into structured lat/lon grids.
+    Pure-Python decoder supports Template 5.0 (Simple Packing) with full WMO Sign-Magnitude coordinates
+    and both S->N and N->S scan modes. For Template 5.40 (JPEG2000), uses optional `eccodes` if installed.
+    """
     messages: List[Dict[str, Any]] = []
     pos = 0
     n_bytes = len(raw_bytes)
@@ -369,14 +380,14 @@ def parse_grib2_messages(raw_bytes: bytes) -> List[Dict[str, Any]]:
                 meta["ref_time_utc"] = datetime(yr, mo, dy, hr, mn, sc, tzinfo=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             elif sec_num == 3 and sec_len >= 72:
                 ni, nj = struct.unpack(">II", sec[30:38])
-                la1, lo1, _, la2, lo2, di, dj, scan = struct.unpack(">iiBiiIIB", sec[46:72])
+                la1_raw, lo1_raw, _, la2_raw, lo2_raw, di, dj, scan = struct.unpack(">IIBIIIIB", sec[46:72])
                 grid = {
                     "ni": ni,
                     "nj": nj,
-                    "lat1_deg": la1 / 1_000_000.0,
-                    "lon1_deg": lo1 / 1_000_000.0,
-                    "lat2_deg": la2 / 1_000_000.0,
-                    "lon2_deg": lo2 / 1_000_000.0,
+                    "lat1_deg": _decode_grib2_signed32(la1_raw) / 1_000_000.0,
+                    "lon1_deg": _decode_grib2_signed32(lo1_raw) / 1_000_000.0,
+                    "lat2_deg": _decode_grib2_signed32(la2_raw) / 1_000_000.0,
+                    "lon2_deg": _decode_grib2_signed32(lo2_raw) / 1_000_000.0,
                     "dlon_deg": di / 1_000_000.0,
                     "dlat_deg": dj / 1_000_000.0,
                     "scan_mode": scan,
@@ -417,6 +428,18 @@ def parse_grib2_messages(raw_bytes: bytes) -> List[Dict[str, Any]]:
                     n_vals = min(int(rep.get("n_pts", 0)), len(payload) // 2)
                     raw_ints = struct.unpack(f">{n_vals}H", payload[: n_vals * 2])
                     values = [round((ref_v + iv * b_mult) / d_div, 4) for iv in raw_ints]
+            elif sec_num == 7 and rep.get("template") == 40:
+                # Optional eccodes bridge for JPEG2000 (Template 5.40) operational WAFS feeds
+                try:
+                    import eccodes  # type: ignore
+
+                    gid = eccodes.codes_new_from_message(raw_bytes[pos:msg_end])
+                    try:
+                        values = [float(v) for v in eccodes.codes_get_values(gid)]
+                    finally:
+                        eccodes.codes_release(gid)
+                except Exception:
+                    values = []
             cur += sec_len
 
         messages.append({"meta": meta, "grid": grid, "product": prod, "values": values})
@@ -426,7 +449,7 @@ def parse_grib2_messages(raw_bytes: bytes) -> List[Dict[str, Any]]:
 
 
 def _bilinear_sample(msg: Dict[str, Any], lat: float, lon: float) -> Optional[float]:
-    """Bilinear spatial interpolation on a 0.25-deg WAFS Lat/Lon GRIB2 grid."""
+    """Bilinear spatial interpolation on a 0.25-deg WAFS Lat/Lon GRIB2 grid (supports S->N and N->S scan modes)."""
     g = msg.get("grid") or {}
     vals = msg.get("values") or []
     ni, nj = int(g.get("ni", 0)), int(g.get("nj", 0))
@@ -434,9 +457,15 @@ def _bilinear_sample(msg: Dict[str, Any], lat: float, lon: float) -> Optional[fl
         return None
     dlon = max(1e-6, float(g["dlon_deg"]))
     dlat = max(1e-6, float(g["dlat_deg"]))
+    scan_mode = int(g.get("scan_mode", 0x40))
     lon_norm = lon % 360.0
-    fi = (lon_norm - float(g["lon1_deg"])) / dlon
-    fj = (lat - float(g["lat1_deg"])) / dlat
+    lon1_norm = float(g["lon1_deg"]) % 360.0
+    fi = (lon_norm - lon1_norm) / dlon
+    # WMO Code Table 3.4 bit 2 (0x40): 1 = +j (South->North), 0 = -j (North->South)
+    if scan_mode & 0x40:
+        fj = (lat - float(g["lat1_deg"])) / dlat
+    else:
+        fj = (float(g["lat1_deg"]) - lat) / dlat
     fi = max(0.0, min(ni - 1.0001, fi))
     fj = max(0.0, min(nj - 1.0001, fj))
     i0, j0 = int(fi), int(fj)

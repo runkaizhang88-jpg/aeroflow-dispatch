@@ -120,17 +120,35 @@ class _PGCursorProxy:
 
 
 class StorageBackend:
-    """Factory creating either PostgreSQL or SQLite WAL connections based on DSN."""
+    """Factory creating either PostgreSQL (pooled when psycopg_pool is installed) or SQLite WAL connections."""
 
     def __init__(self, db_path: Path, database_url: str = "") -> None:
         self.db_path = Path(db_path)
         self.database_url = (database_url or "").strip()
         self.dialect = "postgresql" if self.database_url.startswith(("postgres://", "postgresql://")) else "sqlite"
+        self._pg_pool: Any = None
         if self.dialect == "sqlite":
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            try:
+                from psycopg_pool import ConnectionPool  # type: ignore
+
+                self._pg_pool = ConnectionPool(conninfo=self.database_url, min_size=1, max_size=16, open=True)
+            except Exception:
+                self._pg_pool = None
 
     def connect(self) -> DBConnectionWrapper:
         if self.dialect == "postgresql":
+            if self._pg_pool is not None:
+                raw = self._pg_pool.getconn()
+                wrapper = DBConnectionWrapper(raw, "postgresql")
+                pool_ref = self._pg_pool
+
+                def _return_to_pool() -> None:
+                    pool_ref.putconn(raw)
+
+                wrapper.close = _return_to_pool  # type: ignore[method-assign]
+                return wrapper
             # Support either psycopg (v3) or psycopg2 driver when PostgreSQL DSN is active
             try:
                 import psycopg  # type: ignore
@@ -160,6 +178,7 @@ class StorageBackend:
         return {
             "dialect": self.dialect,
             "engine": "postgresql-clustered" if self.dialect == "postgresql" else "sqlite-wal",
+            "connection_pooled": bool(self._pg_pool is not None),
             "distributed_locking": self.dialect == "postgresql",
-            "row_level_tenant_context": self.dialect == "postgresql",
+            "row_level_security": self.dialect == "postgresql",
         }

@@ -43,17 +43,21 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 # ---------------- Pluggable HSM / KMS Key Attestation Metadata ----------------
 
 
+_EXTERNAL_HARDWARE_SIGNER_REGISTERED = False
+
+
 def get_hsm_provider_status() -> Dict[str, Any]:
-    """Report active cryptographic key boundary (explicitly distinguishing HSM vs software key store)."""
+    """Report active cryptographic key boundary honestly (never claim HSM unless a hardware signer is active)."""
     provider = os.environ.get("AEROFLOW_HSM_PROVIDER", "LOCAL_SOFTWARE_VAULT").strip().upper()
     kms_key_id = os.environ.get("AEROFLOW_KMS_KEY_ID", "").strip()
     tsa_url = os.environ.get("AEROFLOW_RFC3161_TSA_URL", "").strip()
-    is_hardware = provider in ("PKCS11_HSM", "AWS_KMS", "GCP_CLOUD_KMS", "AZURE_KEY_VAULT") and bool(kms_key_id)
+    is_hardware = bool(_EXTERNAL_HARDWARE_SIGNER_REGISTERED and kms_key_id)
     return {
-        "hsm_provider": provider,
+        "hsm_provider": provider if is_hardware else "LOCAL_SOFTWARE_VAULT",
+        "configured_hsm_provider": provider,
         "kms_key_id": kms_key_id or None,
         "fips_140_3_hsm": is_hardware,
-        "attestation_level": "HSM_FIPS_140_3" if is_hardware else "SOFTWARE_X509_CA_DEV",
+        "attestation_level": "HSM_FIPS_140_3" if is_hardware else "SOFTWARE_X509_CA_LOCAL",
         "external_rfc3161_tsa_url": tsa_url or None,
         "tsa_mode": "EXTERNAL_RFC3161_TSA" if tsa_url else "INTERNAL_X509_TSA",
     }
@@ -564,13 +568,28 @@ class PKIManager:
             attestation_level=hsm["attestation_level"],
         )
 
-    def verify_certificate_chain_and_revocation(self, signer_cert_pem: str) -> Dict[str, Any]:
-        """Verify X.509 v3 chain (Signer -> Issuing CA -> Root CA), validity, KeyUsage, CRL, and OCSP."""
+    def verify_certificate_chain_and_revocation(
+        self,
+        signer_cert_pem: str,
+        *,
+        signed_at_utc: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Verify X.509 v3 chain (Signer -> Issuing CA -> Root CA), validity, KeyUsage, CRL, and OCSP.
+        When `signed_at_utc` is supplied (historical audit verification), a later revocation only
+        invalidates signatures created AT OR AFTER `revocation_date_utc`.
+        """
         if not signer_cert_pem:
             return {"valid": False, "reason": "Missing X.509 certificate", "ocsp_status": "UNKNOWN", "crl_revoked": False}
         try:
             cert = x509.load_pem_x509_certificate(signer_cert_pem.encode("ascii"))
             now = datetime.now(timezone.utc)
+            signed_dt: Optional[datetime] = None
+            if signed_at_utc:
+                try:
+                    signed_dt = datetime.fromisoformat(signed_at_utc.replace("Z", "+00:00")).astimezone(timezone.utc)
+                except ValueError:
+                    signed_dt = None
             if not (cert.not_valid_before_utc <= now <= cert.not_valid_after_utc):
                 return {"valid": False, "reason": "Certificate expired or not yet valid", "ocsp_status": "EXPIRED", "crl_revoked": False}
 
@@ -591,11 +610,23 @@ class PKIManager:
             # Verify CA-signed X.509 CRL
             crl = x509.load_pem_x509_crl(self.get_crl_pem().encode("ascii"))
             iss_pub.verify(crl.signature, crl.tbs_certlist_bytes)
-            revoked = crl.get_revoked_certificate_by_serial_number(cert.serial_number) is not None
+            revoked_entry = crl.get_revoked_certificate_by_serial_number(cert.serial_number)
+            revoked = revoked_entry is not None
 
             # Verify RFC 6960 OCSP status
             ocsp_res = self.check_ocsp_status(cert)
             if revoked or ocsp_res["ocsp_status"] != "GOOD":
+                rev_dt = getattr(revoked_entry, "revocation_date_utc", None) if revoked_entry is not None else None
+                if signed_dt is not None and rev_dt is not None and signed_dt < rev_dt:
+                    return {
+                        "valid": True,
+                        "reason": f"Historically valid: signed at {signed_at_utc} prior to revocation at {rev_dt.strftime('%Y-%m-%dT%H:%M:%SZ')}",
+                        "ocsp_status": "REVOKED_AFTER_SIGNING",
+                        "crl_revoked": True,
+                        "historical_pre_revocation": True,
+                        "revoked_at_utc": rev_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "serial_hex": format(cert.serial_number, "x"),
+                    }
                 return {
                     "valid": False,
                     "reason": "Certificate REVOKED in CA CRL/OCSP",
@@ -624,35 +655,64 @@ class PKIManager:
             raw = base64.b64decode(rfc3161_token_b64.encode("ascii"))
             canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
             sig_bytes = base64.b64decode(signature_ed25519_b64.encode("ascii"))
-            expected_imprint = hashlib.sha256(canonical + sig_bytes).hexdigest()
+            expected_imprint_bytes = hashlib.sha256(canonical + sig_bytes).digest()
+            expected_imprint = expected_imprint_bytes.hex()
 
-            env = json.loads(raw.decode("utf-8"))
-            if env.get("format") == "RFC3161_TST_ENVELOPE_V1":
-                tst = env["tst_info"]
-                if tst.get("message_imprint_hex") != expected_imprint:
-                    return {"valid": False, "reason": "RFC 3161 message imprint mismatch"}
-                tsa_pub = self._tsa_cert.public_key()
-                if not isinstance(tsa_pub, Ed25519PublicKey):
-                    return {"valid": False, "reason": "Invalid TSA public key"}
-                # Verify TSA cert signed by Issuing CA and has TIME_STAMPING EKU
-                iss_pub = self._issuing_cert.public_key()
-                assert isinstance(iss_pub, Ed25519PublicKey)
-                iss_pub.verify(self._tsa_cert.signature, self._tsa_cert.tbs_certificate_bytes)
-                eku = self._tsa_cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
-                if ExtendedKeyUsageOID.TIME_STAMPING not in eku:
-                    return {"valid": False, "reason": "TSA cert lacks TIME_STAMPING ExtendedKeyUsage"}
+            if raw.startswith(b"{"):
+                env = json.loads(raw.decode("utf-8"))
+                if env.get("format") == "RFC3161_TST_ENVELOPE_V1":
+                    tst = env["tst_info"]
+                    if tst.get("message_imprint_hex") != expected_imprint:
+                        return {"valid": False, "reason": "RFC 3161 message imprint mismatch"}
+                    tsa_pub = self._tsa_cert.public_key()
+                    if not isinstance(tsa_pub, Ed25519PublicKey):
+                        return {"valid": False, "reason": "Invalid TSA public key"}
+                    # Verify TSA cert signed by Issuing CA and has TIME_STAMPING EKU
+                    iss_pub = self._issuing_cert.public_key()
+                    assert isinstance(iss_pub, Ed25519PublicKey)
+                    iss_pub.verify(self._tsa_cert.signature, self._tsa_cert.tbs_certificate_bytes)
+                    eku = self._tsa_cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
+                    if ExtendedKeyUsageOID.TIME_STAMPING not in eku:
+                        return {"valid": False, "reason": "TSA cert lacks TIME_STAMPING ExtendedKeyUsage"}
 
-                tst_bytes = json.dumps(tst, sort_keys=True, separators=(",", ":")).encode("utf-8")
-                tsa_sig = base64.b64decode(env["tsa_signature_b64"].encode("ascii"))
-                tsa_pub.verify(tsa_sig, tst_bytes)
-                return {
-                    "valid": True,
-                    "gen_time_utc": tst.get("gen_time_utc"),
-                    "serial_number": tst.get("serial_number"),
-                    "tsa_mode": "INTERNAL_X509_TSA",
-                }
-            # External raw DER TimeStampResp token presence check
-            return {"valid": len(raw) > 32, "tsa_mode": "EXTERNAL_RFC3161_TSA"}
+                    tst_bytes = json.dumps(tst, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                    tsa_sig = base64.b64decode(env["tsa_signature_b64"].encode("ascii"))
+                    tsa_pub.verify(tsa_sig, tst_bytes)
+                    return {
+                        "valid": True,
+                        "gen_time_utc": tst.get("gen_time_utc"),
+                        "serial_number": tst.get("serial_number"),
+                        "tsa_mode": "INTERNAL_X509_TSA",
+                    }
+                return {"valid": False, "reason": "Unsupported JSON timestamp envelope format"}
+
+            # External ASN.1 DER TimeStampResp validation:
+            # 1) Must be a DER SEQUENCE (0x30)
+            # 2) Inner PKIStatusInfo SEQUENCE must start with INTEGER 0 (granted) or 1 (grantedWithMods)
+            # 3) Must contain the exact 32-byte SHA-256 message imprint
+            if len(raw) < 40 or raw[0] != 0x30:
+                return {"valid": False, "reason": "External RFC 3161 token is not a valid ASN.1 DER SEQUENCE"}
+            # Skip outer SEQUENCE tag + length
+            pos = 1
+            if raw[pos] & 0x80:
+                nlen = raw[pos] & 0x7F
+                pos += 1 + nlen
+            else:
+                pos += 1
+            if pos + 5 > len(raw) or raw[pos] != 0x30:
+                return {"valid": False, "reason": "External RFC 3161 TimeStampResp missing PKIStatusInfo SEQUENCE"}
+            # Skip inner PKIStatusInfo SEQUENCE tag + length
+            pos += 1
+            if raw[pos] & 0x80:
+                pos += 1 + (raw[pos] & 0x7F)
+            else:
+                pos += 1
+            # Expect INTEGER (0x02, 0x01, 0x00|0x01)
+            if pos + 3 > len(raw) or raw[pos] != 0x02 or raw[pos + 1] != 0x01 or raw[pos + 2] not in (0, 1):
+                return {"valid": False, "reason": "External RFC 3161 PKIStatus is not granted (0) or grantedWithMods (1)"}
+            if expected_imprint_bytes not in raw:
+                return {"valid": False, "reason": "External RFC 3161 DER response does not contain expected SHA-256 message imprint"}
+            return {"valid": True, "tsa_mode": "EXTERNAL_RFC3161_TSA"}
         except Exception as exc:
             return {"valid": False, "reason": f"RFC 3161 verification error: {exc}"}
 
@@ -664,6 +724,7 @@ class PKIManager:
         public_key_pem: str,
         signer_cert_pem: str = "",
         rfc3161_token_b64: str = "",
+        signed_at_utc: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Full 4-layer audit verification: Ed25519 sig + X.509 CA Chain + CRL/OCSP + RFC 3161 TSA."""
         sig_ok = verify_ed25519_envelope(payload, signature_ed25519_b64, public_key_pem)
@@ -676,7 +737,7 @@ class PKIManager:
                 "ocsp_status": "LEGACY_RAW_KEY",
                 "rfc3161_ok": None,
             }
-        chain_res = self.verify_certificate_chain_and_revocation(signer_cert_pem)
+        chain_res = self.verify_certificate_chain_and_revocation(signer_cert_pem, signed_at_utc=signed_at_utc)
         tsa_res = self.verify_rfc3161_token(payload, signature_ed25519_b64, rfc3161_token_b64) if rfc3161_token_b64 else {"valid": True}
         all_ok = sig_ok and bool(chain_res["valid"]) and bool(tsa_res["valid"])
         return {
@@ -686,6 +747,7 @@ class PKIManager:
             "x509_reason": chain_res.get("reason"),
             "ocsp_status": chain_res.get("ocsp_status", "UNKNOWN"),
             "crl_revoked": bool(chain_res.get("crl_revoked", False)),
+            "historical_pre_revocation": bool(chain_res.get("historical_pre_revocation", False)),
             "rfc3161_ok": bool(tsa_res["valid"]),
             "tsa_gen_time_utc": tsa_res.get("gen_time_utc"),
         }

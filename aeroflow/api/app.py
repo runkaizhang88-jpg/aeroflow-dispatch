@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import hmac
 import json
 import logging
@@ -46,6 +47,21 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 WORKFLOWS_DIR = PROJECT_ROOT / "workflows"
 WEB_DIR = PROJECT_ROOT / "web"
 
+MANDATORY_RELEASE_NODE_TYPES = {
+    "FlightSchedule",
+    "AircraftConfig",
+    "WeatherIngest",
+    "NOTAMFilter",
+    "RouteNavlog",
+    "RunwayPerf",
+    "FuelPolicy",
+    "WeightBalance",
+    "ReleaseGate",
+    "OFPBuilder",
+}
+
+_SSE_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="aeroflow-sse")
+
 
 class LoginPayload(BaseModel):
     user_id: str
@@ -80,9 +96,9 @@ class Arinc424ImportPayload(BaseModel):
 
 class SaveReleasePayload(BaseModel):
     workflow: Dict[str, Any]
-    ofp_release: Dict[str, Any]
+    ofp_release: Optional[Dict[str, Any]] = None
     provenance_ledger: List[Dict[str, Any]] = Field(default_factory=list)
-    audit_hash: str
+    audit_hash: Optional[str] = None
     reference_utc: Optional[str] = None
     code_manifest: Optional[Dict[str, Any]] = None
     valid_minutes: int = 60
@@ -446,6 +462,7 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
                 force_recompute=req.force_recompute,
                 reference_utc=req.reference_utc,
                 force_refresh_external=req.force_refresh_external,
+                airline_id=principal.airline_id,
             )
         except GraphValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -487,6 +504,7 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
                     force_recompute=req.force_recompute,
                     reference_utc=req.reference_utc,
                     force_refresh_external=req.force_refresh_external,
+                    airline_id=principal.airline_id,
                     on_event=on_event,
                     cancel_event=cancel_ev,
                 )
@@ -503,7 +521,7 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
             finally:
                 ev_queue.put(sentinel)
 
-        threading.Thread(target=worker, daemon=True, name="aeroflow-sse-worker").start()
+        _SSE_EXECUTOR.submit(worker)
 
         async def event_generator():
             deadline = time.monotonic() + float(cfg.stream_timeout_sec)
@@ -542,26 +560,96 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
     # ---------------- Persistent OFP Releases, Ed25519 PKI Dual Sign-Off, Overrides & Flight Following ----------------
 
     @application.post("/api/releases")
-    def create_release(req: SaveReleasePayload, principal: Principal = ops_auth) -> Dict[str, Any]:
-        ofp = req.ofp_release
-        flight_no = str(ofp.get("flight_no") or "AFL000").upper()
-        dep_icao = str(ofp.get("dep_icao") or "UNKN").upper()
-        dest_icao = str(ofp.get("dest_icao") or "UNKN").upper()
-        decision = str(ofp.get("decision") or "NO-GO").upper()
+    def create_release(req: SaveReleasePayload, principal: Principal = admin_ops_auth) -> Dict[str, Any]:
+        """
+        Server-Authoritative OFP Release Archival (v5.0 Fail-Closed):
+        - Restricted to DISPATCHER / CHIEF_DISPATCHER / ADMIN (CAPTAIN cannot mint releases).
+        - Verifies all mandatory CCAR-121 statutory DAG nodes are present in the workflow.
+        - Re-executes the submitted workflow server-side so client-side JSON cannot forge `decision='GO'`
+          or spoof `audit_hash`. Any mismatch against client-supplied fields is rejected with HTTP 400.
+        """
+        wf_nodes = req.workflow.get("nodes", [])
+        wf_edges = req.workflow.get("edges", [])
+        if len(wf_nodes) > cfg.max_nodes_per_request or len(wf_edges) > cfg.max_edges_per_request:
+            raise HTTPException(status_code=413, detail="Workflow exceeds server release execution limits.")
+
+        present_types = {str(n.get("type", "")) for n in wf_nodes if isinstance(n, dict)}
+        missing_statutory = sorted(MANDATORY_RELEASE_NODE_TYPES - present_types)
+        if missing_statutory:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Statutory Release Gate Violation: workflow missing mandatory CCAR-121 nodes {missing_statutory}.",
+            )
+
+        eff_ref_utc = req.reference_utc or (
+            str(req.ofp_release.get("reference_utc"))
+            if isinstance(req.ofp_release, dict) and req.ofp_release.get("reference_utc")
+            else None
+        )
+        try:
+            exec_res = engine.execute(
+                req.workflow,
+                force_recompute=False,
+                reference_utc=eff_ref_utc,
+                force_refresh_external=False,
+                airline_id=principal.airline_id,
+            )
+        except (GraphValidationError, KeyError, ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=f"Server-side release verification failed: {exc}") from exc
+
+        # Extract authoritative OFPBuilder output from server execution
+        server_ofp: Optional[Dict[str, Any]] = None
+        for nid, nres in (exec_res.get("results") or {}).items():
+            if nres.get("node_type") == "OFPBuilder":
+                raw_port = (nres.get("outputs") or {}).get("ofp_release")
+                if isinstance(raw_port, dict) and "value" in raw_port:
+                    raw_port = raw_port["value"]
+                if isinstance(raw_port, dict):
+                    server_ofp = raw_port
+                break
+        if not isinstance(server_ofp, dict):
+            raise HTTPException(status_code=400, detail="Server execution did not produce a valid OFPBuilder output.")
+
+        server_audit_hash = str((exec_res.get("telemetry") or {}).get("audit_hash") or server_ofp.get("audit_hash") or "")
+        server_decision = str(server_ofp.get("decision") or "NO-GO").upper()
+
+        # Detect and reject client-side tampering if client supplied audit_hash or ofp_release.decision
+        if req.ofp_release is not None:
+            client_decision = str(req.ofp_release.get("decision") or "").upper()
+            if client_decision and client_decision != server_decision:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Tamper Detection: client-submitted decision '{client_decision}' disagrees with "
+                        f"server-computed decision '{server_decision}'."
+                    ),
+                )
+        if req.audit_hash and server_audit_hash and req.audit_hash != server_audit_hash:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Tamper Detection: client-submitted audit_hash '{req.audit_hash}' disagrees with "
+                    f"server-computed audit_hash '{server_audit_hash}'."
+                ),
+            )
+
+        flight_no = str(server_ofp.get("flight_no") or "AFL000").upper()
+        dep_icao = str(server_ofp.get("dep_icao") or "UNKN").upper()
+        dest_icao = str(server_ofp.get("dest_icao") or "UNKN").upper()
         rec = store.save_release(
             flight_no=flight_no,
             dep_icao=dep_icao,
             dest_icao=dest_icao,
-            audit_hash=req.audit_hash,
-            decision=decision,
-            reference_utc=req.reference_utc,
+            audit_hash=server_audit_hash,
+            decision=server_decision,
+            reference_utc=req.reference_utc or exec_res.get("reference_utc"),
             created_by=principal.user_id,
             actor_role=principal.role,
             workflow=req.workflow,
-            ofp_release=ofp,
-            provenance_ledger=req.provenance_ledger,
+            ofp_release=server_ofp,
+            provenance_ledger=exec_res.get("provenance_ledger") or [],
             airline_id=principal.airline_id,
-            code_manifest=req.code_manifest or registry.get_code_manifest(),
+            code_manifest=exec_res.get("code_manifest") or registry.get_code_manifest(),
             valid_minutes=req.valid_minutes,
         )
         return {"ok": True, "release": rec}
@@ -716,6 +804,13 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
                 lmc_threshold_kg=req.lmc_threshold_kg,
                 reason=req.reason,
                 airline_id=principal.airline_id,
+                recompute_fn=lambda wf, ref: engine.execute(
+                    wf,
+                    force_recompute=False,
+                    reference_utc=ref,
+                    force_refresh_external=False,
+                    airline_id=principal.airline_id,
+                ),
             )
             return {"ok": True, **res}
         except SignoffError as exc:

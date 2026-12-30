@@ -19,7 +19,7 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from aeroflow.observability import METRICS
 from aeroflow.physics.geodesy import haversine_nm
@@ -27,11 +27,12 @@ from aeroflow.security.pki import PKIManager, get_hsm_provider_status
 from aeroflow.storage.backend import DBConnectionWrapper, StorageBackend
 from aeroflow.storage.migrations import run_migrations
 
-# Checks eligible for Chief Dispatcher audited manual override (feed/advisory/ambiguous-NOTAM exceptions only).
-# Hard structural/physical safety checks are strictly NON-OVERRIDABLE.
-OVERRIDABLE_CHECKS = {"DATA-VAL", "SIG-AIR", "NTM-ILS", "NTM-AMB", "WX-DEST", "WX-ALTN", "WX-ADV"}
+# Checks eligible for Chief Dispatcher audited manual override (ambiguous NOTAM / approach / conditional WX / MEL advisory).
+# Hard structural, physical, weather-feed validity, volcanic/SIGMET, LVTO, and crew legality checks are strictly NON-OVERRIDABLE.
+OVERRIDABLE_CHECKS = {"NTM-AMB", "NTM-ILS", "WX-DEST", "MEL-CFG"}
 HARD_SAFETY_CHECKS = {
-    "DATA-SYNC", "FL-RVSM", "NTM-RWY", "NTM-LDA", "MEL-WET", "MEL-ICE", "MEL-TS",
+    "DATA-VAL", "DATA-SYNC", "FL-RVSM", "SIG-AIR", "WX-ADV", "WX-ALTN", "WX-DEP-LVTO", "CREW-LEG",
+    "NTM-RWY", "NTM-LDA", "MEL-WET", "MEL-ICE", "MEL-TS",
     "MEL-ETOPS", "MEL-EXP", "MEL-CONFLICT", "MEL-OM", "TO-ALTN", "ALTN-GATE",
     "FUEL-CAP", "ETP-DRFT", "WB-WT", "WB-MASS", "WB-CG", "RWY-PERF", "PCR-PAV",
 }
@@ -90,6 +91,12 @@ class DispatchStore:
                 return [str(r["version"]) for r in rows]
             finally:
                 conn.close()
+
+    def is_ready(self) -> bool:
+        """Dialect-agnostic readiness probe (works identically for PostgreSQL DSN and SQLite WAL)."""
+        if self.backend.dialect == "postgresql":
+            return True
+        return self.db_path.exists()
 
     def backend_info(self) -> Dict[str, Any]:
         return {
@@ -208,26 +215,42 @@ class DispatchStore:
                         """,
                         (limit,),
                     ).fetchall()
+                rel_ids = [r["release_id"] for r in rows]
+                signoffs_by_rel: Dict[str, List[Dict[str, Any]]] = {rid: [] for rid in rel_ids}
+                overrides_by_rel: Dict[str, List[Dict[str, Any]]] = {rid: [] for rid in rel_ids}
+                if rel_ids:
+                    ph = ",".join("?" for _ in rel_ids)
+                    all_s_rows = conn.execute(
+                        f"SELECT release_id, signoff_id, role, signer_id, signer_name, license_no, signature_sha256, "
+                        f"signature_ed25519_b64, key_fingerprint, cert_serial_hex, tsa_token_sha256, tsa_mode, "
+                        f"attestation_level, signed_at_utc, remarks "
+                        f"FROM signoffs WHERE release_id IN ({ph}) ORDER BY signed_at_utc ASC, rowid ASC",
+                        tuple(rel_ids),
+                    ).fetchall()
+                    for s in all_s_rows:
+                        sd = dict(s)
+                        rid = sd.pop("release_id")
+                        signoffs_by_rel.setdefault(rid, []).append(sd)
+
+                    all_o_rows = conn.execute(
+                        f"SELECT release_id, override_id, check_code, approver_name, approver_role, license_no, justification, "
+                        f"key_fingerprint, cert_serial_hex, created_at_utc "
+                        f"FROM release_overrides WHERE release_id IN ({ph}) ORDER BY created_at_utc ASC, rowid ASC",
+                        tuple(rel_ids),
+                    ).fetchall()
+                    for o in all_o_rows:
+                        od = dict(o)
+                        rid = od.pop("release_id")
+                        overrides_by_rel.setdefault(rid, []).append(od)
+
                 items: List[Dict[str, Any]] = []
                 for r in rows:
-                    s_rows = conn.execute(
-                        "SELECT signoff_id, role, signer_id, signer_name, license_no, signature_sha256, "
-                        "signature_ed25519_b64, key_fingerprint, cert_serial_hex, tsa_token_sha256, tsa_mode, "
-                        "attestation_level, signed_at_utc, remarks "
-                        "FROM signoffs WHERE release_id = ? ORDER BY signed_at_utc ASC, rowid ASC",
-                        (r["release_id"],),
-                    ).fetchall()
-                    o_rows = conn.execute(
-                        "SELECT override_id, check_code, approver_name, approver_role, license_no, justification, "
-                        "key_fingerprint, cert_serial_hex, created_at_utc "
-                        "FROM release_overrides WHERE release_id = ? ORDER BY created_at_utc ASC, rowid ASC",
-                        (r["release_id"],),
-                    ).fetchall()
                     item = dict(r)
+                    rid = item["release_id"]
                     exp_dt = _parse_iso(item.get("valid_until_utc"))
                     item["is_expired"] = bool(exp_dt is not None and now_dt > exp_dt and item["status"] != "JOINT_RELEASED")
-                    item["signoffs"] = [dict(s) for s in s_rows]
-                    item["overrides"] = [dict(o) for o in o_rows]
+                    item["signoffs"] = signoffs_by_rel.get(rid, [])
+                    item["overrides"] = overrides_by_rel.get(rid, [])
                     items.append(item)
                 return items
             finally:
@@ -281,6 +304,7 @@ class DispatchStore:
                                 public_key_pem=sd["public_key_pem"],
                                 signer_cert_pem=sd.get("signer_cert_pem") or "",
                                 rfc3161_token_b64=sd.get("rfc3161_token_b64") or "",
+                                signed_at_utc=sd.get("signed_at_utc"),
                             )
                         except Exception:
                             ver_detail = {"pki_verified": False, "ocsp_status": "ERROR"}
@@ -496,6 +520,10 @@ class DispatchStore:
                         raise SignoffError(
                             "CCAR-121.663 Joint Responsibility Violation: Dispatcher must release before Captain (PIC) co-signs."
                         )
+                    if role_u == "CAPTAIN" and existing["DISPATCHER"]["signer_id"] == signer_id:
+                        raise SignoffError(
+                            f"CCAR-121.663 Dual-Person Violation: '{signer_id}' already signed as DISPATCHER and cannot self-co-sign as CAPTAIN."
+                        )
 
                     prev_sig = existing["DISPATCHER"]["signature_ed25519_b64"] if role_u == "CAPTAIN" else "GENESIS"
                     code_manifest = json.loads(rel["code_manifest_json"] or "{}")
@@ -582,6 +610,7 @@ class DispatchStore:
         lmc_threshold_kg: float = 500.0,
         reason: str = "DCS Gate LMC",
         airline_id: Optional[str] = None,
+        recompute_fn: Optional[Callable[[Dict[str, Any], Optional[str]], Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """
         Ingest DCS Last Minute Change (LMC).
@@ -617,24 +646,71 @@ class DispatchStore:
         ofp["lw_kg"] = new_lw
         ofp["underload_kg"] = new_underload
         ofp["payload_kg"] = round(float(ofp.get("payload_kg", 0)) + delta_mass)
-        ofp["lmc_applied"] = {
+        lmc_record = {
             "pax_delta": pax_delta,
             "cargo_delta_kg": cargo_delta_kg,
             "baggage_delta_kg": baggage_delta_kg,
             "total_delta_kg": delta_mass,
             "reason": reason,
+            "applied_at_utc": _utc_iso(),
             "amendment_triggered": amendment_triggered,
             "breaches_limit": breaches_limit,
         }
+        ofp["lmc_applied"] = lmc_record
+        lmc_hist = list(ofp.get("lmc_history") or [])
+        lmc_hist.append(lmc_record)
+        ofp["lmc_history"] = lmc_hist
 
         amended_release: Optional[Dict[str, Any]] = None
         if amendment_triggered:
-            new_decision = "NO-GO" if breaches_limit else ("CAUTION" if rel["decision"] == "GO" else rel["decision"])
-            ofp["decision"] = new_decision
-            new_audit_hash = hashlib.sha256(
-                f"{rel['audit_hash']}|LMC|{delta_mass}|{new_tow}|{_utc_iso()}".encode("utf-8")
-            ).hexdigest()[:16]
-            ofp["audit_hash"] = new_audit_hash
+            updated_wf = copy.deepcopy(rel["workflow"])
+            for node in updated_wf.get("nodes", []):
+                if isinstance(node, dict) and node.get("type") == "PayloadManifest":
+                    p = node.setdefault("params", {})
+                    if pax_delta:
+                        p["pax_count"] = max(0, int(p.get("pax_count", 150)) + int(pax_delta))
+                    if cargo_delta_kg:
+                        p["cargo_kg"] = max(0.0, float(p.get("cargo_kg", 2000)) + float(cargo_delta_kg))
+                    if baggage_delta_kg:
+                        p["baggage_kg"] = max(0.0, float(p.get("baggage_kg", 1500)) + float(baggage_delta_kg))
+
+            recomputed_ofp: Optional[Dict[str, Any]] = None
+            recomputed_hash: Optional[str] = None
+            recomputed_prov: Optional[List[Dict[str, Any]]] = None
+            if callable(recompute_fn):
+                try:
+                    exec_res = recompute_fn(updated_wf, rel["reference_utc"])
+                    for nres in (exec_res.get("results") or {}).values():
+                        if nres.get("node_type") == "OFPBuilder":
+                            val = (nres.get("outputs") or {}).get("ofp_release")
+                            if isinstance(val, dict) and "value" in val:
+                                val = val["value"]
+                            if isinstance(val, dict):
+                                recomputed_ofp = copy.deepcopy(val)
+                                recomputed_ofp["lmc_applied"] = lmc_record
+                                recomputed_ofp["lmc_history"] = lmc_hist
+                                recomputed_hash = str((exec_res.get("telemetry") or {}).get("audit_hash") or val.get("audit_hash") or "")
+                                recomputed_prov = exec_res.get("provenance_ledger")
+                                break
+                except Exception:
+                    recomputed_ofp = None
+
+            if recomputed_ofp is not None and recomputed_hash:
+                ofp = recomputed_ofp
+                new_decision = str(ofp.get("decision") or ("NO-GO" if breaches_limit else "CAUTION")).upper()
+                new_audit_hash = recomputed_hash
+                new_zfw = round(float(ofp.get("zfw_kg", new_zfw)))
+                new_tow = round(float(ofp.get("tow_kg", new_tow)))
+                new_lw = round(float(ofp.get("lw_kg", new_lw)))
+                new_underload = round(float(ofp.get("underload_kg", new_underload)))
+            else:
+                new_decision = "NO-GO" if breaches_limit else ("CAUTION" if rel["decision"] == "GO" else rel["decision"])
+                ofp["decision"] = new_decision
+                new_audit_hash = hashlib.sha256(
+                    f"{rel['audit_hash']}|LMC|{delta_mass}|{new_tow}|{_utc_iso()}".encode("utf-8")
+                ).hexdigest()[:16]
+                ofp["audit_hash"] = new_audit_hash
+
             amended_release = self.save_release(
                 flight_no=rel["flight_no"],
                 dep_icao=rel["dep_icao"],
@@ -644,14 +720,26 @@ class DispatchStore:
                 reference_utc=rel["reference_utc"],
                 created_by=actor_id,
                 actor_role="DCS_SYSTEM",
-                workflow=rel["workflow"],
+                workflow=updated_wf,
                 ofp_release=ofp,
-                provenance_ledger=rel["provenance_ledger"],
+                provenance_ledger=recomputed_prov if recomputed_prov is not None else rel["provenance_ledger"],
                 airline_id=rel["airline_id"],
                 code_manifest=rel["code_manifest"],
                 parent_release_id=release_id,
                 amendment_seq=int(rel.get("amendment_seq", 0)) + 1,
             )
+        else:
+            # Persist in-envelope LMC bulletin directly into releases.ofp_json so reloads reflect the LMC!
+            with self._lock:
+                conn = self._connect()
+                try:
+                    with conn:
+                        conn.execute(
+                            "UPDATE releases SET ofp_json = ? WHERE release_id = ?",
+                            (json.dumps(ofp, ensure_ascii=False), release_id),
+                        )
+                finally:
+                    conn.close()
 
         result = {
             "release_id": release_id,
@@ -662,6 +750,7 @@ class DispatchStore:
             "new_underload_kg": new_underload,
             "within_lmc_tolerance": not amendment_triggered,
             "amendment_triggered": amendment_triggered,
+            "recomputed_from_dag": bool(amendment_triggered and callable(recompute_fn)),
             "amended_release_id": amended_release["release_id"] if amended_release else None,
             "amended_decision": amended_release["decision"] if amended_release else rel["decision"],
         }

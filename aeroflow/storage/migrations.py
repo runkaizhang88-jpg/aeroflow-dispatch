@@ -217,11 +217,26 @@ def _m004_x509_occ_and_amendments(conn: Any) -> None:
     )
 
 
+def _m005_rls_and_tenant_snapshots(conn: Any) -> None:
+    if not _col_exists(conn, "dataset_snapshots", "airline_id"):
+        conn.execute("ALTER TABLE dataset_snapshots ADD COLUMN airline_id TEXT NOT NULL DEFAULT 'DEFAULT'")
+    dialect = getattr(conn, "dialect", "sqlite")
+    if dialect == "postgresql":
+        for tbl in ("releases", "audit_events", "occ_work_orders", "occ_events", "dataset_snapshots"):
+            conn.execute(f"ALTER TABLE {tbl} ENABLE ROW LEVEL SECURITY")
+            conn.execute(f"DROP POLICY IF EXISTS tenant_isolation_{tbl} ON {tbl}")
+            conn.execute(
+                f"CREATE POLICY tenant_isolation_{tbl} ON {tbl} "
+                f"USING (airline_id = COALESCE(NULLIF(current_setting('app.airline_id', true), ''), airline_id))"
+            )
+
+
 MIGRATIONS: List[Tuple[str, str, Callable[[Any], None]]] = [
     ("001_initial_schema", "Initial releases, signoffs, dataset_snapshots, and audit_events tables", _m001_initial),
     ("002_pki_overrides_and_tenants", "Ed25519 PKI signatures, multi-tenant airline_id, release expiry, code manifest, and audited overrides", _m002_pki_overrides_and_tenants),
     ("003_flight_following_and_revocations", "In-flight monitoring / Flight Following reports and JWT token revocation ledger", _m003_flight_following_and_revocations),
     ("004_x509_occ_and_amendments", "X.509 CA/CRL/OCSP & RFC 3161 TSA persistence, Amended Release lineage, M&E MEL/CDL work orders, and OCC event bus", _m004_x509_occ_and_amendments),
+    ("005_rls_and_tenant_snapshots", "Multi-tenant dataset_snapshots scoping and PostgreSQL Row Level Security (RLS) policies", _m005_rls_and_tenant_snapshots),
 ]
 
 

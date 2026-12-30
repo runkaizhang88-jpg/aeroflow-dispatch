@@ -197,7 +197,14 @@ class ProviderGuard:
         )
 
     def execute(self, flight_key: str, fn: Callable[[], T]) -> T:
+        from aeroflow.adapters.distributed_cache import DISTRIBUTED_COORDINATOR
+
         def _guarded() -> T:
+            if not DISTRIBUTED_COORDINATOR.check_rate_limit(self.name, int(self.limiter.capacity), window_sec=60):
+                self.limiter.rejected_count += 1
+                raise RateLimitExceededError(
+                    f"Provider '{self.name}' distributed rate-limit budget exhausted ({int(self.limiter.capacity)}/min)."
+                )
             self.limiter.acquire(1.0)
             return self.breaker.call(fn)
 

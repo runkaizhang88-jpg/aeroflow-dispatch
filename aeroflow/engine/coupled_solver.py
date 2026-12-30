@@ -154,10 +154,13 @@ def _solve_continuous_branch(
             oscillation_detected = True
             damping_applied = True
             omega = max(0.25, omega * 0.55)
-        elif prev_residual is not None and abs(prev_residual - residual) > 1e-3:
-            # Aitken delta-squared damped step bound within [0.35, 1.0]
-            aitken_w = abs(prev_residual) / max(abs(prev_residual - residual), 1.0)
-            omega = max(0.35, min(0.95, 0.5 * omega + 0.5 * aitken_w))
+        elif prev_residual is not None and abs(residual - prev_residual) > 1e-3:
+            # Signed Aitken delta-squared relaxation: omega_k = clip(-omega_{k-1} * r_{k-1} / (r_k - r_{k-1}), 0.25, 0.95)
+            aitken_w = -omega * (prev_residual / (residual - prev_residual))
+            if aitken_w > 0.0:
+                omega = max(0.25, min(0.95, 0.5 * omega + 0.5 * aitken_w))
+            else:
+                omega = max(0.25, omega * 0.7)
 
         seen_states.add(state_bucket)
         prev_residual = residual
@@ -291,12 +294,29 @@ def run_coupled_convergence(
     # Pick globally optimal branch (feasible first -> minimal excess weight -> lowest block fuel)
     winner = min(branch_results, key=lambda b: b["objective_score"])
 
-    # Restore exact winning branch snapshots into outputs_store so downstream OFP/ReleaseGate see the global optimum
-    outputs_store[route_id] = winner["snapshots"]["route"]
-    if rwy_id and winner["snapshots"]["rwy"] is not None:
-        outputs_store[rwy_id] = winner["snapshots"]["rwy"]
-    outputs_store[fuel_id] = winner["snapshots"]["fuel"]
-    outputs_store[wb_id] = winner["snapshots"]["wb"]
+    # If multiple branches were evaluated and the winner was NOT the last executed branch,
+    # re-execute the winning branch once locked at its converged TOW so runner.results,
+    # runner.signatures, UI KPIs, and audit_hash match outputs_store 100%!
+    if len(branch_results) > 1 and winner is not branch_results[-1]:
+        win_hints: Dict[str, Any] = {
+            "actual_tow_kg": winner["final_tow_kg"],
+            "coupled_iteration": winner["iterations"],
+            "disable_step_climb": bool(winner.get("step_climb_disabled", False)),
+        }
+        if winner.get("flap"):
+            win_hints["flap_override"] = winner["flap"]
+        if rwy_id:
+            execute_node_fn(rwy_id, win_hints)
+        execute_node_fn(route_id, win_hints)
+        execute_node_fn(fuel_id, win_hints)
+        execute_node_fn(wb_id, win_hints)
+    else:
+        # Restore exact winning branch snapshots into outputs_store so downstream OFP/ReleaseGate see the global optimum
+        outputs_store[route_id] = winner["snapshots"]["route"]
+        if rwy_id and winner["snapshots"]["rwy"] is not None:
+            outputs_store[rwy_id] = winner["snapshots"]["rwy"]
+        outputs_store[fuel_id] = winner["snapshots"]["fuel"]
+        outputs_store[wb_id] = winner["snapshots"]["wb"]
 
     final_wb = outputs_store[wb_id].get("loadsheet") or {}
     final_op_mtow = float(final_wb.get("effective_mtow_kg", winner["final_op_mtow_kg"]))

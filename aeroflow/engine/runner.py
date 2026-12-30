@@ -13,11 +13,12 @@ import hashlib
 import json
 import threading
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from aeroflow.adapters.base import iso_utc, parse_iso_utc, utc_now
+from aeroflow.contracts import validate_port_payload
 from aeroflow.data_store import get_registry_versions
 from aeroflow.engine.coupled_solver import find_coupled_chains, run_coupled_convergence
 from aeroflow.engine.registry import NodeRegistry
@@ -43,15 +44,18 @@ class DAGExecutionEngine:
     def __init__(self, registry: NodeRegistry, allow_live_fetch: bool = True):
         self.registry = registry
         self.allow_live_fetch = allow_live_fetch
-        self._cache: Dict[str, Dict[str, Any]] = {}
+        self._cache: "OrderedDict[Tuple[str, str, str], Dict[str, Any]]" = OrderedDict()
+        self._cache_lock = threading.RLock()
         self._external_refresh_epoch: int = 0
 
     def clear_cache(self) -> None:
-        self._cache.clear()
+        with self._cache_lock:
+            self._cache.clear()
 
     def bump_external_epoch(self) -> int:
-        self._external_refresh_epoch += 1
-        return self._external_refresh_epoch
+        with self._cache_lock:
+            self._external_refresh_epoch += 1
+            return self._external_refresh_epoch
 
     def execute(
         self,
@@ -61,6 +65,7 @@ class DAGExecutionEngine:
         allow_live_fetch: Optional[bool] = None,
         force_refresh_external: bool = False,
         enable_coupled_convergence: bool = True,
+        airline_id: str = "DEFAULT",
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
@@ -88,11 +93,13 @@ class DAGExecutionEngine:
         live_enabled = self.allow_live_fetch if allow_live_fetch is None else bool(allow_live_fetch)
         dataset_versions = get_registry_versions()
         code_manifest = self.registry.get_code_manifest()
+        tenant_id = (airline_id or "DEFAULT").strip().upper()
 
         # Shared read-only external snapshot map across all nodes/branches in this execution
         external_snapshot: Dict[str, Any] = {}
 
         context: Dict[str, Any] = {
+            "airline_id": tenant_id,
             "reference_utc_dt": ref_dt,
             "reference_utc": iso_utc(ref_dt),
             "clock_bucket": clock_bucket,
@@ -245,19 +252,26 @@ class DAGExecutionEngine:
                     }
                 )
 
-            cached = self._cache.get(nid)
-            if (
-                allow_cache
-                and cached
-                and cached["input_signature"] == input_sig
-                and not force_refresh_external
-                and _cache_entry_valid_for_time(cached)
-            ):
+            cache_key = (tenant_id, nid, inst.NODE_TYPE)
+            with self._cache_lock:
+                cached = self._cache.get(cache_key)
+                if (
+                    allow_cache
+                    and cached
+                    and cached["input_signature"] == input_sig
+                    and not force_refresh_external
+                    and _cache_entry_valid_for_time(cached)
+                ):
+                    self._cache.move_to_end(cache_key)
+                    cached_hit = cached
+                else:
+                    cached_hit = None
+            if cached_hit is not None:
                 cached_nids.add(nid)
-                outputs_store[nid] = copy.deepcopy(cached["outputs"])
-                eff_sig = cached["effective_signature"]
+                outputs_store[nid] = copy.deepcopy(cached_hit["outputs"])
+                eff_sig = cached_hit["effective_signature"]
                 signatures[nid] = eff_sig
-                prov = cached.get("provenance")
+                prov = cached_hit.get("provenance")
                 if prov:
                     provenance_by_node[nid] = {"node_id": nid, "title": inst.TITLE, **prov}
                 results[nid] = {
@@ -268,9 +282,9 @@ class DAGExecutionEngine:
                     "cache_hit": True,
                     "duration_ms": 0.0,
                     "signature": eff_sig,
-                    "summary": cached["summary"],
-                    "kpi": cached["kpi"],
-                    "ui": cached["ui"],
+                    "summary": cached_hit["summary"],
+                    "kpi": cached_hit["kpi"],
+                    "ui": cached_hit["ui"],
                     "provenance": prov,
                     "outputs": self._format_outputs(inst, outputs_store[nid]),
                 }
@@ -287,8 +301,8 @@ class DAGExecutionEngine:
                             "status": "CACHED",
                             "cache_hit": True,
                             "duration_ms": 0.0,
-                            "summary": cached["summary"],
-                            "kpi": cached["kpi"],
+                            "summary": cached_hit["summary"],
+                            "kpi": cached_hit["kpi"],
                         }
                     )
                 return results[nid]
@@ -314,6 +328,8 @@ class DAGExecutionEngine:
             total_evaluations += 1
 
             clean_out = {p["name"]: raw.get(p["name"]) for p in inst.OUTPUTS}
+            for p in inst.OUTPUTS:
+                validate_port_payload(p["type"], clean_out.get(p["name"]), node_title=inst.TITLE)
             prov = raw.get("_provenance")
             eff_sig = compute_digest(
                 {
@@ -334,10 +350,14 @@ class DAGExecutionEngine:
                 "ui": raw.get("_ui"),
                 "provenance": prov,
             }
+            last_entries[nid] = entry
+            last_extras[nid] = cache_extras
             if allow_cache:
-                self._cache[nid] = entry
-                while len(self._cache) > MAX_NODE_CACHE_ENTRIES:
-                    self._cache.pop(next(iter(self._cache)))
+                with self._cache_lock:
+                    self._cache[cache_key] = entry
+                    self._cache.move_to_end(cache_key)
+                    while len(self._cache) > MAX_NODE_CACHE_ENTRIES:
+                        self._cache.popitem(last=False)
             outputs_store[nid] = copy.deepcopy(clean_out)
             if prov:
                 provenance_by_node[nid] = {"node_id": nid, "title": inst.TITLE, **prov}
@@ -384,6 +404,8 @@ class DAGExecutionEngine:
         )
 
         # Pass 1: Standard topological pass
+        last_entries: Dict[str, Dict[str, Any]] = {}
+        last_extras: Dict[str, Any] = {}
         for idx, nid in enumerate(topo_order, start=1):
             _run_single_node(nid, allow_cache=True, phase="topo", step_index=idx)
 
@@ -394,6 +416,7 @@ class DAGExecutionEngine:
         if enable_coupled_convergence:
             chains = find_coupled_chains(topo_order, node_types, incoming)
             downstream_to_refresh: List[str] = []
+            converged_chain_nodes: List[str] = []
             for ch in chains:
                 _check_cancel()
                 chain_ids = [x for x in (ch["route"], ch["rwy"], ch["fuel"], ch["wb"]) if x]
@@ -414,6 +437,11 @@ class DAGExecutionEngine:
                             results[wb_nid]["ui"]["coupled_convergence"] = copy.deepcopy(rep)
                         if isinstance(results[wb_nid].get("outputs", {}).get("loadsheet", {}).get("value"), dict):
                             results[wb_nid]["outputs"]["loadsheet"]["value"]["coupled_convergence"] = copy.deepcopy(rep)
+                        if wb_nid in last_entries and isinstance(last_entries[wb_nid].get("ui"), dict):
+                            last_entries[wb_nid]["ui"]["coupled_convergence"] = copy.deepcopy(rep)
+                    for cid in chain_ids:
+                        if cid not in converged_chain_nodes:
+                            converged_chain_nodes.append(cid)
                     max_coupled_iters = max(max_coupled_iters, int(rep.get("iterations", 1)))
                     # Mark downstream ReleaseGate / OFPBuilder / ScenarioDiff / FlightWatch / Divert nodes to refresh
                     q_down = deque(chain_ids)
@@ -430,6 +458,45 @@ class DAGExecutionEngine:
                 for idx, nid in enumerate(topo_order, start=1):
                     if nid in downstream_to_refresh:
                         _run_single_node(nid, allow_cache=False, phase="refresh", step_index=idx)
+
+            # Commit converged coupled-chain & refreshed downstream entries into the LRU cache
+            # keyed by their Pass-1-compatible input_signature (with converged upstream signatures)
+            # so warm-cache replays return bit-identical converged outputs and audit_hash.
+            nodes_to_commit = [nid for nid in topo_order if nid in converged_chain_nodes or nid in downstream_to_refresh]
+            if nodes_to_commit:
+                with self._cache_lock:
+                    for nid in nodes_to_commit:
+                        entry_final = last_entries.get(nid)
+                        if entry_final is None:
+                            continue
+                        inst = instances[nid]
+                        params = self._resolve_params(inst, node_map[nid].get("params", {}))
+                        upstream_sigs: Dict[str, str] = {}
+                        for port in inst.INPUTS:
+                            pname = port["name"]
+                            if pname in incoming[nid]:
+                                src_id, src_port = incoming[nid][pname]
+                                upstream_sigs[pname] = f"{signatures[src_id]}:{src_port}"
+                            else:
+                                upstream_sigs[pname] = "NULL"
+                        replay_input_sig = compute_digest(
+                            {
+                                "type": inst.NODE_TYPE,
+                                "code_sha256": self.registry.get_code_hash(inst.NODE_TYPE),
+                                "kernel_sha256": code_manifest["kernel_sha256"],
+                                "params": params,
+                                "upstream": upstream_sigs,
+                                "extras": last_extras.get(nid),
+                                "coupled_tow": None,
+                            }
+                        )
+                        committed = dict(entry_final)
+                        committed["input_signature"] = replay_input_sig
+                        ck = (tenant_id, nid, inst.NODE_TYPE)
+                        self._cache[ck] = committed
+                        self._cache.move_to_end(ck)
+                        while len(self._cache) > MAX_NODE_CACHE_ENTRIES:
+                            self._cache.popitem(last=False)
 
         provenance_ledger = [provenance_by_node[nid] for nid in topo_order if nid in provenance_by_node]
         total_ms = round((time.perf_counter() - started) * 1000.0, 2)

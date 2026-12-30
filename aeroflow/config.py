@@ -79,6 +79,9 @@ def _parse_users(raw_json: str | None, fallback_api_key: str) -> Tuple[RBACUser,
     return tuple(users)
 
 
+_DEV_RUNTIME_SECRET = secrets.token_hex(24)
+
+
 @dataclass(frozen=True)
 class AppSettings:
     env: str = "development"
@@ -129,9 +132,13 @@ class AppSettings:
     def effective_session_secret(self) -> str:
         if self.session_secret:
             return self.session_secret
-        if self.api_key:
+        if self.api_key and not self.is_production:
             return f"session::{self.api_key}"
-        return "aeroflow-dev-ephemeral-session-secret"
+        if self.is_production:
+            raise RuntimeError(
+                "Refusing to sign/verify session tokens in production without AEROFLOW_SESSION_SECRET (>= 32 chars)."
+            )
+        return _DEV_RUNTIME_SECRET
 
     @property
     def effective_users(self) -> Tuple[RBACUser, ...]:
@@ -180,10 +187,18 @@ class AppSettings:
     def validate(self) -> List[str]:
         warnings: List[str] = []
         users = self.effective_users
+        if (self.oidc_issuer or self.oidc_jwks_json) and not self.oidc_audience:
+            raise RuntimeError(
+                "OIDC authentication requires AEROFLOW_OIDC_AUDIENCE to prevent cross-audience token confusion."
+            )
         if self.is_production:
             if not users and not self.oidc_issuer:
                 raise RuntimeError(
                     "Refusing to start in production without credentials: set AEROFLOW_USERS_JSON, AEROFLOW_API_KEY, or AEROFLOW_OIDC_ISSUER."
+                )
+            if len(self.session_secret) < 32:
+                raise RuntimeError(
+                    "Refusing to start in production: AEROFLOW_SESSION_SECRET must be explicitly set and at least 32 characters."
                 )
             for u in users:
                 if u.api_key and len(u.api_key) < 16:

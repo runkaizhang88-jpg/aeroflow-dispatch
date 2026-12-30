@@ -105,7 +105,8 @@ def sync_ourairports_dataset(
                 "rwy_hdg_deg": primary["le_hdg_deg"],
                 "longest_rwy_m": primary["length_m"],
                 "runways": rwys[:4],
-                "precision_runways": max(1, min(len(rwys), 4)),
+                "precision_runways": 1,
+                "precision_runways_verified": False,
                 "landing_min_ceiling_m": 60,
                 "landing_min_vis_m": 800,
             }

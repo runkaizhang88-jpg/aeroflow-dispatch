@@ -151,13 +151,14 @@ class OIDCVerifier:
                 return None
             if self.issuer and str(claims.get("iss", "")).rstrip("/") != self.issuer:
                 return None
-            if self.audience:
-                aud = claims.get("aud")
-                if isinstance(aud, list):
-                    if self.audience not in aud:
-                        return None
-                elif aud != self.audience:
+            if not self.audience:
+                return None
+            aud = claims.get("aud")
+            if isinstance(aud, list):
+                if self.audience not in aud:
                     return None
+            elif aud != self.audience:
+                return None
             return claims
         except Exception:
             return None
