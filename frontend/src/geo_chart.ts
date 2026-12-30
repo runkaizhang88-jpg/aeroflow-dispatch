@@ -242,23 +242,85 @@ export function renderInteractive2DChartSvg(
     gratSvg = `<g class="geo-layer-graticule">${lines.join("")}</g>`;
   }
 
-  // 2. ETOPS & Alternate Range Circles
+  // 1b. Subtle Regional Coastline Reference Polylines (East Asia, Japan/Korea, Alaska/US West Coast)
+  const COASTLINES: Array<Array<[number, number]>> = [
+    // China East Coast + Bohai + South China Sea
+    [[40.0, 124.2], [38.9, 121.6], [39.0, 117.8], [37.5, 122.1], [35.5, 119.6], [31.2, 121.9], [28.0, 121.2], [24.5, 118.1], [22.3, 114.2], [20.0, 110.3]],
+    // Korean Peninsula
+    [[39.8, 124.4], [37.5, 126.4], [34.8, 126.4], [35.1, 129.1], [38.5, 128.4], [40.2, 128.9]],
+    // Japan Honshu / Hokkaido / Kyushu
+    [[31.5, 130.5], [33.8, 130.9], [34.6, 135.5], [35.6, 139.8], [38.3, 141.0], [41.4, 141.4], [43.2, 145.6], [45.4, 141.9], [41.8, 140.1], [37.9, 139.0], [35.5, 133.2], [33.5, 130.2]],
+    // Kamchatka & Aleutian Arc
+    [[51.0, 156.7], [53.0, 158.7], [56.5, 162.5], [60.0, 165.0]],
+    [[52.8, 173.0], [51.9, -176.6], [53.9, -166.5], [55.2, -162.7], [59.8, -151.8], [61.2, -149.9], [60.5, -145.7], [58.3, -134.4]],
+    // North America West Coast (BC -> California)
+    [[54.3, -130.3], [49.2, -123.1], [47.6, -122.4], [42.0, -124.3], [37.8, -122.5], [34.0, -118.5], [32.7, -117.2]],
+  ];
+  let coastSvg = "";
+  if (toggles.graticule) {
+    const cEls: string[] = [];
+    for (const seg of COASTLINES) {
+      const projected = seg.map(([la, lo]) => proj.project(la, lo));
+      const inView = projected.some((q) => q.x >= -80 && q.x <= W + 80 && q.y >= -80 && q.y <= H + 80);
+      if (!inView) continue;
+      const pts = projected.map((q) => `${q.x.toFixed(1)},${q.y.toFixed(1)}`).join(" ");
+      cEls.push(`<polyline points="${pts}" fill="none" stroke="rgba(100,116,139,0.28)" stroke-width="1.1" stroke-linejoin="round" />`);
+    }
+    coastSvg = `<g class="geo-layer-coast">${cEls.join("")}</g>`;
+  }
+
+  // 2. ETOPS & Alternate Range Circles (centered on ACTUAL enroute ETOPS alternates, never blindly dep/dest)
+  const KNOWN_ETOPS_APTS: Record<string, { lat: number; lon: number }> = {
+    ZBAA: { lat: 40.0799, lon: 116.6031 },
+    ZSPD: { lat: 31.1443, lon: 121.8083 },
+    RJAA: { lat: 35.7647, lon: 140.3864 },
+    RJCC: { lat: 42.7752, lon: 141.6923 },
+    UHPP: { lat: 53.1679, lon: 158.4539 },
+    PADK: { lat: 51.8780, lon: -176.6460 },
+    PANC: { lat: 61.1744, lon: -149.9964 },
+    CYVR: { lat: 49.1967, lon: -123.1815 },
+    KSEA: { lat: 47.4502, lon: -122.3088 },
+    KSFO: { lat: 37.6213, lon: -122.3790 },
+  };
   let ringsSvg = "";
   if (toggles.etopsRings) {
     const ringEls: string[] = [];
     const etopsRule = ofp.etp?.etops_rule_min || 0;
     if (etopsRule > 0 && ofp.etp) {
       const rNm = Math.round((etopsRule / 60) * (ofp.etp.oei_tas_kt || 390));
-      const anchors = [ofp.dep, ofp.dest].filter(Boolean) as Array<{ icao: string; lat: number; lon: number }>;
+      const anchors: Array<{ icao: string; lat: number; lon: number }> = [];
+      if (Array.isArray(ofp.etp.etops_alternates) && ofp.etp.etops_alternates.length > 0) {
+        anchors.push(...ofp.etp.etops_alternates);
+      } else if (ofp.etp.etp_pair) {
+        const pairCodes = ofp.etp.etp_pair
+          .split(/[^A-Z0-9]+/)
+          .map((s) => s.trim().toUpperCase())
+          .filter((s) => s.length === 4);
+        for (const code of pairCodes) {
+          const fromNav = nav.find((n) => n.fix.toUpperCase() === code);
+          if (fromNav) {
+            anchors.push({ icao: code, lat: fromNav.lat, lon: fromNav.lon });
+          } else if (KNOWN_ETOPS_APTS[code]) {
+            anchors.push({ icao: code, ...KNOWN_ETOPS_APTS[code] });
+          }
+        }
+      }
+      if (anchors.length === 0) {
+        if (ofp.dep) anchors.push(ofp.dep);
+        if (ofp.dest) anchors.push(ofp.dest);
+      }
       for (const a of anchors) {
-        const ringPts = buildGeodesicCirclePoints(a.lat, a.lon, Math.min(rNm, 1300), 48)
+        const ringPts = buildGeodesicCirclePoints(a.lat, a.lon, Math.min(rNm, 1350), 48)
           .map((pt) => {
             const q = proj.project(pt.lat, pt.lon);
             return `${q.x.toFixed(1)},${q.y.toFixed(1)}`;
           })
           .join(" ");
+        const pc = proj.project(a.lat, a.lon);
         ringEls.push(
-          `<polyline points="${ringPts}" fill="rgba(245,158,11,0.04)" stroke="rgba(245,158,11,0.55)" stroke-width="1.2" stroke-dasharray="6 4" />`
+          `<polyline points="${ringPts}" fill="rgba(245,158,11,0.04)" stroke="rgba(245,158,11,0.55)" stroke-width="1.2" stroke-dasharray="6 4" />`,
+          `<circle cx="${pc.x.toFixed(1)}" cy="${pc.y.toFixed(1)}" r="3" fill="#f59e0b" />`,
+          `<text x="${(pc.x + 6).toFixed(1)}" y="${(pc.y + 3).toFixed(1)}" fill="#fbbf24" font-size="8" font-family="JetBrains Mono">ETOPS ${esc(a.icao)}</text>`
         );
       }
     }
@@ -348,22 +410,33 @@ export function renderInteractive2DChartSvg(
     `;
   }
 
-  // 5. Wind Barbs & Waypoints
+  // 5. True 2D Meteorological Wind Barbs & Waypoints
   let barbsSvg = "";
   const wptsSvg = routePts
     .map((p, idx) => {
       const isEnd = idx === 0 || idx === routePts.length - 1;
       const fill = idx === 0 ? "#10b981" : idx === routePts.length - 1 ? "#38bdf8" : "#93c5fd";
       const lg: NavlogLeg = p.lg;
-      if (toggles.windBarbs && !isEnd && Math.abs(lg.wind_comp || 0) >= 5) {
-        // Approximate wind-from vector from signed along-track wind component + track heading
-        const fromDir = lg.wind_comp < 0 ? lg.trk : (lg.trk + 180) % 360;
-        const barbD = buildWindBarbPath(p.x, p.y, Math.abs(lg.wind_comp), fromDir, 22);
-        if (barbD) {
-          barbsSvg += `<path d="${barbD}" fill="none" stroke="#38bdf8" stroke-width="1.35" opacity="0.88" />`;
+      if (toggles.windBarbs && !isEnd) {
+        const hasTrueVec = Number.isFinite(lg.wind_speed_kt) && Number.isFinite(lg.wind_dir_deg);
+        const barbSpd = hasTrueVec ? Number(lg.wind_speed_kt) : Math.abs(lg.wind_comp || 0);
+        const fromDir = hasTrueVec
+          ? Number(lg.wind_dir_deg)
+          : lg.wind_comp < 0
+            ? lg.trk
+            : (lg.trk + 180) % 360;
+        if (barbSpd >= 5) {
+          const barbD = buildWindBarbPath(p.x, p.y, barbSpd, fromDir, 22);
+          if (barbD) {
+            barbsSvg += `<path d="${barbD}" fill="none" stroke="#38bdf8" stroke-width="1.35" opacity="0.88" />`;
+          }
         }
       }
-      const tipText = `${lg.fix} · ${lg.airway} (${lg.path_terminator || "TF"}) · FL${lg.fl} · TT ${String(lg.trk).padStart(3, "0")}°/MT ${String(lg.mag_trk ?? lg.trk).padStart(3, "0")}° · Wind ${lg.wind_comp >= 0 ? "+" : ""}${lg.wind_comp}kt · EFOB ${lg.efob_kg}kg`;
+      const windLabel =
+        Number.isFinite(lg.wind_dir_deg) && Number.isFinite(lg.wind_speed_kt)
+          ? `${String(Math.round(Number(lg.wind_dir_deg))).padStart(3, "0")}°/${Math.round(Number(lg.wind_speed_kt))}kt (${lg.wind_comp >= 0 ? "+" : ""}${lg.wind_comp}kt)`
+          : `${lg.wind_comp >= 0 ? "+" : ""}${lg.wind_comp}kt`;
+      const tipText = `${lg.fix} · ${lg.airway} (${lg.path_terminator || "TF"}) · FL${lg.fl} · TT ${String(lg.trk).padStart(3, "0")}°/MT ${String(lg.mag_trk ?? lg.trk).padStart(3, "0")}° · Wind ${windLabel} · EFOB ${lg.efob_kg}kg`;
       const showLbl = toggles.labels && (isEnd || routePts.length <= 12 || idx % 2 === 0);
       const lblY = idx === 0 ? p.y - 10 : idx === routePts.length - 1 ? p.y - 10 : p.y + (idx % 2 === 0 ? -9 : 15);
       return `
@@ -400,6 +473,7 @@ export function renderInteractive2DChartSvg(
       <rect width="${W}" height="${H}" rx="4" fill="#080c12" />
       <g class="geo-viewport-g" transform="${tf}">
         ${gratSvg}
+        ${coastSvg}
         ${ringsSvg}
         ${hazardsSvg}
         ${altnVecs}

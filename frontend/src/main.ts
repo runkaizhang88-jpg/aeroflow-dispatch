@@ -10,6 +10,7 @@ import {
   fetchSchemas,
   fetchWorkflowById,
   fetchWorkflowList,
+  loginWithPasswordApi,
 } from "./api";
 import {
   addNode,
@@ -28,6 +29,7 @@ import {
 } from "./canvas";
 import { closeContextMenu, showContextMenu } from "./context_menu";
 import { renderInspector } from "./inspector";
+import { initOccDeskCallbacks, openOccDeskModal, refreshOccDeskModal } from "./occ_desk";
 import { rankNodeSchemas } from "./sse";
 import {
   archiveCurrentRelease,
@@ -90,6 +92,14 @@ async function init(): Promise<void> {
       setWorkflow(wf);
       await executeGraph(true, false);
       requestAnimationFrame(() => requestAnimationFrame(fitView));
+    },
+  });
+  initOccDeskCallbacks({
+    onLoadPreset: async (wfId) => {
+      await loadWorkflowById(wfId);
+    },
+    onOpenReleaseSignoff: async (rid) => {
+      await openReleasesModal(rid);
     },
   });
 
@@ -411,6 +421,12 @@ function bindEvents(): void {
   dom.btnRun.addEventListener("click", () => void executeGraph(false, false));
   dom.btnForceRun.addEventListener("click", () => void executeGraph(true, false));
   dom.btnRefreshLive.addEventListener("click", () => void executeGraph(false, true));
+  dom.btnOpenOccDesk.addEventListener("click", () => void openOccDeskModal());
+  dom.btnRefreshOccDesk.addEventListener("click", () => void refreshOccDeskModal());
+  dom.btnCloseOccDesk.addEventListener("click", () => (dom.occDeskBackdrop.hidden = true));
+  dom.occDeskBackdrop.addEventListener("click", (e) => {
+    if (e.target === dom.occDeskBackdrop) dom.occDeskBackdrop.hidden = true;
+  });
   dom.btnOpenOfp.addEventListener("click", () => openOfpModal());
   dom.btnOpenReleases.addEventListener("click", () => void openReleasesModal(null));
   dom.rbacBadge.addEventListener("click", () => showAuthModal("", true));
@@ -436,24 +452,37 @@ function bindEvents(): void {
   });
   dom.moduleSearch.addEventListener("input", renderModuleRail);
 
-  // Auth modal
+  // Auth modal (Password Session JWT login OR API Key / OIDC Bearer Token)
   dom.btnCancelAuth.addEventListener("click", () => {
     dom.authBackdrop.hidden = true;
   });
   dom.authForm.addEventListener("submit", async (e) => {
     e.preventDefault();
+    const uid = dom.authUserInput.value.trim();
+    const pw = dom.authPassInput.value;
     const key = dom.authKeyInput.value.trim();
-    if (!key) return;
-    state.apiKey = key;
-    sessionStorage.setItem("aeroflow_api_key", key);
     dom.authError.hidden = true;
     try {
+      let token = key;
+      if (!token && uid && pw) {
+        const res = await loginWithPasswordApi(uid, pw);
+        token = res.access_token;
+      }
+      if (!token) {
+        dom.authError.textContent = "请输入账号密码或直接粘贴 API Key / Bearer Token。";
+        dom.authError.hidden = false;
+        return;
+      }
+      state.apiKey = token;
+      sessionStorage.setItem("aeroflow_api_key", token);
       await bootstrapWorkspace();
       dom.authBackdrop.hidden = true;
       dom.authKeyInput.value = "";
+      dom.authPassInput.value = "";
       toast(`RBAC 鉴权通过 (${state.principal?.role || "OK"})`, "success");
-    } catch {
-      // 401 handler re-opens modal
+    } catch (err) {
+      dom.authError.textContent = err instanceof Error ? err.message : String(err);
+      dom.authError.hidden = false;
     }
   });
 
@@ -649,7 +678,7 @@ function bindEvents(): void {
       openPalette(null);
       return;
     }
-    if (!editing && e.key === "Tab" && dom.ofpBackdrop.hidden && dom.releasesBackdrop.hidden && dom.authBackdrop.hidden) {
+    if (!editing && e.key === "Tab" && dom.ofpBackdrop.hidden && dom.releasesBackdrop.hidden && dom.occDeskBackdrop.hidden && dom.authBackdrop.hidden) {
       e.preventDefault();
       openPalette(null);
       return;
@@ -661,6 +690,7 @@ function bindEvents(): void {
     }
     if (e.key === "Escape") {
       dom.paletteBackdrop.hidden = true;
+      dom.occDeskBackdrop.hidden = true;
       dom.ofpBackdrop.hidden = true;
       dom.releasesBackdrop.hidden = true;
       closeContextMenu();

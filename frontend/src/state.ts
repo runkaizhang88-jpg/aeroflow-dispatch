@@ -108,6 +108,7 @@ export interface DomRegistry {
   btnForceRun: HTMLButtonElement;
   btnRefreshLive: HTMLButtonElement;
   chkAutoRun: HTMLInputElement;
+  btnOpenOccDesk: HTMLButtonElement;
   btnOpenOfp: HTMLButtonElement;
   btnOpenReleases: HTMLButtonElement;
   telemetryPill: HTMLElement;
@@ -143,6 +144,10 @@ export interface DomRegistry {
   paletteBackdrop: HTMLElement;
   paletteInput: HTMLInputElement;
   paletteList: HTMLElement;
+  occDeskBackdrop: HTMLElement;
+  occDeskBody: HTMLElement;
+  btnRefreshOccDesk: HTMLButtonElement;
+  btnCloseOccDesk: HTMLButtonElement;
   ofpBackdrop: HTMLElement;
   ofpModalBadge: HTMLElement;
   ofpModalTitle: HTMLElement;
@@ -157,6 +162,8 @@ export interface DomRegistry {
   btnCloseReleases: HTMLButtonElement;
   authBackdrop: HTMLElement;
   authForm: HTMLFormElement;
+  authUserInput: HTMLInputElement;
+  authPassInput: HTMLInputElement;
   authKeyInput: HTMLInputElement;
   authError: HTMLElement;
   btnCancelAuth: HTMLButtonElement;
@@ -173,6 +180,7 @@ export function getDom(): DomRegistry {
       btnForceRun: reqEl<HTMLButtonElement>("btn-force-run"),
       btnRefreshLive: reqEl<HTMLButtonElement>("btn-refresh-live"),
       chkAutoRun: reqEl<HTMLInputElement>("chk-auto-run"),
+      btnOpenOccDesk: reqEl<HTMLButtonElement>("btn-open-occ-desk"),
       btnOpenOfp: reqEl<HTMLButtonElement>("btn-open-ofp"),
       btnOpenReleases: reqEl<HTMLButtonElement>("btn-open-releases"),
       telemetryPill: reqEl<HTMLElement>("telemetry-pill"),
@@ -208,6 +216,10 @@ export function getDom(): DomRegistry {
       paletteBackdrop: reqEl<HTMLElement>("palette-backdrop"),
       paletteInput: reqEl<HTMLInputElement>("palette-input"),
       paletteList: reqEl<HTMLElement>("palette-list"),
+      occDeskBackdrop: reqEl<HTMLElement>("occ-desk-backdrop"),
+      occDeskBody: reqEl<HTMLElement>("occ-desk-body"),
+      btnRefreshOccDesk: reqEl<HTMLButtonElement>("btn-refresh-occ-desk"),
+      btnCloseOccDesk: reqEl<HTMLButtonElement>("btn-close-occ-desk"),
       ofpBackdrop: reqEl<HTMLElement>("ofp-backdrop"),
       ofpModalBadge: reqEl<HTMLElement>("ofp-modal-badge"),
       ofpModalTitle: reqEl<HTMLElement>("ofp-modal-title"),
@@ -222,6 +234,8 @@ export function getDom(): DomRegistry {
       btnCloseReleases: reqEl<HTMLButtonElement>("btn-close-releases"),
       authBackdrop: reqEl<HTMLElement>("auth-backdrop"),
       authForm: reqEl<HTMLFormElement>("auth-form"),
+      authUserInput: reqEl<HTMLInputElement>("auth-user-input"),
+      authPassInput: reqEl<HTMLInputElement>("auth-pass-input"),
       authKeyInput: reqEl<HTMLInputElement>("auth-key-input"),
       authError: reqEl<HTMLElement>("auth-error"),
       btnCancelAuth: reqEl<HTMLButtonElement>("btn-cancel-auth"),

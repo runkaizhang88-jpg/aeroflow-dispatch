@@ -94,6 +94,7 @@
         btnForceRun: reqEl("btn-force-run"),
         btnRefreshLive: reqEl("btn-refresh-live"),
         chkAutoRun: reqEl("chk-auto-run"),
+        btnOpenOccDesk: reqEl("btn-open-occ-desk"),
         btnOpenOfp: reqEl("btn-open-ofp"),
         btnOpenReleases: reqEl("btn-open-releases"),
         telemetryPill: reqEl("telemetry-pill"),
@@ -129,6 +130,10 @@
         paletteBackdrop: reqEl("palette-backdrop"),
         paletteInput: reqEl("palette-input"),
         paletteList: reqEl("palette-list"),
+        occDeskBackdrop: reqEl("occ-desk-backdrop"),
+        occDeskBody: reqEl("occ-desk-body"),
+        btnRefreshOccDesk: reqEl("btn-refresh-occ-desk"),
+        btnCloseOccDesk: reqEl("btn-close-occ-desk"),
         ofpBackdrop: reqEl("ofp-backdrop"),
         ofpModalBadge: reqEl("ofp-modal-badge"),
         ofpModalTitle: reqEl("ofp-modal-title"),
@@ -143,6 +148,8 @@
         btnCloseReleases: reqEl("btn-close-releases"),
         authBackdrop: reqEl("auth-backdrop"),
         authForm: reqEl("auth-form"),
+        authUserInput: reqEl("auth-user-input"),
+        authPassInput: reqEl("auth-pass-input"),
         authKeyInput: reqEl("auth-key-input"),
         authError: reqEl("auth-error"),
         btnCancelAuth: reqEl("btn-cancel-auth")
@@ -218,6 +225,18 @@
   }
   async function fetchPrincipal() {
     return apiRequest("/api/auth/me");
+  }
+  async function loginWithPasswordApi(userId, password) {
+    const resp = await fetch("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: userId, password })
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(String(data.detail || `Login failed (HTTP ${resp.status})`));
+    }
+    return data;
   }
   async function fetchSchemas(reload = false) {
     return reload ? apiRequest("/api/nodes/reload", { method: "POST" }) : apiRequest("/api/nodes");
@@ -1533,6 +1552,151 @@
     return wrap;
   }
 
+  // src/occ_desk.ts
+  var _callbacks2 = null;
+  var _batchSummary = {};
+  function initOccDeskCallbacks(cbs) {
+    _callbacks2 = cbs;
+  }
+  function buildOccDeskSummaryCounts(releases) {
+    let go = 0;
+    let caution = 0;
+    let nogo = 0;
+    let jointReleased = 0;
+    for (const r of releases) {
+      const d = String(r.decision || "").toUpperCase();
+      if (d === "GO") go += 1;
+      else if (d === "CAUTION") caution += 1;
+      else nogo += 1;
+      if (r.status === "JOINT_RELEASED") jointReleased += 1;
+    }
+    return { total: releases.length, go, caution, nogo, jointReleased };
+  }
+  async function openOccDeskModal() {
+    const dom = getDom();
+    dom.occDeskBackdrop.hidden = false;
+    await refreshOccDeskModal();
+  }
+  async function refreshOccDeskModal() {
+    const dom = getDom();
+    dom.occDeskBody.innerHTML = `<div class="empty-state">\u52A0\u8F7D OCC \u591A\u822A\u73ED\u5E2D\u4F4D\u961F\u5217...</div>`;
+    try {
+      const { releases } = await listReleasesApi(50);
+      const counts = buildOccDeskSummaryCounts(releases);
+      const releaseRows = releases.length === 0 ? `<tr><td colspan="7" style="text-align:center;color:var(--ink-3);padding:16px">\u6682\u65E0\u5F52\u6863\u653E\u884C\u5355 \u2014 \u53EF\u5728\u4E0B\u65B9\u9884\u8BBE\u822A\u73ED\u5E2D\u4F4D\u6279\u91CF\u89E3\u7B97\u6216\u6253\u5F00\u4EFB\u610F\u822A\u73ED\u5F52\u6863\u3002</td></tr>` : releases.map((r) => {
+        const lc = String(r.lifecycle_state || r.status || "PLANNED");
+        const reg = String(r.aircraft_reg || "-");
+        return `
+                <tr>
+                  <td><strong>${esc(r.flight_no)}</strong> <span class="mono-chip">v${r.version}</span></td>
+                  <td>${esc(r.dep_icao)} \u2192 ${esc(r.dest_icao)}</td>
+                  <td>${esc(reg)}</td>
+                  <td><span class="verdict-chip ${esc(r.decision)}">${esc(r.decision)}</span></td>
+                  <td><span class="mono-chip">${esc(lc)}</span></td>
+                  <td><span class="mono-chip">${esc(r.status)}</span></td>
+                  <td>
+                    <button type="button" class="btn btn-secondary btn-occ-signoff" data-rid="${esc(r.release_id)}" style="height:24px;padding:0 8px;font-size:11px">\u53CC\u7B7E / OCC</button>
+                  </td>
+                </tr>
+              `;
+      }).join("");
+      const presetRows = state.workflows.map((wf) => {
+        const b = _batchSummary[wf.id];
+        const statusCell = b ? `<span class="verdict-chip ${esc(b.decision)}">${esc(b.decision)}</span> <span class="mono-chip">${b.ms}ms #${esc(b.hash.slice(0, 6))}</span>` : `<span class="mono-chip">STANDBY</span>`;
+        return `
+          <tr>
+            <td><strong>${esc(wf.name)}</strong></td>
+            <td style="color:var(--ink-2);font-size:11.5px">${esc(wf.description)}</td>
+            <td>${statusCell}</td>
+            <td>
+              <button type="button" class="btn btn-primary btn-occ-load" data-wfid="${esc(wf.id)}" style="height:24px;padding:0 10px;font-size:11px">\u8FDB\u5165\u753B\u5E03</button>
+            </td>
+          </tr>
+        `;
+      }).join("");
+      dom.occDeskBody.innerHTML = `
+      <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:14px">
+        <div style="background:var(--bg-2);border:1px solid var(--line-1);border-radius:6px;padding:10px 12px;display:flex;flex-direction:column;gap:4px"><span style="font-size:11px;color:var(--ink-3)">\u5F52\u6863\u653E\u884C\u5355</span><span style="font-size:18px;font-weight:700;font-family:var(--mono)">${counts.total}</span></div>
+        <div style="background:var(--bg-2);border:1px solid var(--line-1);border-radius:6px;padding:10px 12px;display:flex;flex-direction:column;gap:4px"><span style="font-size:11px;color:var(--ink-3)">GO / CAUTION</span><span style="font-size:18px;font-weight:700;font-family:var(--mono);color:var(--ok)">${counts.go} / ${counts.caution}</span></div>
+        <div style="background:var(--bg-2);border:1px solid var(--line-1);border-radius:6px;padding:10px 12px;display:flex;flex-direction:column;gap:4px"><span style="font-size:11px;color:var(--ink-3)">NO-GO \u62E6\u622A</span><span style="font-size:18px;font-weight:700;font-family:var(--mono);color:var(--err)">${counts.nogo}</span></div>
+        <div style="background:var(--bg-2);border:1px solid var(--line-1);border-radius:6px;padding:10px 12px;display:flex;flex-direction:column;gap:4px"><span style="font-size:11px;color:var(--ink-3)">\u5DF2\u5B8C\u6210\u53CC\u7B7E</span><span style="font-size:18px;font-weight:700;font-family:var(--mono);color:var(--accent)">${counts.jointReleased}</span></div>
+      </div>
+
+      <div class="ofp-section">
+        <div class="ofp-section-head">
+          <h4>OCC \u5F52\u6863\u653E\u884C\u4E0E\u8FD0\u884C\u961F\u5217 (Active Releases &amp; Lifecycle)</h4>
+        </div>
+        <div class="ofp-table-wrap">
+          <table class="ofp-table">
+            <thead>
+              <tr><th>\u822A\u73ED / \u7248\u672C</th><th>\u822A\u6BB5</th><th>\u673A\u53F7</th><th>\u653E\u884C\u7ED3\u8BBA</th><th>\u8FD0\u884C\u6001</th><th>\u53CC\u7B7E\u72B6\u6001</th><th>\u64CD\u4F5C</th></tr>
+            </thead>
+            <tbody>${releaseRows}</tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="ofp-section" style="margin-top:14px">
+        <div class="ofp-section-head" style="display:flex;justify-content:space-between;align-items:center">
+          <h4>\u9884\u8BBE\u673A\u961F\u7B7E\u6D3E\u961F\u5217 (Preset Fleet Scenarios)</h4>
+          <button type="button" id="btn-occ-batch-run" class="btn btn-primary" style="height:26px;padding:0 12px;font-size:11.5px">\u6279\u91CF\u89E3\u7B97\u5168\u90E8\u9884\u8BBE\u822A\u73ED</button>
+        </div>
+        <div class="ofp-table-wrap">
+          <table class="ofp-table">
+            <thead>
+              <tr><th>\u573A\u666F\u540D\u79F0</th><th>\u4E1A\u52A1\u8BF4\u660E</th><th>\u6700\u65B0\u6279\u91CF\u89E3\u7B97\u7ED3\u8BBA</th><th>\u64CD\u4F5C</th></tr>
+            </thead>
+            <tbody>${presetRows}</tbody>
+          </table>
+        </div>
+      </div>
+    `;
+      dom.occDeskBody.querySelectorAll(".btn-occ-signoff").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const rid = btn.dataset.rid;
+          if (!rid || !_callbacks2) return;
+          dom.occDeskBackdrop.hidden = true;
+          void _callbacks2.onOpenReleaseSignoff(rid);
+        });
+      });
+      dom.occDeskBody.querySelectorAll(".btn-occ-load").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const wfid = btn.dataset.wfid;
+          if (!wfid || !_callbacks2) return;
+          dom.occDeskBackdrop.hidden = true;
+          dom.workflowSelect.value = wfid;
+          void _callbacks2.onLoadPreset(wfid);
+        });
+      });
+      const batchBtn = dom.occDeskBody.querySelector("#btn-occ-batch-run");
+      batchBtn?.addEventListener("click", async () => {
+        batchBtn.disabled = true;
+        batchBtn.textContent = "\u6279\u91CF\u89E3\u7B97\u4E2D...";
+        try {
+          for (const wfItem of state.workflows) {
+            const wfDef = await fetchWorkflowById(wfItem.id);
+            const res = await executeWorkflowApi(wfDef, false, false);
+            const gate = Object.values(res.results || {}).find((r) => r.node_type === "ReleaseGate");
+            const decision = String(gate?.ui?.decision || "OK");
+            _batchSummary[wfItem.id] = {
+              decision,
+              ms: res.telemetry?.total_ms || 0,
+              hash: res.telemetry?.audit_hash || ""
+            };
+          }
+          toast(`OCC \u5E2D\u4F4D\u5DF2\u5B8C\u6210 ${state.workflows.length} \u4E2A\u822A\u73ED\u573A\u666F\u6279\u91CF\u89E3\u7B97`, "success");
+          await refreshOccDeskModal();
+        } catch (err) {
+          toast(`\u6279\u91CF\u89E3\u7B97\u5931\u8D25: ${err instanceof Error ? err.message : String(err)}`, "error");
+          batchBtn.disabled = false;
+          batchBtn.textContent = "\u6279\u91CF\u89E3\u7B97\u5168\u90E8\u9884\u8BBE\u822A\u73ED";
+        }
+      });
+    } catch (err) {
+      dom.occDeskBody.innerHTML = `<div class="empty-state">\u52A0\u8F7D\u5931\u8D25\uFF1A${esc(err instanceof Error ? err.message : String(err))}</div>`;
+    }
+  }
+
   // src/geo_chart.ts
   function projectGeoBounds(points, width = 900, height = 380, pad = 36) {
     const valid = points.filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lon));
@@ -1684,20 +1848,77 @@
       }
       gratSvg = `<g class="geo-layer-graticule">${lines.join("")}</g>`;
     }
+    const COASTLINES = [
+      // China East Coast + Bohai + South China Sea
+      [[40, 124.2], [38.9, 121.6], [39, 117.8], [37.5, 122.1], [35.5, 119.6], [31.2, 121.9], [28, 121.2], [24.5, 118.1], [22.3, 114.2], [20, 110.3]],
+      // Korean Peninsula
+      [[39.8, 124.4], [37.5, 126.4], [34.8, 126.4], [35.1, 129.1], [38.5, 128.4], [40.2, 128.9]],
+      // Japan Honshu / Hokkaido / Kyushu
+      [[31.5, 130.5], [33.8, 130.9], [34.6, 135.5], [35.6, 139.8], [38.3, 141], [41.4, 141.4], [43.2, 145.6], [45.4, 141.9], [41.8, 140.1], [37.9, 139], [35.5, 133.2], [33.5, 130.2]],
+      // Kamchatka & Aleutian Arc
+      [[51, 156.7], [53, 158.7], [56.5, 162.5], [60, 165]],
+      [[52.8, 173], [51.9, -176.6], [53.9, -166.5], [55.2, -162.7], [59.8, -151.8], [61.2, -149.9], [60.5, -145.7], [58.3, -134.4]],
+      // North America West Coast (BC -> California)
+      [[54.3, -130.3], [49.2, -123.1], [47.6, -122.4], [42, -124.3], [37.8, -122.5], [34, -118.5], [32.7, -117.2]]
+    ];
+    let coastSvg = "";
+    if (toggles.graticule) {
+      const cEls = [];
+      for (const seg of COASTLINES) {
+        const projected = seg.map(([la, lo]) => proj.project(la, lo));
+        const inView = projected.some((q) => q.x >= -80 && q.x <= W + 80 && q.y >= -80 && q.y <= H + 80);
+        if (!inView) continue;
+        const pts = projected.map((q) => `${q.x.toFixed(1)},${q.y.toFixed(1)}`).join(" ");
+        cEls.push(`<polyline points="${pts}" fill="none" stroke="rgba(100,116,139,0.28)" stroke-width="1.1" stroke-linejoin="round" />`);
+      }
+      coastSvg = `<g class="geo-layer-coast">${cEls.join("")}</g>`;
+    }
+    const KNOWN_ETOPS_APTS = {
+      ZBAA: { lat: 40.0799, lon: 116.6031 },
+      ZSPD: { lat: 31.1443, lon: 121.8083 },
+      RJAA: { lat: 35.7647, lon: 140.3864 },
+      RJCC: { lat: 42.7752, lon: 141.6923 },
+      UHPP: { lat: 53.1679, lon: 158.4539 },
+      PADK: { lat: 51.878, lon: -176.646 },
+      PANC: { lat: 61.1744, lon: -149.9964 },
+      CYVR: { lat: 49.1967, lon: -123.1815 },
+      KSEA: { lat: 47.4502, lon: -122.3088 },
+      KSFO: { lat: 37.6213, lon: -122.379 }
+    };
     let ringsSvg = "";
     if (toggles.etopsRings) {
       const ringEls = [];
       const etopsRule = ofp.etp?.etops_rule_min || 0;
       if (etopsRule > 0 && ofp.etp) {
         const rNm = Math.round(etopsRule / 60 * (ofp.etp.oei_tas_kt || 390));
-        const anchors = [ofp.dep, ofp.dest].filter(Boolean);
+        const anchors = [];
+        if (Array.isArray(ofp.etp.etops_alternates) && ofp.etp.etops_alternates.length > 0) {
+          anchors.push(...ofp.etp.etops_alternates);
+        } else if (ofp.etp.etp_pair) {
+          const pairCodes = ofp.etp.etp_pair.split(/[^A-Z0-9]+/).map((s) => s.trim().toUpperCase()).filter((s) => s.length === 4);
+          for (const code of pairCodes) {
+            const fromNav = nav.find((n) => n.fix.toUpperCase() === code);
+            if (fromNav) {
+              anchors.push({ icao: code, lat: fromNav.lat, lon: fromNav.lon });
+            } else if (KNOWN_ETOPS_APTS[code]) {
+              anchors.push({ icao: code, ...KNOWN_ETOPS_APTS[code] });
+            }
+          }
+        }
+        if (anchors.length === 0) {
+          if (ofp.dep) anchors.push(ofp.dep);
+          if (ofp.dest) anchors.push(ofp.dest);
+        }
         for (const a of anchors) {
-          const ringPts = buildGeodesicCirclePoints(a.lat, a.lon, Math.min(rNm, 1300), 48).map((pt) => {
+          const ringPts = buildGeodesicCirclePoints(a.lat, a.lon, Math.min(rNm, 1350), 48).map((pt) => {
             const q = proj.project(pt.lat, pt.lon);
             return `${q.x.toFixed(1)},${q.y.toFixed(1)}`;
           }).join(" ");
+          const pc = proj.project(a.lat, a.lon);
           ringEls.push(
-            `<polyline points="${ringPts}" fill="rgba(245,158,11,0.04)" stroke="rgba(245,158,11,0.55)" stroke-width="1.2" stroke-dasharray="6 4" />`
+            `<polyline points="${ringPts}" fill="rgba(245,158,11,0.04)" stroke="rgba(245,158,11,0.55)" stroke-width="1.2" stroke-dasharray="6 4" />`,
+            `<circle cx="${pc.x.toFixed(1)}" cy="${pc.y.toFixed(1)}" r="3" fill="#f59e0b" />`,
+            `<text x="${(pc.x + 6).toFixed(1)}" y="${(pc.y + 3).toFixed(1)}" fill="#fbbf24" font-size="8" font-family="JetBrains Mono">ETOPS ${esc(a.icao)}</text>`
           );
         }
       }
@@ -1771,14 +1992,19 @@
       const isEnd = idx === 0 || idx === routePts.length - 1;
       const fill = idx === 0 ? "#10b981" : idx === routePts.length - 1 ? "#38bdf8" : "#93c5fd";
       const lg = p.lg;
-      if (toggles.windBarbs && !isEnd && Math.abs(lg.wind_comp || 0) >= 5) {
-        const fromDir = lg.wind_comp < 0 ? lg.trk : (lg.trk + 180) % 360;
-        const barbD = buildWindBarbPath(p.x, p.y, Math.abs(lg.wind_comp), fromDir, 22);
-        if (barbD) {
-          barbsSvg += `<path d="${barbD}" fill="none" stroke="#38bdf8" stroke-width="1.35" opacity="0.88" />`;
+      if (toggles.windBarbs && !isEnd) {
+        const hasTrueVec = Number.isFinite(lg.wind_speed_kt) && Number.isFinite(lg.wind_dir_deg);
+        const barbSpd = hasTrueVec ? Number(lg.wind_speed_kt) : Math.abs(lg.wind_comp || 0);
+        const fromDir = hasTrueVec ? Number(lg.wind_dir_deg) : lg.wind_comp < 0 ? lg.trk : (lg.trk + 180) % 360;
+        if (barbSpd >= 5) {
+          const barbD = buildWindBarbPath(p.x, p.y, barbSpd, fromDir, 22);
+          if (barbD) {
+            barbsSvg += `<path d="${barbD}" fill="none" stroke="#38bdf8" stroke-width="1.35" opacity="0.88" />`;
+          }
         }
       }
-      const tipText = `${lg.fix} \xB7 ${lg.airway} (${lg.path_terminator || "TF"}) \xB7 FL${lg.fl} \xB7 TT ${String(lg.trk).padStart(3, "0")}\xB0/MT ${String(lg.mag_trk ?? lg.trk).padStart(3, "0")}\xB0 \xB7 Wind ${lg.wind_comp >= 0 ? "+" : ""}${lg.wind_comp}kt \xB7 EFOB ${lg.efob_kg}kg`;
+      const windLabel = Number.isFinite(lg.wind_dir_deg) && Number.isFinite(lg.wind_speed_kt) ? `${String(Math.round(Number(lg.wind_dir_deg))).padStart(3, "0")}\xB0/${Math.round(Number(lg.wind_speed_kt))}kt (${lg.wind_comp >= 0 ? "+" : ""}${lg.wind_comp}kt)` : `${lg.wind_comp >= 0 ? "+" : ""}${lg.wind_comp}kt`;
+      const tipText = `${lg.fix} \xB7 ${lg.airway} (${lg.path_terminator || "TF"}) \xB7 FL${lg.fl} \xB7 TT ${String(lg.trk).padStart(3, "0")}\xB0/MT ${String(lg.mag_trk ?? lg.trk).padStart(3, "0")}\xB0 \xB7 Wind ${windLabel} \xB7 EFOB ${lg.efob_kg}kg`;
       const showLbl = toggles.labels && (isEnd || routePts.length <= 12 || idx % 2 === 0);
       const lblY = idx === 0 ? p.y - 10 : idx === routePts.length - 1 ? p.y - 10 : p.y + (idx % 2 === 0 ? -9 : 15);
       return `
@@ -1806,6 +2032,7 @@
       <rect width="${W}" height="${H}" rx="4" fill="#080c12" />
       <g class="geo-viewport-g" transform="${tf}">
         ${gratSvg}
+        ${coastSvg}
         ${ringsSvg}
         ${hazardsSvg}
         ${altnVecs}
@@ -2711,6 +2938,14 @@
         requestAnimationFrame(() => requestAnimationFrame(fitView));
       }
     });
+    initOccDeskCallbacks({
+      onLoadPreset: async (wfId) => {
+        await loadWorkflowById(wfId);
+      },
+      onOpenReleaseSignoff: async (rid) => {
+        await openReleasesModal(rid);
+      }
+    });
     bindEvents();
     try {
       const health = await fetchHealth();
@@ -2999,6 +3234,12 @@
     dom.btnRun.addEventListener("click", () => void executeGraph(false, false));
     dom.btnForceRun.addEventListener("click", () => void executeGraph(true, false));
     dom.btnRefreshLive.addEventListener("click", () => void executeGraph(false, true));
+    dom.btnOpenOccDesk.addEventListener("click", () => void openOccDeskModal());
+    dom.btnRefreshOccDesk.addEventListener("click", () => void refreshOccDeskModal());
+    dom.btnCloseOccDesk.addEventListener("click", () => dom.occDeskBackdrop.hidden = true);
+    dom.occDeskBackdrop.addEventListener("click", (e) => {
+      if (e.target === dom.occDeskBackdrop) dom.occDeskBackdrop.hidden = true;
+    });
     dom.btnOpenOfp.addEventListener("click", () => openOfpModal());
     dom.btnOpenReleases.addEventListener("click", () => void openReleasesModal(null));
     dom.rbacBadge.addEventListener("click", () => showAuthModal("", true));
@@ -3028,17 +3269,31 @@
     });
     dom.authForm.addEventListener("submit", async (e) => {
       e.preventDefault();
+      const uid2 = dom.authUserInput.value.trim();
+      const pw = dom.authPassInput.value;
       const key = dom.authKeyInput.value.trim();
-      if (!key) return;
-      state.apiKey = key;
-      sessionStorage.setItem("aeroflow_api_key", key);
       dom.authError.hidden = true;
       try {
+        let token = key;
+        if (!token && uid2 && pw) {
+          const res = await loginWithPasswordApi(uid2, pw);
+          token = res.access_token;
+        }
+        if (!token) {
+          dom.authError.textContent = "\u8BF7\u8F93\u5165\u8D26\u53F7\u5BC6\u7801\u6216\u76F4\u63A5\u7C98\u8D34 API Key / Bearer Token\u3002";
+          dom.authError.hidden = false;
+          return;
+        }
+        state.apiKey = token;
+        sessionStorage.setItem("aeroflow_api_key", token);
         await bootstrapWorkspace();
         dom.authBackdrop.hidden = true;
         dom.authKeyInput.value = "";
+        dom.authPassInput.value = "";
         toast(`RBAC \u9274\u6743\u901A\u8FC7 (${state.principal?.role || "OK"})`, "success");
-      } catch {
+      } catch (err) {
+        dom.authError.textContent = err instanceof Error ? err.message : String(err);
+        dom.authError.hidden = false;
       }
     });
     document.querySelectorAll(".insp-tab").forEach((btn) => {
@@ -3213,7 +3468,7 @@
         openPalette(null);
         return;
       }
-      if (!editing && e.key === "Tab" && dom.ofpBackdrop.hidden && dom.releasesBackdrop.hidden && dom.authBackdrop.hidden) {
+      if (!editing && e.key === "Tab" && dom.ofpBackdrop.hidden && dom.releasesBackdrop.hidden && dom.occDeskBackdrop.hidden && dom.authBackdrop.hidden) {
         e.preventDefault();
         openPalette(null);
         return;
@@ -3225,6 +3480,7 @@
       }
       if (e.key === "Escape") {
         dom.paletteBackdrop.hidden = true;
+        dom.occDeskBackdrop.hidden = true;
         dom.ofpBackdrop.hidden = true;
         dom.releasesBackdrop.hidden = true;
         closeContextMenu();

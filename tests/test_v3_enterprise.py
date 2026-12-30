@@ -116,25 +116,10 @@ class TestV3CoupledKernelAndDeterminism(unittest.TestCase):
 
     def test_coupled_solver_computes_payload_reduction_when_runway_limited(self) -> None:
         wf = _load_preset("01_trunk_standard_zbaa_zsss.json")
-        # Attach RunwayPerf node with severe RWYCC 1 ICE + high obstacle into WeightBalance & ReleaseGate
-        wf["nodes"].append(
-            {
-                "id": "rwy_p", "type": "RunwayPerf", "position": {"x": 650, "y": 500},
-                "params": {"dep_surface": "ICE", "obstacle_height_ft": 1500, "obstacle_dist_m": 2500},
-            }
+        # Preset 01 already wires RunwayPerf into WeightBalance & ReleaseGate; inject severe ICE + obstacle
+        _node_by_type(wf, "RunwayPerf")["params"].update(
+            {"dep_surface": "ICE", "obstacle_height_ft": 1500, "obstacle_dist_m": 2500}
         )
-        sched_id = _node_by_type(wf, "FlightSchedule")["id"]
-        ac_id = _node_by_type(wf, "AircraftConfig")["id"]
-        wx_id = _node_by_type(wf, "WeatherIngest")["id"]
-        wb_id = _node_by_type(wf, "WeightBalance")["id"]
-        gate_id = _node_by_type(wf, "ReleaseGate")["id"]
-        wf["edges"].extend([
-            {"id": "e_rp_1", "source": sched_id, "source_port": "flight_task", "target": "rwy_p", "target_port": "flight_task"},
-            {"id": "e_rp_2", "source": ac_id, "source_port": "aircraft", "target": "rwy_p", "target_port": "aircraft"},
-            {"id": "e_rp_3", "source": wx_id, "source_port": "wx_data", "target": "rwy_p", "target_port": "wx_data"},
-            {"id": "e_rp_wb", "source": "rwy_p", "source_port": "rwy_perf", "target": wb_id, "target_port": "rwy_perf"},
-            {"id": "e_rp_gt", "source": "rwy_p", "source_port": "rwy_perf", "target": gate_id, "target_port": "rwy_perf"},
-        ])
         _node_by_type(wf, "PayloadManifest")["params"].update(
             {"pax_fwd": 56, "pax_mid": 56, "pax_aft": 54, "cargo_fwd_kg": 3500, "cargo_aft_kg": 3200}
         )
@@ -172,6 +157,7 @@ class TestV3CoupledKernelAndDeterminism(unittest.TestCase):
             cfg = AppSettings(
                 env="production",
                 api_key="prod-super-secret-key-99999",
+                session_secret="0123456789abcdef0123456789abcdef",
                 allow_hot_reload=False,
                 allow_live_fetch=False,
                 data_dir=tmp,
@@ -757,7 +743,7 @@ class TestV3CCAR121OpsLoopAndFPL(unittest.TestCase):
         }
         fpl = generate_icao_fpl(ofp_metric)
         self.assertIn("(FPL-AFL101-IS", fpl["icao_fpl"])
-        self.assertIn("N0452S1070 W40 A461 B208", fpl["icao_fpl"])
+        self.assertIn("K0837S1070 W40 A461 B208", fpl["icao_fpl"])
         self.assertIn("WXY", fpl["items"]["item10"])
         self.assertIn("ZCZC", fpl["aftn_message"])
         self.assertIn("ACARS DISPATCH UPLINK", fpl["acars_uplink"])
@@ -802,7 +788,7 @@ class TestV3CCAR121OpsLoopAndFPL(unittest.TestCase):
             ofp = next(r["ui"] for r in ex["results"].values() if r["node_type"] == "OFPBuilder")
             saved = client.post(
                 "/api/releases",
-                json={"workflow": wf, "ofp_release": ofp, "provenance_ledger": ex["provenance_ledger"], "audit_hash": ex["telemetry"]["audit_hash"]},
+                json={"workflow": wf, "ofp_release": ofp, "provenance_ledger": ex["provenance_ledger"], "audit_hash": ex["telemetry"]["audit_hash"], "reference_utc": "2026-12-24T17:30:00Z"},
             ).json()["release"]
             rid = saved["release_id"]
             fpl = client.get(f"/api/releases/{rid}/fpl")
@@ -857,13 +843,13 @@ class TestV3EnterpriseSecurityPKIAndConcurrency(unittest.TestCase):
                 decision="NO-GO", reference_utc="2026-12-24T17:30:00Z", created_by="disp1", actor_role="DISPATCHER",
                 workflow={}, ofp_release={
                     "flight_no": "AFL202", "decision": "NO-GO",
-                    "checks": [{"code": "DATA-VAL", "status": "FAIL", "detail": "Feed glitch"}],
+                    "checks": [{"code": "NTM-AMB", "status": "FAIL", "detail": "Ambiguous free-text NOTAM"}],
                 }, provenance_ledger=[],
             )
             updated = store.add_override(
-                release_id=rel["release_id"], check_code="DATA-VAL", approver_id="chief1",
+                release_id=rel["release_id"], check_code="NTM-AMB", approver_id="chief1",
                 approver_name="Chief Dispatcher", approver_role="CHIEF_DISPATCHER", license_no="FD-CHIEF-01",
-                justification="Verified raw AFTN METAR directly with Beijing meteorological office.",
+                justification="Verified raw AFTN NOTAM text directly with Beijing AIS office.",
             )
             self.assertEqual(updated["decision"], "CAUTION")
             self.assertEqual(len(updated["overrides"]), 1)
@@ -879,7 +865,7 @@ class TestV3EnterpriseSecurityPKIAndConcurrency(unittest.TestCase):
                     "checks": [{"code": "WB-CG", "status": "FAIL"}, {"code": "RWY-PERF", "status": "FAIL"}, {"code": "FUEL-CAP", "status": "FAIL"}],
                 }, provenance_ledger=[],
             )
-            for hard_code in ("WB-CG", "RWY-PERF", "FUEL-CAP", "WB-MASS", "NTM-RWY"):
+            for hard_code in ("WB-CG", "RWY-PERF", "FUEL-CAP", "WB-MASS", "NTM-RWY", "DATA-VAL"):
                 with self.assertRaises(SignoffError):
                     store.add_override(
                         release_id=rel["release_id"], check_code=hard_code, approver_id="chief1",
@@ -893,22 +879,34 @@ class TestV3EnterpriseSecurityPKIAndConcurrency(unittest.TestCase):
                 RBACUser("disp1", "Disp", "DISPATCHER", "FD-1", api_key="disp-secret-key-0001"),
                 RBACUser("chief1", "Chief", "CHIEF_DISPATCHER", "FD-C1", api_key="chief-secret-key-0001"),
             )
-            cfg = AppSettings(env="production", users=users, allow_live_fetch=False, data_dir=tmp)
+            cfg = AppSettings(
+                env="production",
+                users=users,
+                session_secret="0123456789abcdef0123456789abcdef",
+                allow_live_fetch=False,
+                data_dir=tmp,
+            )
             client = TestClient(create_app(cfg))
+            wf = _load_preset("01_trunk_standard_zbaa_zsss.json")
+            # Inject an ambiguous free-text NOTAM so NTM-AMB fails naturally on server-side execution
+            _node_by_type(wf, "NOTAMFilter")["params"]["raw_notams"] = (
+                "A9999/26 NOTAMN\nQ) ZBPE/QXXXX/IV/NBO/A/000/999/4005N11636E005\nA) ZBAA B) 2612240000 C) 2612252359\n"
+                "E) RWY 36L SPECIAL NON-STANDARD CONSTRUCTION WORK IN PROGRESS CHECK AIP SUP"
+            )
             rel = client.post(
                 "/api/releases", headers={"X-API-Key": "disp-secret-key-0001"},
-                json={"workflow": {}, "ofp_release": {"flight_no": "AFL1", "decision": "NO-GO", "checks": [{"code": "DATA-VAL", "status": "FAIL"}]}, "audit_hash": "abc12345"},
+                json={"workflow": wf, "reference_utc": "2026-12-24T17:30:00Z"},
             ).json()["release"]
             r_forb = client.post(
                 f"/api/releases/{rel['release_id']}/override",
                 headers={"X-API-Key": "disp-secret-key-0001"},
-                json={"check_code": "DATA-VAL", "justification": "Regular dispatcher cannot override"},
+                json={"check_code": "NTM-AMB", "justification": "Regular dispatcher cannot override"},
             )
             self.assertEqual(r_forb.status_code, 403)
             r_ok = client.post(
                 f"/api/releases/{rel['release_id']}/override",
                 headers={"X-API-Key": "chief-secret-key-0001"},
-                json={"check_code": "DATA-VAL", "justification": "Chief dispatcher verified AFTN source bulletin"},
+                json={"check_code": "NTM-AMB", "justification": "Chief dispatcher verified AFTN source bulletin"},
             )
             self.assertEqual(r_ok.status_code, 200)
 
@@ -920,7 +918,7 @@ class TestV3EnterpriseSecurityPKIAndConcurrency(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             users = (RBACUser("disp_pw", "Disp PW", "DISPATCHER", "FD-88", password_hash=pw_hash),)
             cfg = AppSettings(
-                env="production", users=users, session_secret="test-jwt-signing-secret-12345",
+                env="production", users=users, session_secret="test-jwt-signing-secret-1234567890",
                 allow_live_fetch=False, data_dir=tmp,
             )
             client = TestClient(create_app(cfg))
@@ -949,12 +947,19 @@ class TestV3EnterpriseSecurityPKIAndConcurrency(unittest.TestCase):
                 RBACUser("u_a", "Airline A Disp", "DISPATCHER", "FD-A", api_key="key-airline-alpha-001", airline_id="AIR_ALPHA"),
                 RBACUser("u_b", "Airline B Disp", "DISPATCHER", "FD-B", api_key="key-airline-bravo-001", airline_id="AIR_BRAVO"),
             )
-            cfg = AppSettings(env="production", users=users, allow_live_fetch=False, data_dir=tmp)
+            cfg = AppSettings(
+                env="production",
+                users=users,
+                session_secret="0123456789abcdef0123456789abcdef",
+                allow_live_fetch=False,
+                data_dir=tmp,
+            )
             client = TestClient(create_app(cfg))
+            wf = _load_preset("01_trunk_standard_zbaa_zsss.json")
 
             rel_a = client.post(
                 "/api/releases", headers={"X-API-Key": "key-airline-alpha-001"},
-                json={"workflow": {}, "ofp_release": {"flight_no": "ALP101", "decision": "GO"}, "audit_hash": "aaa11111"},
+                json={"workflow": wf, "reference_utc": "2026-12-24T17:30:00Z"},
             ).json()["release"]
 
             # Airline B cannot list or fetch Airline A's release

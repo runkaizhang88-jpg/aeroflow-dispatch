@@ -68,8 +68,8 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  padding: 0 10px;
+  gap: 4px;
+  padding: 0 8px;
   background: var(--bg-1);
   border-bottom: 1px solid var(--line-1);
   z-index: 30;
@@ -79,7 +79,7 @@ html, body {
 .topbar-group {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   flex-shrink: 0;
   white-space: nowrap;
 }
@@ -130,11 +130,11 @@ html, body {
   color: var(--ink-1);
   border: 1px solid var(--line-1);
   border-radius: var(--r-sm);
-  padding: 4px 7px;
+  padding: 4px 6px;
   font-family: var(--sans);
   font-size: 11px;
-  width: 176px;
-  max-width: 176px;
+  width: 146px;
+  max-width: 146px;
   text-overflow: ellipsis;
   outline: none;
   cursor: pointer;

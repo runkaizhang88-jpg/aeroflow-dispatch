@@ -101,6 +101,7 @@ class TestSecurityRBACAndDualSignoff(unittest.TestCase):
             env="production",
             host="127.0.0.1",
             api_key="a-very-strong-production-secret-key",
+            session_secret="0123456789abcdef0123456789abcdef",
             cors_origins=["https://dispatch.example.com"],
         )
         self.assertEqual(valid_prod.validate(), [])
@@ -159,6 +160,7 @@ class TestSecurityRBACAndDualSignoff(unittest.TestCase):
                 data_dir=str(tmp),
                 cors_origins=["https://dispatch.example.com"],
                 auth_mode="required",
+                session_secret="0123456789abcdef0123456789abcdef",
                 users=(
                     RBACUser("disp01", "Duty Dispatcher A", "DISPATCHER", "CAAC-FD-88201", disp_tok),
                     RBACUser("pic01", "Capt. A. Chen", "CAPTAIN", "CAAC-ATPL-30119", capt_tok),
@@ -250,17 +252,18 @@ class TestSecurityRBACAndDualSignoff(unittest.TestCase):
             self.assertEqual(len(rel_final["signoffs"][0]["signature_sha256"]), 64)
 
             # 9. Persisted NO-GO release cannot be signed (fail-closed -> 400)
-            nogo_ofp = {**ofp_ui, "decision": "NO-GO"}
+            wf_nogo = json.loads((PROJECT_ROOT / "workflows" / "02_mel_notam_storm_zbaa_zggg.json").read_text(encoding="utf-8"))
             _, _, b_ng = asgi_request(
                 app, "POST", "/api/releases",
                 headers={"Authorization": f"Bearer {disp_tok}"},
-                body={"workflow": wf, "ofp_release": nogo_ofp, "provenance_ledger": [], "audit_hash": "nogo1234"},
+                body={"workflow": wf_nogo},
             )
-            ng_id = json.loads(b_ng)["release"]["release_id"]
+            ng_rel = json.loads(b_ng)["release"]
+            ng_id = ng_rel["release_id"]
             c_ng_sign, _, _ = asgi_request(
                 app, "POST", f"/api/releases/{ng_id}/signoff",
                 headers={"Authorization": f"Bearer {disp_tok}"},
-                body={"role": "DISPATCHER", "expected_audit_hash": "nogo1234"},
+                body={"role": "DISPATCHER", "expected_audit_hash": ng_rel["audit_hash"]},
             )
             self.assertEqual(c_ng_sign, 400)
 

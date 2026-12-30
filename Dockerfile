@@ -1,7 +1,7 @@
 # ==========================================================================
-# AeroFlow Dispatch v3.0 — Multi-Stage Production Container Image
+# AeroFlow Dispatch v5.0 — Multi-Stage Production Container Image
 # Stage 1: Strict TypeScript check, Node unit tests & esbuild bundle
-# Stage 2: Non-root Python 3.12 ASGI Runtime (read-only rootfs safe)
+# Stage 2: Non-root Python 3.12 ASGI Runtime (read-only rootfs safe, PostgreSQL ready)
 # ==========================================================================
 
 FROM node:22-alpine AS frontend-builder
@@ -30,7 +30,7 @@ RUN addgroup --system --gid 10001 aeroflow \
     && chown -R aeroflow:aeroflow /var/lib/aeroflow
 
 COPY pyproject.toml requirements.txt requirements.lock ./
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt "psycopg[binary]>=3.1.0,<4.0.0" "psycopg-pool>=3.2.0,<4.0.0"
 
 COPY aeroflow ./aeroflow
 COPY data ./data

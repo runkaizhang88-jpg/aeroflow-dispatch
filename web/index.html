@@ -23,7 +23,7 @@
             </svg>
           </span>
           <h1 class="brand-name">AeroFlow</h1>
-          <span class="brand-ver" id="brand-ver">v4.1</span>
+          <span class="brand-ver" id="brand-ver">v5.0</span>
         </div>
 
         <span class="sep-v"></span>
@@ -45,6 +45,9 @@
 
         <span class="sep-v"></span>
 
+        <button id="btn-open-occ-desk" class="btn btn-secondary" title="打开 OCC 多航班席位、机队批量解算与放行队列">
+          <span>OCC 席位</span>
+        </button>
         <button id="btn-open-ofp" class="btn btn-secondary" title="打开 OFP、2D 航图、纵剖面、ICAO FPL / ARINC 633 与数据审计视图">
           <span>OFP / 航图</span>
         </button>
@@ -144,6 +147,23 @@
       </div>
     </div>
 
+    <!-- OCC Multi-Flight Dispatch Desk Modal (v5.0) -->
+    <div id="occ-desk-backdrop" class="modal-backdrop" hidden>
+      <div class="ofp-modal" role="dialog" aria-label="OCC 多航班席位监控与批量签派">
+        <div class="ofp-modal-head">
+          <div class="ofp-modal-title-group">
+            <span class="verdict-chip GO">OCC DESK</span>
+            <h2>OCC 多航班席位 · 放行队列与机队批量解算</h2>
+          </div>
+          <div class="ofp-modal-actions">
+            <button id="btn-refresh-occ-desk" class="btn btn-secondary">刷新队列</button>
+            <button id="btn-close-occ-desk" class="btn btn-ghost" aria-label="关闭">关闭</button>
+          </div>
+        </div>
+        <div id="occ-desk-body" class="ofp-modal-body"></div>
+      </div>
+    </div>
+
     <!-- Full-Width Operational Flight Plan, 2D Geo Map, Vertical Profile, ICAO FPL / ARINC 633 & Audit Drawer -->
     <div id="ofp-backdrop" class="modal-backdrop" hidden>
       <div class="ofp-modal" role="dialog" aria-label="OFP 放行单与 2D 航图审计视图">
@@ -191,16 +211,20 @@
       </div>
     </div>
 
-    <!-- RBAC / API Key Authentication Modal -->
+    <!-- RBAC Password Login / API Key Authentication Modal -->
     <div id="auth-backdrop" class="modal-backdrop" hidden>
       <div class="auth-box" role="dialog" aria-label="RBAC 身份与接口鉴权认证">
         <div class="auth-head">
-          <h3>RBAC 角色与 API 访问鉴权</h3>
-          <p>请输入服务端配置的访问令牌（支持 ADMIN / DISPATCHER / CAPTAIN / VIEWER 角色隔离，仅存于当前浏览器会话 sessionStorage）。</p>
+          <h3>RBAC 角色与会话登录鉴权</h3>
+          <p>支持账号密码登录签发有时效 Session JWT，或直接粘贴 OIDC Bearer Token / API Key（仅存于浏览器 sessionStorage）。</p>
         </div>
         <form id="auth-form" class="auth-form">
-          <label class="prop-label" for="auth-key-input"><span>API Key / RBAC Bearer Token</span></label>
-          <input id="auth-key-input" class="field-input" type="password" placeholder="输入令牌..." autocomplete="off" required />
+          <label class="prop-label" for="auth-user-input"><span>账号 ID（密码登录可选）</span></label>
+          <input id="auth-user-input" class="field-input" type="text" placeholder="例如 disp_01 / pic_01" autocomplete="username" />
+          <label class="prop-label" for="auth-pass-input"><span>登录密码（PBKDF2 校验）</span></label>
+          <input id="auth-pass-input" class="field-input" type="password" placeholder="输入密码以签发会话 JWT..." autocomplete="current-password" />
+          <label class="prop-label" for="auth-key-input"><span>或直接输入 API Key / OIDC Bearer Token</span></label>
+          <input id="auth-key-input" class="field-input" type="password" placeholder="粘贴令牌或 API Key..." autocomplete="off" />
           <div id="auth-error" class="auth-error" hidden></div>
           <div class="auth-actions" style="gap:8px">
             <button type="button" id="btn-cancel-auth" class="btn btn-ghost" hidden>取消</button>

@@ -40,10 +40,10 @@ class TestDAGAndSafetyInvariants(unittest.TestCase):
     def test_standard_trunk_and_incremental_cache(self) -> None:
         wf = load_preset("01_trunk_standard_zbaa_zsss.json")
         res = self.engine.execute(wf, force_recompute=True)
-        self.assertEqual(res["telemetry"]["executed_count"], 12)
+        self.assertEqual(res["telemetry"]["executed_count"], 13)
         self.assertEqual(res["telemetry"]["cached_count"], 0)
         self.assertEqual(res["results"]["gate"]["ui"]["decision"], "GO")
-        self.assertEqual(len(res["results"]["gate"]["ui"]["checks"]), 16)
+        self.assertEqual(len(res["results"]["gate"]["ui"]["checks"]), 18)
         self.assertGreaterEqual(len(res["results"]["ofp"]["ui"]["navlog"]), 7)
         self.assertGreaterEqual(len(res["provenance_ledger"]), 5)
 
@@ -54,7 +54,7 @@ class TestDAGAndSafetyInvariants(unittest.TestCase):
                 n["params"]["enabled"] = True
         res2 = self.engine.execute(wf_mel, force_recompute=False)
         self.assertEqual(res2["telemetry"]["cached_count"], 5)
-        self.assertEqual(res2["telemetry"]["executed_count"], 7)
+        self.assertEqual(res2["telemetry"]["executed_count"], 8)
         self.assertTrue(res2["results"]["sched"]["cache_hit"])
         self.assertTrue(res2["results"]["wx"]["cache_hit"])
         self.assertTrue(res2["results"]["ntm"]["cache_hit"])
@@ -194,6 +194,7 @@ class TestDAGAndSafetyInvariants(unittest.TestCase):
             "notam_data": res1["results"]["ntm"]["outputs"]["notam_data"]["value"],
             "route_nav": res1["results"]["route"]["outputs"]["route_nav"]["value"],
             "altn_policy": res1["results"]["altn"]["outputs"]["altn_policy"]["value"],
+            "rwy_perf": res1["results"]["rwy"]["outputs"]["rwy_perf"]["value"],
             "fuel_plan": copy.deepcopy(fuel1),
             "loadsheet": copy.deepcopy(wb1),
         }
@@ -232,7 +233,7 @@ class TestDAGAndSafetyInvariants(unittest.TestCase):
         wf = load_preset("01_trunk_standard_zbaa_zsss.json")
         r1 = self.engine.execute(wf, force_recompute=True, reference_utc="2026-12-24T17:30:00Z")
         r2 = self.engine.execute(wf, force_recompute=False, reference_utc="2026-12-24T17:30:45Z")
-        self.assertEqual(r2["telemetry"]["cached_count"], 12)
+        self.assertEqual(r2["telemetry"]["cached_count"], 13)
         r3 = self.engine.execute(wf, force_recompute=False, reference_utc="2026-12-24T17:31:05Z")
         self.assertTrue(r3["results"]["sched"]["cache_hit"])
         self.assertFalse(r3["results"]["wx"]["cache_hit"])

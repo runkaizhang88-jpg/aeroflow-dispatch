@@ -199,6 +199,8 @@ export interface NavlogLeg {
   tas: number;
   gs: number;
   wind_comp: number;
+  wind_dir_deg?: number;
+  wind_speed_kt?: number;
   oat_c?: number;
   mora_ft?: number;
   leg_nm: number;
@@ -239,6 +241,7 @@ export interface EtpInfo {
   etops_rule_min: number;
   etops_required: boolean;
   etops_within_rule: boolean;
+  etops_alternates?: Array<{ icao: string; lat: number; lon: number }>;
   cfs_fuel_required_kg: number;
   cfs_governing_scenario?: string;
   cfs_scenarios?: Record<string, number>;

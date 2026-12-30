@@ -215,7 +215,7 @@ class TestV4PerformanceAndCoupledSolver(unittest.TestCase):
         }
         p_bada = solve_runway_performance(aircraft=ac, dep_apt=apts["ZBAA"], dest_apt=apts["ZSSS"], dep_wx=wx, dest_wx=wx)
         p_scap = solve_runway_performance(aircraft=ac, dep_apt=apts["ZBAA"], dest_apt=apts["ZSSS"], dep_wx=wx, dest_wx=wx, flap_setting="FLAP_5", oem_scap_package=scap_pkg)
-        self.assertEqual(p_bada["perf_model_source"], "BADA4_TEM")
+        self.assertEqual(p_bada["perf_model_source"], "OPEN_TEM_POLAR")
         self.assertFalse(p_bada["perf_model_certified"])
         self.assertEqual(p_scap["perf_model_source"], "OEM_SCAP")
         self.assertTrue(p_scap["perf_model_certified"])
@@ -279,8 +279,14 @@ class TestV4PerformanceAndCoupledSolver(unittest.TestCase):
         self.assertFalse(man_comb["combined_load_ok"])
         self.assertFalse(man_comb["hold_limits_ok"])
 
-        # Widebody B787-9 dynamic horizontal stabilizer Trim Tank aft transfer & forward return before TOD
+        # B787-9 honestly has no horizontal stabilizer Trim Tank; test dynamic trim-tank physics on an equipped airframe
         ac_wb = _mk_ac("B787-9")
+        self.assertFalse(ac_wb["weight_balance"].get("has_trim_tank", False))
+        ac_wb["weight_balance"] = {
+            **ac_wb["weight_balance"],
+            "has_trim_tank": True,
+            "stations": {**ac_wb["weight_balance"]["stations"], "trim_tank_cap_kg": 5200.0},
+        }
         man_wb = solve_payload_manifest(
             aircraft=ac_wb, pax_fwd=80, pax_mid=100, pax_aft=80, cargo_fwd_kg=4500, cargo_aft_kg=4000
         )
@@ -608,18 +614,26 @@ class TestV4PKIOIDCStorageAndOCC(unittest.TestCase):
 
     def test_occ_closed_loop_arinc633_dcs_lmc_me_wo_acars_oooi_and_adsb_api(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
+            users = (
+                RBACUser("disp_occ", "OCC Dispatcher", "DISPATCHER", "FD-OCC-01", api_key="occ-disp-key-12345678"),
+                RBACUser("pic_occ", "OCC Captain", "CAPTAIN", "PIC-OCC-01", api_key="occ-pic-key-12345678"),
+            )
             cfg = AppSettings(
                 env="development",
-                auth_mode="disabled",
+                auth_mode="required",
+                users=users,
+                session_secret="0123456789abcdef0123456789abcdef",
                 allow_live_fetch=False,
                 data_dir=tmp,
             )
             app = create_app(cfg)
             client = _SimpleASGI(app)
+            h_disp = {"X-API-Key": "occ-disp-key-12345678"}
+            h_pic = {"X-API-Key": "occ-pic-key-12345678"}
 
             # 1. Execute preset workflow & save release
             wf = json.loads((PROJECT_ROOT / "workflows" / "01_trunk_standard_zbaa_zsss.json").read_text(encoding="utf-8"))
-            r_ex = client.post("/api/execute", json_body={"workflow": wf})
+            r_ex = client.post("/api/execute", json_body={"workflow": wf}, headers=h_disp)
             self.assertEqual(r_ex.status_code, 200)
             ex = r_ex.json()
             ofp_node = next(v for v in ex["results"].values() if v["node_type"] == "OFPBuilder")
@@ -634,16 +648,18 @@ class TestV4PKIOIDCStorageAndOCC(unittest.TestCase):
                     "ofp_release": ofp,
                     "provenance_ledger": ex["provenance_ledger"],
                     "audit_hash": ex["telemetry"]["audit_hash"],
+                    "reference_utc": ex["reference_utc"],
                 },
+                headers=h_disp,
             )
             self.assertEqual(r_save.status_code, 200)
             rel_id = r_save.json()["release"]["release_id"]
             audit_hash = r_save.json()["release"]["audit_hash"]
 
             # 2. X.509 + RFC 3161 Dual Sign-Off
-            r_s1 = client.post(f"/api/releases/{rel_id}/signoff", json_body={"role": "DISPATCHER", "expected_audit_hash": audit_hash})
+            r_s1 = client.post(f"/api/releases/{rel_id}/signoff", json_body={"role": "DISPATCHER", "expected_audit_hash": audit_hash}, headers=h_disp)
             self.assertEqual(r_s1.status_code, 200)
-            r_s2 = client.post(f"/api/releases/{rel_id}/signoff", json_body={"role": "CAPTAIN", "expected_audit_hash": audit_hash})
+            r_s2 = client.post(f"/api/releases/{rel_id}/signoff", json_body={"role": "CAPTAIN", "expected_audit_hash": audit_hash}, headers=h_pic)
             self.assertEqual(r_s2.status_code, 200)
             rel_signed = r_s2.json()["release"]
             self.assertEqual(rel_signed["status"], "JOINT_RELEASED")
@@ -652,21 +668,21 @@ class TestV4PKIOIDCStorageAndOCC(unittest.TestCase):
             self.assertTrue(rel_signed["signoffs"][0]["pki_verification"]["rfc3161_ok"])
 
             # 3. Bidirectional ARINC 633-3 XML export -> inbound import validation
-            r_xml = client.get(f"/api/releases/{rel_id}/arinc633")
+            r_xml = client.get(f"/api/releases/{rel_id}/arinc633", headers=h_disp)
             self.assertEqual(r_xml.status_code, 200)
             self.assertIn("http://aeec.aviation-ia.net/633", r_xml.text)
             self.assertIn("<CertSerialHex>", r_xml.text)
-            r_imp = client.post("/api/occ/arinc633/import", json_body={"xml_content": r_xml.text})
+            r_imp = client.post("/api/occ/arinc633/import", json_body={"xml_content": r_xml.text}, headers=h_disp)
             self.assertEqual(r_imp.status_code, 200)
             self.assertTrue(r_imp.json()["arinc633"]["valid_arinc633"])
             self.assertEqual(r_imp.json()["arinc633"]["flight_no"], ofp["flight_no"])
 
             # 4. ACARS OOOI lifecycle transitions + ADS-B real-time position stream
-            r_out = client.post("/api/occ/telemetry/oooi", json_body={"release_id": rel_id, "event": "OUT", "fob_kg": ofp["block_fuel_kg"]})
+            r_out = client.post("/api/occ/telemetry/oooi", json_body={"release_id": rel_id, "event": "OUT", "fob_kg": ofp["block_fuel_kg"]}, headers=h_disp)
             self.assertEqual(r_out.status_code, 200)
             self.assertEqual(r_out.json()["lifecycle_state"], "OUT_BLOCK")
 
-            r_off = client.post("/api/occ/telemetry/oooi", json_body={"release_id": rel_id, "event": "OFF", "fob_kg": ofp["takeoff_fuel_kg"]})
+            r_off = client.post("/api/occ/telemetry/oooi", json_body={"release_id": rel_id, "event": "OFF", "fob_kg": ofp["takeoff_fuel_kg"]}, headers=h_disp)
             self.assertEqual(r_off.json()["lifecycle_state"], "AIRBORNE")
 
             mid_wp = ofp["navlog"][len(ofp["navlog"]) // 2]
@@ -680,6 +696,7 @@ class TestV4PKIOIDCStorageAndOCC(unittest.TestCase):
                     "groundspeed_kt": 465,
                     "actual_efob_kg": mid_wp["efob_kg"],
                 },
+                headers=h_disp,
             )
             self.assertEqual(r_adsb.status_code, 200)
             self.assertEqual(r_adsb.json()["matched_fix"], mid_wp["fix"])
@@ -689,12 +706,13 @@ class TestV4PKIOIDCStorageAndOCC(unittest.TestCase):
             r_lmc = client.post(
                 "/api/occ/dcs/lmc",
                 json_body={"release_id": rel_id, "cargo_delta_kg": 850, "reason": "Gate Bulk Cargo Add"},
+                headers=h_disp,
             )
             self.assertEqual(r_lmc.status_code, 200)
             self.assertTrue(r_lmc.json()["amendment_triggered"])
             amd_id = r_lmc.json()["amended_release_id"]
             self.assertIsNotNone(amd_id)
-            r_amd = client.get(f"/api/releases/{amd_id}")
+            r_amd = client.get(f"/api/releases/{amd_id}", headers=h_disp)
             self.assertEqual(r_amd.json()["release"]["parent_release_id"], rel_id)
             self.assertEqual(r_amd.json()["release"]["amendment_seq"], 1)
 
@@ -708,15 +726,16 @@ class TestV4PKIOIDCStorageAndOCC(unittest.TestCase):
                     "category": "C",
                     "description": "Anti-skid channel 2 deferred at gate",
                 },
+                headers=h_disp,
             )
             self.assertEqual(r_wo.status_code, 200)
             self.assertIn(amd_id, r_wo.json()["work_order"]["impacted_releases"])
 
             # 7. PKI CA bundle & OCC events endpoint
-            r_ca = client.get("/api/pki/ca-bundle")
+            r_ca = client.get("/api/pki/ca-bundle", headers=h_disp)
             self.assertEqual(r_ca.status_code, 200)
             self.assertIn("BEGIN X509 CRL", r_ca.json()["crl_pem"])
-            r_ev = client.get("/api/occ/events")
+            r_ev = client.get("/api/occ/events", headers=h_disp)
             self.assertGreaterEqual(len(r_ev.json()["events"]), 4)
 
 

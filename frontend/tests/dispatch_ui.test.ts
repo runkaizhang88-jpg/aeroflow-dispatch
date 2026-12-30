@@ -294,3 +294,51 @@ test("rankNodeSchemas ranks prefix/exact node_type and title matches ahead of br
 
   assert.equal(rankNodeSchemas(list, "").length, 3);
 });
+
+import { buildOccDeskSummaryCounts } from "../src/occ_desk";
+
+test("renderInteractive2DChartSvg renders true 2D crosswind barb even when wind_comp is zero", () => {
+  const ofp = sampleOfp(false);
+  ofp.navlog[1] = {
+    ...ofp.navlog[1],
+    wind_comp: 0,
+    wind_dir_deg: 270,
+    wind_speed_kt: 45,
+  };
+  const svg = renderInteractive2DChartSvg(ofp, {
+    graticule: true,
+    etopsRings: false,
+    hazards: false,
+    windBarbs: true,
+    labels: true,
+  });
+  assert.ok(svg.includes('class="geo-layer-barbs"><path d="M '), "Pure crosswind must still render 2D barb");
+  assert.ok(svg.includes("270°/45kt"), "Tooltip must display true 2D wind dir/speed");
+});
+
+test("renderInteractive2DChartSvg centers ETOPS rings on enroute alternates and renders coastlines", () => {
+  const ofp = sampleOfp(true);
+  ofp.etp = {
+    ...ofp.etp!,
+    etp_pair: "RJAA / PANC",
+  };
+  const svg = renderInteractive2DChartSvg(ofp, {
+    graticule: true,
+    etopsRings: true,
+    hazards: false,
+    windBarbs: false,
+    labels: true,
+  });
+  assert.ok(svg.includes("ETOPS RJAA"), "ETOPS ring must center on enroute alternate RJAA");
+  assert.ok(svg.includes("ETOPS PANC"), "ETOPS ring must center on enroute alternate PANC");
+  assert.ok(svg.includes('class="geo-layer-coast"'), "Regional coastline layer must render");
+});
+
+test("buildOccDeskSummaryCounts aggregates GO/CAUTION/NO-GO and joint-released counts", () => {
+  const counts = buildOccDeskSummaryCounts([
+    { release_id: "R1", flight_no: "AFL101", dep_icao: "ZBAA", dest_icao: "ZSPD", version: 1, audit_hash: "a", decision: "GO", status: "JOINT_RELEASED", created_at_utc: "", created_by: "d1", signoffs: [] },
+    { release_id: "R2", flight_no: "AFL202", dep_icao: "ZBAA", dest_icao: "ZGGG", version: 1, audit_hash: "b", decision: "CAUTION", status: "DISPATCHER_SIGNED", created_at_utc: "", created_by: "d1", signoffs: [] },
+    { release_id: "R3", flight_no: "AFL303", dep_icao: "ZBAA", dest_icao: "ZULS", version: 1, audit_hash: "c", decision: "NO-GO", status: "DRAFT", created_at_utc: "", created_by: "d1", signoffs: [] },
+  ]);
+  assert.deepEqual(counts, { total: 3, go: 1, caution: 1, nogo: 1, jointReleased: 1 });
+});

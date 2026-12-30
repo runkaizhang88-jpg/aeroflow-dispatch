@@ -1,6 +1,6 @@
 # AeroFlow Dispatch
 
-**Industrial Modular DAG Flight Dispatch & Operational Flight Planning Engine (`v4.1.0`)**
+**Industrial Modular DAG Flight Dispatch & Operational Flight Planning Engine (`v5.0.0`)**
 
 AeroFlow Dispatch is an enterprise, node-based Directed Acyclic Graph (DAG) flight dispatch, Operational Flight Planning (OFP), and in-flight operational monitoring workstation engineered around **CCAR-121**, **ICAO Annex 3 / 6 / 14 / 15**, **ICAO Doc 4444**, **ICAO GRF**, **AIXM 5.1**, and **ARINC 424-20 / 633-3** operational standards.
 
@@ -8,50 +8,49 @@ AeroFlow Dispatch is an enterprise, node-based Directed Acyclic Graph (DAG) flig
 
 ---
 
-## Core Architecture (`v4.1.0`)
+## Core Architecture (`v5.0.0`)
 
-### 1. Real-Time SSE Streaming DAG Kernel & Anti-Oscillation Coupled Solver
-- **Cancelable SSE Streaming Execution (`POST /api/execute/stream`, `aeroflow/engine/runner.py`)**: Streams live per-node lifecycle frames (`start`, `node_start`, `node_done`, `node_error`, `coupled_iteration`, `final`) over Server-Sent Events with client-disconnect cancellation (`ExecutionCancelledError`), configurable stream timeout (`AEROFLOW_STREAM_TIMEOUT_SEC`), and bounded FIFO Merkle cache (`MAX_NODE_CACHE_ENTRIES = 512`).
-- **Hybrid Discrete-Branch + Under-Relaxed Aitken Coupled Solver (`aeroflow/engine/coupled_solver.py`)**: Eliminates non-convex fixed-point limit-cycle oscillation at discrete state boundaries (`RouteNavlog ↔ RunwayPerf ↔ FuelPolicy ↔ WeightBalance`) until `|ΔTOW| ≤ 25 kg`.
-- **EUROCONTROL BADA 4.x TEM, OEM SCAP, ICAO eTOD & ACR/PCR (`aeroflow/physics/performance_models.py`, `takeoff_landing.py`)**: Polynomial drag polars, thrust lapse, multi-segment OEI Net Flight Path binary-search RTOW inside the ICAO lateral funnel (`±(90m + 0.125·D)`), segmented runway slope weighting, directional **displaced threshold** (`dest_displaced_threshold_m` deducted from landing LDA only, preserving takeoff TORA), **ACR/PCR** pavement hard gate (`PCR-PAV`), multi-flap auto-selection, Flex temperature, `V1/VR/V2`, Jet A-1 density/volume limits, combined hold bending, and widebody **Trim Tank** dynamic CG transfer.
+### 1. Contract-Verified SSE DAG Kernel & Anti-Oscillation Coupled Solver
+- **Pydantic v2 Port Contracts (`aeroflow/contracts/ports.py`)**: Every DAG node output is schema-validated at runtime before crossing downstream ports, eliminating silent dict-key drift.
+- **Cancelable SSE Streaming Execution & Thread-Safe LRU Cache (`POST /api/execute/stream`, `aeroflow/engine/runner.py`)**: Bounded `ThreadPoolExecutor` streams live per-node lifecycle frames (`start`, `node_start`, `node_done`, `node_error`, `coupled_iteration`, `final`) with client-disconnect cancellation (`ExecutionCancelledError`), configurable stream timeout, and `RLock`-protected tenant-scoped (`airline_id`) LRU Merkle cache (`MAX_NODE_CACHE_ENTRIES = 512`).
+- **Hybrid Discrete-Branch + Signed Aitken Coupled Solver (`aeroflow/engine/coupled_solver.py`)**: Resolves non-convex physical coupling (`RouteNavlog ↔ RunwayPerf ↔ FuelPolicy ↔ WeightBalance`) until `|ΔTOW| ≤ 25 kg` and synchronizes winning-branch outputs, KPIs, and `audit_hash`.
+- **Open TEM Performance, ICAO eTOD & ACR/PCR (`aeroflow/physics/performance_models.py`, `takeoff_landing.py`)**: Reference Total-Energy Model (`OPEN_TEM_POLAR`, tropopause-clamped ISA) + optional OEM SCAP import, fail-closed OEI Net Flight Path binary-search RTOW (returns `0 kg` / `NO-GO` when empty aircraft cannot clear obstacles — zero artificial floor clamping), segmented slope, separated `TORA` vs displaced-threshold `LDA`, CCAR-121.195 dispatch landing factors (60% dry / 115% wet) separated from arrival GRF LDTA, DEP & DEST ACR/PCR hard gate (`PCR-PAV`), multi-flap auto-selection, Flex temperature, `V1/VR/V2`, Jet A-1 density/volume limits, and airframe-accurate Trim Tank gating (`has_trim_tank`).
 
-### 2. Composable In-Flight Monitoring & Multi-Criteria Diversion Nodes (17 Modules)
-- **`FlightWatch` (`aeroflow/nodes/flight_watch.py`)**: Interpolates aircraft position, altitude, wind, and EFOB along the exact **4D ATS navlog segments** (antimeridian-safe), enforces **ICAO Annex 6 §4.3.7 / CCAR-121.657** `NOMINAL → MINIMUM FUEL → MAYDAY FUEL` fuel states, monitors live destination minima (RVR/visibility/ceiling) and **Redispatch DP** reclearance feasibility.
-- **`DivertDecision` (`aeroflow/nodes/divert_decision.py`)**: Strictly aligned with `FlightWatch` criteria; evaluates planned alternates, ETP enroute alternates, user candidates, and nearby registry aerodromes from live 4D position across **fuel reachability** (including OEI `+16%` & FL100 depressurization `+34%` emergency burn multipliers), **runway length & ACR/PCR**, **NOTAM runway closure / ILS U/S degradation**, and **weather minima**, producing a ranked table and explicit directive (`CONTINUE` / `DIVERT → ICAO` / `MAYDAY_NEAREST_SUITABLE`).
-- **6 Built-In Preset Scenarios (`workflows/`)**: Including `05_inflight_watch_and_divert_drill.json` for end-to-end pre-flight dispatch + mid-flight diversion drills.
+### 2. 18-Point Fail-Closed CCAR-121 Gate & 4D RK2 Fuel Integration
+- **18 Statutory Fail-Closed Checks (`aeroflow/nodes/release_gate.py`)**: Mandatory `RunwayPerf` and `NOTAMFilter` inputs; hard `NO-GO` on departure low-visibility takeoff (`WX-DEP-LVTO`), body TAF below destination minima (`WX-DEST`), TAF forecast wind breach, expired AIRAC, infeasible obstacle/climb/landing RTOW, destination ACR/PCR breach, and CCAR-121 Part P crew FDP/rest/qualification (`CREW-LEG`).
+- **4D Leg-by-Leg Variable-Mass Fuel Integration (`aeroflow/physics/performance.py`)**: RK2 midpoint variable-mass burn along the full 4D ATS navlog (`4D_LEG_VARIABLE_MASS`) with true 2D vector wind projection, directed one-way airways, mainland-China-only Metric RVSM (`ZB/ZG/ZH/ZJ/ZL/ZP/ZS/ZU/ZW/ZY`) with cross-border `FL351 ↔ FL350` transition, exact 28-day AIRAC epoch math (14-cycle years accurate), and dynamic CCAR-121.631 / B044 Redispatch DP sweep.
+- **ATMB / IFPS-Compliant ICAO Doc 4444 FPL (`aeroflow/physics/icao_fpl.py`)**: Metric/imperial Item 15 speed/level groups (`KxxxxSxxxx` / `NxxxxFxxx`), Item 19 excluded from routine AFTN FPL body (stored in supplementary fields), plus `DLA`, `CNL`, and `CHG` AFTN message generators.
 
-### 3. Full-Network Time-Dependent 4D A* ATM, ARINC 424-20 & Dynamic Redispatch DP
-- **Time-Dependent 4D A* / Label-Setting Router (`aeroflow/physics/navigation.py`)**: Full-network ATS graph search evaluating waypoint ETA wind vectors, Cost Index time cost, **RAD** FL rules, dynamic **CDR** opening windows, **ATFM / CTOT** sector delays, ICAO Doc 9082 FIR overflight fees, China CAAC Metric RVSM (`8900m–12500m`), WMM-2025 magnetic variation, and 4D lateral/vertical hazard avoidance.
-- **Complete ARINC 424-20 Parser (`aeroflow/physics/arinc424.py`)**: Supports `EA/D/ER/PD/PE` + **`PF` Instrument Approaches & RNP AR** across **all 15 Path & Terminators** (`IF, TF, CF, DF, RF, AF, CA, VA, VI, CI, FM, VM, HM, HF, HA`) with missed-approach fuel.
-- **Dynamic CCAR-121.631 / B044 Redispatch DP Optimizer (`aeroflow/physics/performance.py`)**: Sweeps all feasible enroute waypoints to find the minimum-block-fuel Decision Point.
+### 3. Composable In-Flight Monitoring & Multi-Criteria Diversion (17 Modules)
+- **`FlightWatch` (`aeroflow/nodes/flight_watch.py`)**: Tracks 4D ATS navlog trajectory (or live OCC `ACARS OOOI / ADS-B` telemetry via `release_id`), enforces **ICAO Annex 6 §4.3.7 / CCAR-121.657** `NOMINAL → MINIMUM FUEL → MAYDAY FUEL`, monitors destination minima and Redispatch DP reclearance.
+- **`DivertDecision` (`aeroflow/nodes/divert_decision.py`)**: Strictly aligned with `FlightWatch`; evaluates planned/ETP/nearby aerodromes across fuel reachability, runway length & ACR/PCR, NOTAM runway closure / ILS U/S, and weather minima (sorting unverified weather below verified aerodromes).
 
-### 4. Statutory WAFS GRIB2, AIXM 5.1 Digital NOTAM, GRF SNOWTAM & METAR Precision
-- **Pure-Python WMO GRIB2 Decoder & PCHIP Vertical Profile (`aeroflow/adapters/wafs_grib2.py`)**: Decodes 0.25° WAFC London/Washington binary GRIB2 streams (`AEROFLOW_WAFS_GRIB2_PATH`) with Fritsch-Carlson monotone PCHIP vertical interpolation preserving sharp jet cores and WMO tropopause inversions (`STATUTORY_WAFS_GRIB2` vs advisory GFS).
-- **AIXM 5.1 Digital NOTAM State Machine & ICAO GRF SNOWTAM/RCR (`aixm_notam.py`, `snowtam.py`, `notam.py`)**: Deterministic XML timeslice parsing, RCAM cross-verification with fail-closed downgrade into `RunwayPerf`, and zero-silent-false-negative `NTM-AMB` gate for ambiguous free-text NOTAMs.
-- **Strict Fail-Closed METAR/TAF Parser (`metar.py`, `taf.py`)**: Enforces timestamp freshness, `VRB` variable-wind conservative uncertainty advisory (`WND-LIM WARN` when `VRB ≥ 6 kt`, zero artificial headwind credit), compound weather codes (`SHRASN`, `SQ`, `BLSN`, `BCFG`), multi-segment RVR, and asymmetric TAF `BECMG` / role-differentiated `TEMPO` / `PROB30`.
+### 4. Statutory WAFS GRIB2, AIXM 5.1 Digital NOTAM, GRF SNOWTAM & METAR/TAF Precision
+- **WMO GRIB2 Decoder & PCHIP Vertical Profile (`aeroflow/adapters/wafs_grib2.py`)**: Pure-Python Template 5.0 decoder with bit-exact WMO 32-bit Sign-Magnitude coordinates (Southern/Western Hemispheres) and S→N / N→S scan modes, optional `eccodes` bridge for Template 5.40 JPEG2000, and Fritsch-Carlson monotone PCHIP vertical interpolation (`STATUTORY_WAFS_GRIB2` vs advisory GFS).
+- **XXE-Safe AIXM 5.1 Digital NOTAM & GRF SNOWTAM (`aixm_notam.py`, `snowtam.py`, `notam.py`)**: Multi-feature AIXM expansion (no truncation), per-airport flight exposure window overlap checks, multi-runway partial vs full closure distinction, and fail-closed `NTM-AMB` ambiguity gate.
+- **Hardened METAR/TAF Parser (`metar.py`, `taf.py`)**: Strips `RMK` tails before weather/visibility/wind extraction, parses ICAO Annex 3 compound weather (`+FZRA`, `+TSGR`, `-RASN`), preserves `TEMPO`/`PROB40` independently from `BECMG_IMPROVED`, and enforces ETA TAF wind/minima for legs > 2h.
 
-### 5. Enterprise Persistence, X.509 CA PKI / RFC 3161 TSA, OIDC & OCC Closed Loop
-- **PostgreSQL + SQLite WAL & Redis Coordination (`storage/backend.py`, `adapters/distributed_cache.py`)**: Transparent SQLite WAL / PostgreSQL (`pg_advisory_xact_lock`, migrations `001–004`) and native RESP2 Redis distributed locks, shared cache, and atomic rate limiting.
-- **X.509 v3 CA Chain, Live CRL/OCSP, RFC 3161 TSA & OIDC JWKS (`security/pki.py`, `security/oidc.py`)**: Root → Issuing → Signer certificates with `content_commitment` non-repudiation bit, live CRL/OCSP revocation enforcement, cryptographic RFC 3161 Time-Stamp Tokens, HSM/KMS provider boundary, `RS256/ES256/EdDSA` OIDC JWKS verification, and `AEROFLOW_USERS_FILE` secret mounts.
-- **OCC Closed Loop (`occ/arinc633.py`, `storage/db.py`)**: Bidirectional **ARINC 633-3 XML** export/import, **ICAO Doc 4444 FPL / AFTN / ACARS**, **DCS LMC** auto-spawning Amended Releases, **M&E** dynamic MEL/CDL work orders, and **ACARS OOOI / ADS-B** lifecycle & Flight Following event bus.
+### 5. Server-Authoritative Persistence, X.509 PKI, PostgreSQL RLS, Redis & OCC Closed Loop
+- **Server-Authoritative `POST /api/releases` (`aeroflow/api/app.py`)**: Restricted to `DISPATCHER / CHIEF_DISPATCHER / ADMIN`; validates all 10 mandatory CCAR-121 DAG nodes, re-executes the workflow server-side, and rejects tampered client `decision` or `audit_hash` with HTTP 400.
+- **Dual-Person PKI & Historical Audit (`security/pki.py`, `storage/db.py`)**: X.509 v3 Root → Issuing → Signer CA chain (`SOFTWARE_X509_CA_LOCAL` honestly reported unless hardware signer registered), dual-person enforcement (same `signer_id` cannot self-co-sign `DISPATCHER` + `CAPTAIN`), historical pre-revocation CRL validity (`signed_at < revoked_at`), ASN.1 DER RFC 3161 response & imprint verification, strict OIDC `aud` enforcement, and fail-fast production `AEROFLOW_SESSION_SECRET` (≥ 32 chars).
+- **PostgreSQL Pooling + RLS + Redis Coordination (`storage/backend.py`, `migrations.py`, `adapters/resilience.py`)**: Optional `psycopg_pool`, migration `005` enabling real PostgreSQL Row Level Security (`ENABLE ROW LEVEL SECURITY` + `CREATE POLICY`), batch `IN (...)` queries (zero N+1), and active `DISTRIBUTED_COORDINATOR` rate-limiting wired into `ProviderGuard`.
+- **Full OCC Closed Loop**: In-tolerance DCS LMC persists directly to `releases.ofp_json`; out-of-tolerance LMC re-executes the DAG to mint a recalculated Amended Release; `AircraftConfigNode` auto-ingests OPEN tail-specific M&E MEL/CDL work orders; XXE-safe bidirectional **ARINC 633-3 XML**.
 
-### 6. Interactive TypeScript Studio, Power-User Canvas UX & Automated Verification
-- **Strict TypeScript Studio (`frontend/`)**: Live SSE per-node execution pulsing & progress bar, **floating right-click context menus** (canvas & node cards: duplicate, disconnect, delete, auto-layout), **`Tab` / `Ctrl+K` / double-click** ranked quick-search overlay with keyboard `↑`/`↓`/`Enter`, pan/zoom **2D Geographic Dispatch Chart**, Vertical Flight Profile SVG, CG Envelope SVG, inline `FlightWatch` & `DivertDecision` instruments, and FPL / ARINC 633 / X.509 / OCC modals.
-- **115 Automated Tests**: 105 backend unit & integration tests (`tests/`) + 10 Node `node:test` frontend unit tests (`frontend/tests/dispatch_ui.test.ts`), verified in GitHub Actions across Node 22 and Python 3.11 / 3.12.
+### 6. OCC Multi-Flight Desk, True 2D Vector Wind Barbs & Password Login
+- **Strict TypeScript Studio (`frontend/`)**: **OCC Multi-Flight Desk** modal (active release queue + one-click fleet batch execute), **Username + Password Login** (`POST /api/auth/login` Session JWT) alongside Bearer/API Key, **2D Geographic Dispatch Chart** with true 2D vector wind barbs `(wind_dir_deg, wind_speed_kt)`, ETOPS rings centered on actual enroute ETOPS alternates, and regional coastline reference layer.
 
 ---
 
-## CCAR-121 / ICAO Annex Regulatory Traceability Matrix
+## CCAR-121 / ICAO Annex Regulatory Traceability & Engineering Boundaries
 
 | Regulation / Standard | AeroFlow Module Implementation | Engineering Boundary / Assumptions |
 | :--- | :--- | :--- |
-| **CCAR-121.189 / 191 / 195** | BADA 4.x TEM drag/thrust, ICAO eTOD lateral-funnel OEI NFP binary-search RTOW, segmented slope, directional displaced-threshold LDA, CWY/SWY, multi-flap, Flex, V-speeds | Reference BADA 4 parameters & eTOD runway surveys; legal dispatch requires OEM SCAP package (`oem_scap_package`) and certified AIP eTOD |
-| **ICAO Annex 14 (GRF & ACR/PCR)** | SNOWTAM RCR decoder + RCAM fail-closed downgrade, RWYCC 0–6 (`RWYCC 0` hard `NO-GO`), ACR/PCR overload concession (`PCR-PAV` hard gate) | Reference airport PCR catalog; operator AIP PCR & live SNOWTAM feed required in production |
-| **CCAR-121.617 / 619 / 621 / 625** | Takeoff alternate, 1-2-3 rule, asymmetric TAF (`BECMG`/`TEMPO`/`PROB30`), multi-segment RVR, single/dual destination alternate hard gates | Minima follow standard CAT I/II tables; operator OpsSpecs (C055/C070) thresholds configurable per carrier |
-| **CCAR-121.631 / B044 / 121.657** | Weight-iterative trip fuel, 5%/3% ERA/10% contingency, isolated aerodrome 2h, dynamic Redispatch DP sweep, tankering, Jet A-1 `ρ(T)` volumetric limit, 3-scenario ETOPS CFS | Reference 4-airframe profiles (`B737-800`, `A320-214`, `C919-STD`, `B787-9`); tail-specific AFM burn curves recommended for fleet rollout |
-| **ICAO Annex 6 §4.3.7** | Composable `FlightWatch` & `DivertDecision` nodes + ACARS OOOI / ADS-B Flight Following: aligned `MINIMUM FUEL` / `MAYDAY FUEL` & multi-criteria diversion scoring | Diversion weather checks live/cached `wx_data` and marks unqueried nearby aerodromes explicitly |
-| **ICAO Annex 3 / Annex 15** | Pure-Python WMO GRIB2 0.25° decoder + PCHIP vertical profile; AIXM 5.1 Digital NOTAM state machine; fail-closed `NTM-AMB` ambiguity gate; VRB wind advisory | Statutory WAFS requires operator SADIS/WIFS GRIB2 stream (`AEROFLOW_WAFS_GRIB2_PATH`); Open-Meteo fallback is explicitly flagged `ADVISORY` |
-| **CCAR-121.663 / 121.695** | X.509 v3 Root→Issuing→EE non-repudiation (`content_commitment`) dual sign-off, live CRL/OCSP, RFC 3161 TSA, immutable release lineage & DCS LMC amendments | Default software CA/TSA for turnkey verification; production legal non-repudiation requires FIPS 140-3 HSM/KMS and accredited external RFC 3161 TSA |
+| **CCAR-121.189 / 191 / 195** | Open TEM (`OPEN_TEM_POLAR`), fail-closed eTOD OEI NFP binary-search RTOW, segmented slope, separated TORA/LDA, CCAR-121.195 60%/115% dispatch factors vs arrival GRF LDTA | Reference polar & runway surveys; legal dispatch requires OEM SCAP package (`oem_scap_package`) and certified AIP eTOD |
+| **ICAO Annex 14 (GRF & ACR/PCR)** | SNOWTAM RCR decoder + RCAM downgrade, RWYCC 0–6 (`RWYCC 0` hard `NO-GO`), DEP & DEST ACR/PCR hard gate (`PCR-PAV`) | Reference airport PCR catalog; operator AIP PCR & live SNOWTAM feed required in production |
+| **CCAR-121.617 / 619 / 623 / 625** | `WX-DEP-LVTO` hard gate, takeoff alternate, 1-2-3 rule, body vs conditional `TEMPO`/`BECMG` TAF, multi-segment RVR, single/dual destination alternate gates | Standard CAT I/II tables; operator OpsSpecs (C055/C070) thresholds configurable per carrier |
+| **CCAR-121.631 / B044 / 121.657** | 4D RK2 leg-by-leg variable-mass trip fuel, 5%/3% ERA/10% contingency, isolated aerodrome 2h, dynamic Redispatch DP sweep, tankering, Jet A-1 `ρ(T)`, 3-scenario ETOPS CFS | Reference 4-airframe profiles (`B737-800`, `A320-214`, `C919-STD`, `B787-9`); tail-specific AFM burn curves recommended for fleet rollout |
+| **CCAR-121.663 / 121.695** | Server-authoritative release archival, dual-person X.509 v3 CA chain (`SOFTWARE_X509_CA_LOCAL`), historical CRL/OCSP, RFC 3161 DER verification, immutable DCS LMC amendments | Local software CA/TSA out of the box; production legal non-repudiation requires FIPS 140-3 HSM/KMS and accredited external RFC 3161 TSA |
+| **ICAO Annex 3 / Annex 15** | Pure-Python WMO GRIB2 Template 5.0 (Sign-Magnitude + N→S/S→N) + optional `eccodes` Template 5.40 + PCHIP; XXE-safe AIXM 5.1 multi-feature NOTAMs | Statutory WAFS requires operator SADIS/WIFS GRIB2 stream (`AEROFLOW_WAFS_GRIB2_PATH`); Open-Meteo fallback is explicitly flagged `ADVISORY` |
 
 ---
 
@@ -63,10 +62,10 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-# Build & verify TypeScript frontend (typecheck + 10 unit tests + bundle)
+# Build & verify TypeScript frontend (typecheck + unit tests + bundle)
 cd frontend && npm ci && npm run check && cd ..
 
-# Run all 105 backend tests (offline deterministic mode)
+# Run all backend tests (offline deterministic mode)
 AEROFLOW_ALLOW_LIVE_FETCH=false python3 -m unittest discover -s tests -v
 
 # Start workstation server (http://127.0.0.1:8765)

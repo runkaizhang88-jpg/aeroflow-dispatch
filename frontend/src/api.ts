@@ -52,6 +52,22 @@ export async function fetchPrincipal(): Promise<PrincipalInfo> {
   return apiRequest<PrincipalInfo>("/api/auth/me");
 }
 
+export async function loginWithPasswordApi(
+  userId: string,
+  password: string
+): Promise<{ access_token: string; principal: PrincipalInfo }> {
+  const resp = await fetch("/api/auth/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ user_id: userId, password }),
+  });
+  const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!resp.ok) {
+    throw new Error(String(data.detail || `Login failed (HTTP ${resp.status})`));
+  }
+  return data as unknown as { access_token: string; principal: PrincipalInfo };
+}
+
 export async function fetchSchemas(reload = false): Promise<{
   socket_types: Record<string, SocketMeta>;
   categories: string[];
