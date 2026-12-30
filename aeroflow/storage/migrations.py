@@ -231,12 +231,97 @@ def _m005_rls_and_tenant_snapshots(conn: Any) -> None:
             )
 
 
+def _m006_v7_persistent_opsspecs_aftn_efb(conn: Any) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS opsspecs_rules (
+            airline_id TEXT NOT NULL DEFAULT 'DEFAULT',
+            level TEXT NOT NULL,
+            rule_key TEXT NOT NULL,
+            rules_json TEXT NOT NULL,
+            version INTEGER NOT NULL DEFAULT 1,
+            updated_by TEXT NOT NULL DEFAULT 'system',
+            updated_at_utc TEXT NOT NULL,
+            PRIMARY KEY (airline_id, level, rule_key)
+        );
+
+        CREATE TABLE IF NOT EXISTS opsspecs_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            airline_id TEXT NOT NULL DEFAULT 'DEFAULT',
+            version INTEGER NOT NULL,
+            level TEXT NOT NULL,
+            rule_key TEXT NOT NULL,
+            rules_json TEXT NOT NULL,
+            actor_id TEXT NOT NULL,
+            reason TEXT NOT NULL DEFAULT '',
+            ts_utc TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS aftn_filings (
+            filing_id TEXT PRIMARY KEY,
+            airline_id TEXT NOT NULL DEFAULT 'DEFAULT',
+            release_id TEXT,
+            flight_no TEXT NOT NULL,
+            dep_icao TEXT NOT NULL,
+            dest_icao TEXT NOT NULL,
+            eobt_utc TEXT NOT NULL,
+            state TEXT NOT NULL,
+            ctot_utc TEXT,
+            fpl_text TEXT NOT NULL DEFAULT '',
+            history_json TEXT NOT NULL DEFAULT '[]',
+            created_at_utc TEXT NOT NULL,
+            updated_at_utc TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_aftn_tenant ON aftn_filings(airline_id, updated_at_utc DESC);
+
+        CREATE TABLE IF NOT EXISTS efb_packages (
+            package_id TEXT PRIMARY KEY,
+            airline_id TEXT NOT NULL DEFAULT 'DEFAULT',
+            release_id TEXT NOT NULL,
+            flight_no TEXT NOT NULL,
+            audit_hash TEXT NOT NULL,
+            decision TEXT NOT NULL,
+            block_fuel_kg REAL,
+            measured_fob_kg REAL,
+            status TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            dispatched_by TEXT NOT NULL,
+            pilot_id TEXT,
+            created_at_utc TEXT NOT NULL,
+            acked_at_utc TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_efb_rel ON efb_packages(airline_id, release_id, created_at_utc DESC);
+        """
+    )
+    dialect = getattr(conn, "dialect", "sqlite")
+    if dialect == "postgresql":
+        for tbl in (
+            "releases",
+            "audit_events",
+            "occ_work_orders",
+            "occ_events",
+            "dataset_snapshots",
+            "opsspecs_rules",
+            "opsspecs_history",
+            "aftn_filings",
+            "efb_packages",
+        ):
+            conn.execute(f"ALTER TABLE {tbl} ENABLE ROW LEVEL SECURITY")
+            conn.execute(f"ALTER TABLE {tbl} FORCE ROW LEVEL SECURITY")
+            conn.execute(f"DROP POLICY IF EXISTS tenant_isolation_{tbl} ON {tbl}")
+            conn.execute(
+                f"CREATE POLICY tenant_isolation_{tbl} ON {tbl} "
+                f"USING (airline_id = current_setting('app.airline_id', true))"
+            )
+
+
 MIGRATIONS: List[Tuple[str, str, Callable[[Any], None]]] = [
     ("001_initial_schema", "Initial releases, signoffs, dataset_snapshots, and audit_events tables", _m001_initial),
     ("002_pki_overrides_and_tenants", "Ed25519 PKI signatures, multi-tenant airline_id, release expiry, code manifest, and audited overrides", _m002_pki_overrides_and_tenants),
     ("003_flight_following_and_revocations", "In-flight monitoring / Flight Following reports and JWT token revocation ledger", _m003_flight_following_and_revocations),
     ("004_x509_occ_and_amendments", "X.509 CA/CRL/OCSP & RFC 3161 TSA persistence, Amended Release lineage, M&E MEL/CDL work orders, and OCC event bus", _m004_x509_occ_and_amendments),
     ("005_rls_and_tenant_snapshots", "Multi-tenant dataset_snapshots scoping and PostgreSQL Row Level Security (RLS) policies", _m005_rls_and_tenant_snapshots),
+    ("006_v7_persistent_opsspecs_aftn_efb", "Persistent OpsSpecs rules/history, tenant-isolated AFTN filings, EFB packages, and FORCE RLS", _m006_v7_persistent_opsspecs_aftn_efb),
 ]
 
 

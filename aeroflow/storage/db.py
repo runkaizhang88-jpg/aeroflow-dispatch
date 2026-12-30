@@ -59,20 +59,27 @@ class SignoffError(ValueError):
     """Raised when a release sign-off, override, or OCC transition violates CCAR-121 / PKI / expiry rules."""
 
 
+from aeroflow.storage.worm import WORMComplianceArchive
+
+
 class DispatchStore:
-    """Thread-safe persistent dispatch store supporting PostgreSQL DSN or SQLite WAL + X.509/RFC 3161 PKI."""
+    """Thread-safe persistent dispatch store supporting PostgreSQL DSN or SQLite WAL + X.509/RFC 3161 PKI + WORM."""
 
     def __init__(self, db_path: Path, pki_dir: Optional[Path] = None, database_url: str = "") -> None:
         self.db_path = Path(db_path)
         self.database_url = database_url
         self.backend = StorageBackend(self.db_path, database_url=database_url)
         self.pki = PKIManager(pki_dir or (self.db_path.parent / "pki"))
+        self.worm = WORMComplianceArchive(self.db_path.parent / "worm")
         self._lock = threading.RLock()
         self.applied_migrations: List[str] = []
         self._init_schema()
 
     def _connect(self) -> DBConnectionWrapper:
         return self.backend.connect()
+
+    def _connect_tenant(self, airline_id: Optional[str] = "DEFAULT") -> DBConnectionWrapper:
+        return self.backend.connect_tenant((airline_id or "DEFAULT").strip().upper())
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -135,7 +142,7 @@ class DispatchStore:
         ac_reg = str(ofp_release.get("registration") or "").strip().upper()
 
         with self._lock:
-            conn = self._connect()
+            conn = self._connect_tenant(airline_id)
             try:
                 with conn:
                     conn.acquire_tenant_lock(f"rel:{tenant}:{flight_no}", tenant)
@@ -188,7 +195,7 @@ class DispatchStore:
     def list_releases(self, limit: int = 50, airline_id: Optional[str] = None) -> List[Dict[str, Any]]:
         now_dt = _utc_now()
         with self._lock:
-            conn = self._connect()
+            conn = self._connect_tenant(airline_id)
             try:
                 if airline_id:
                     rows = conn.execute(
@@ -259,7 +266,7 @@ class DispatchStore:
     def get_release(self, release_id: str, airline_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         now_dt = _utc_now()
         with self._lock:
-            conn = self._connect()
+            conn = self._connect_tenant(airline_id)
             try:
                 if airline_id:
                     row = conn.execute(
@@ -379,7 +386,7 @@ class DispatchStore:
 
         now = _utc_iso()
         with self._lock:
-            conn = self._connect()
+            conn = self._connect_tenant(airline_id)
             try:
                 with conn:
                     rel = conn.execute("SELECT * FROM releases WHERE release_id = ?", (release_id,)).fetchone()
@@ -487,7 +494,7 @@ class DispatchStore:
         now_dt = _utc_now()
         now = _utc_iso(now_dt)
         with self._lock:
-            conn = self._connect()
+            conn = self._connect_tenant(airline_id)
             try:
                 with conn:
                     conn.acquire_tenant_lock(f"sign:{release_id}", airline_id or "DEFAULT")
@@ -595,7 +602,23 @@ class DispatchStore:
                 "status": new_status,
             },
         )
-        return self.get_release(release_id, airline_id=airline_id)  # type: ignore[return-value]
+        rel = self.get_release(release_id, airline_id=airline_id)
+        if rel and new_status == "JOINT_RELEASED":
+            try:
+                worm_rec = self.worm.seal_release(rel)
+            except FileExistsError:
+                worm_rec = self.worm.verify_release(release_id)
+            rel["worm_receipt"] = worm_rec
+            self.log_audit_event(
+                event_type="WORM_SEALED",
+                actor_id=signer_id,
+                actor_role=role_u,
+                resource_id=release_id,
+                airline_id=airline_id or "DEFAULT",
+                summary=f"Release {release_id} sealed into WORM vault ({worm_rec.get('storage_mode')}, seq={worm_rec.get('seq')})",
+                metadata=worm_rec,
+            )
+        return rel  # type: ignore[return-value]
 
     # ---------------- OCC Integration 1: DCS Last Minute Changes (LMC) & Amended Release ----------------
 
@@ -731,7 +754,7 @@ class DispatchStore:
         else:
             # Persist in-envelope LMC bulletin directly into releases.ofp_json so reloads reflect the LMC!
             with self._lock:
-                conn = self._connect()
+                conn = self._connect_tenant(airline_id)
                 try:
                     with conn:
                         conn.execute(
@@ -790,7 +813,7 @@ class DispatchStore:
 
         impacted_releases: List[str] = []
         with self._lock:
-            conn = self._connect()
+            conn = self._connect_tenant(airline_id)
             try:
                 with conn:
                     conn.execute(
@@ -846,7 +869,7 @@ class DispatchStore:
     def list_me_work_orders(self, aircraft_reg: Optional[str] = None, airline_id: str = "DEFAULT", only_open: bool = True) -> List[Dict[str, Any]]:
         tenant = airline_id.strip().upper() or "DEFAULT"
         with self._lock:
-            conn = self._connect()
+            conn = self._connect_tenant(airline_id)
             try:
                 clauses = ["airline_id = ?"]
                 params: List[Any] = [tenant]
@@ -883,7 +906,7 @@ class DispatchStore:
             raise SignoffError(f"Release not found: {release_id}")
 
         with self._lock:
-            conn = self._connect()
+            conn = self._connect_tenant(airline_id)
             try:
                 with conn:
                     conn.execute(
@@ -991,7 +1014,7 @@ class DispatchStore:
         processed_result: Dict[str, Any],
     ) -> None:
         with self._lock:
-            conn = self._connect()
+            conn = self._connect_tenant(airline_id)
             try:
                 with conn:
                     conn.execute(
@@ -1017,7 +1040,7 @@ class DispatchStore:
 
     def list_occ_events(self, release_id: Optional[str] = None, airline_id: Optional[str] = None, limit: int = 60) -> List[Dict[str, Any]]:
         with self._lock:
-            conn = self._connect()
+            conn = self._connect_tenant(airline_id)
             try:
                 clauses: List[str] = []
                 params: List[Any] = []
@@ -1066,7 +1089,7 @@ class DispatchStore:
         now = _utc_iso()
         fix_u = fix_ident.strip().upper()
         with self._lock:
-            conn = self._connect()
+            conn = self._connect_tenant(airline_id)
             try:
                 with conn:
                     rel = conn.execute("SELECT * FROM releases WHERE release_id = ?", (release_id,)).fetchone()
@@ -1222,7 +1245,7 @@ class DispatchStore:
         airline_id: str = "DEFAULT",
     ) -> None:
         with self._lock:
-            conn = self._connect()
+            conn = self._connect_tenant(airline_id)
             try:
                 with conn:
                     conn.execute(
@@ -1242,7 +1265,7 @@ class DispatchStore:
 
     def list_audit_events(self, limit: int = 80, airline_id: Optional[str] = None) -> List[Dict[str, Any]]:
         with self._lock:
-            conn = self._connect()
+            conn = self._connect_tenant(airline_id)
             try:
                 if airline_id:
                     rows = conn.execute(
@@ -1268,6 +1291,297 @@ class DispatchStore:
                     }
                     for r in rows
                 ]
+            finally:
+                conn.close()
+
+    # ---------------- Persistent 5-Level OpsSpecs, Tenant-Isolated AFTN & EFB Packages (v7.0) ----------------
+
+    def save_opsspecs_override(
+        self,
+        *,
+        airline_id: str,
+        level: str,
+        rule_key: str,
+        rules: Dict[str, Any],
+        actor_id: str = "system",
+        reason: str = "",
+    ) -> Dict[str, Any]:
+        aid = (airline_id or "DEFAULT").strip().upper()
+        lvl = (level or "AIRLINE").strip().upper()
+        rk = (rule_key or aid).strip().upper()
+        now = _utc_iso()
+        with self._lock:
+            conn = self._connect_tenant(aid)
+            try:
+                with conn:
+                    row = conn.execute(
+                        "SELECT rules_json, version FROM opsspecs_rules WHERE airline_id = ? AND level = ? AND rule_key = ?",
+                        (aid, lvl, rk),
+                    ).fetchone()
+                    existing = json.loads(row["rules_json"]) if row else {}
+                    next_ver = (int(row["version"]) + 1) if row else 1
+                    merged = {**existing, **rules}
+                    conn.execute(
+                        """
+                        INSERT INTO opsspecs_rules (airline_id, level, rule_key, rules_json, version, updated_by, updated_at_utc)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(airline_id, level, rule_key) DO UPDATE SET
+                            rules_json = excluded.rules_json,
+                            version = excluded.version,
+                            updated_by = excluded.updated_by,
+                            updated_at_utc = excluded.updated_at_utc
+                        """,
+                        (aid, lvl, rk, json.dumps(merged, ensure_ascii=False), next_ver, actor_id, now),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO opsspecs_history (airline_id, version, level, rule_key, rules_json, actor_id, reason, ts_utc)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (aid, next_ver, lvl, rk, json.dumps(rules, ensure_ascii=False), actor_id, reason, now),
+                    )
+            finally:
+                conn.close()
+        return {
+            "airline_id": aid,
+            "version": next_ver,
+            "level": lvl,
+            "key": rk,
+            "rules": merged,
+            "actor_id": actor_id,
+            "reason": reason,
+            "ts_utc": now,
+        }
+
+    def load_opsspecs_rules(self, airline_id: str = "DEFAULT") -> Tuple[Dict[str, Dict[str, Dict[str, Any]]], int]:
+        aid = (airline_id or "DEFAULT").strip().upper()
+        layers: Dict[str, Dict[str, Dict[str, Any]]] = {"AIRLINE": {}, "FLEET": {}, "TAIL": {}, "AIRPORT": {}}
+        max_ver = 1
+        with self._lock:
+            conn = self._connect_tenant(aid)
+            try:
+                rows = conn.execute(
+                    "SELECT level, rule_key, rules_json, version FROM opsspecs_rules WHERE airline_id = ?",
+                    (aid,),
+                ).fetchall()
+                for r in rows:
+                    lvl = str(r["level"]).upper()
+                    if lvl in layers:
+                        layers[lvl][str(r["rule_key"]).upper()] = json.loads(r["rules_json"])
+                    max_ver = max(max_ver, int(r["version"]))
+            finally:
+                conn.close()
+        return layers, max_ver
+
+    def create_aftn_filing(
+        self,
+        *,
+        airline_id: str,
+        flight_no: str,
+        dep_icao: str,
+        dest_icao: str,
+        eobt_utc: str,
+        fpl_text: str,
+        release_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        aid = (airline_id or "DEFAULT").strip().upper()
+        now = _utc_iso()
+        fid = f"FPL-{uuid.uuid4().hex[:10].upper()}"
+        history = [{"ts": now, "event": "FILED", "detail": "FPL transmitted to AFTN/AMHS"}]
+        with self._lock:
+            conn = self._connect_tenant(aid)
+            try:
+                with conn:
+                    conn.execute(
+                        """
+                        INSERT INTO aftn_filings (
+                            filing_id, airline_id, release_id, flight_no, dep_icao, dest_icao,
+                            eobt_utc, state, ctot_utc, fpl_text, history_json, created_at_utc, updated_at_utc
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            fid, aid, release_id, flight_no.upper(), dep_icao.upper(), dest_icao.upper(),
+                            eobt_utc, "FILED", None, fpl_text, json.dumps(history, ensure_ascii=False), now, now,
+                        ),
+                    )
+            finally:
+                conn.close()
+        return {
+            "filing_id": fid,
+            "airline_id": aid,
+            "release_id": release_id,
+            "flight_no": flight_no.upper(),
+            "dep_icao": dep_icao.upper(),
+            "dest_icao": dest_icao.upper(),
+            "eobt_utc": eobt_utc,
+            "state": "FILED",
+            "ctot_utc": None,
+            "fpl_text": fpl_text,
+            "history": history,
+        }
+
+    def apply_aftn_receipt(
+        self,
+        *,
+        airline_id: str,
+        filing_id: str,
+        msg_type: str,
+        detail: str = "",
+        ctot_utc: Optional[str] = None,
+        new_eobt_utc: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        from aeroflow.gateways.bus import VALID_AFTN_TRANSITIONS
+
+        aid = (airline_id or "DEFAULT").strip().upper()
+        mt = (msg_type or "").upper().strip()
+        target_state = "CTOT_ASSIGNED" if mt == "CTOT" else mt
+        now = _utc_iso()
+        with self._lock:
+            conn = self._connect_tenant(aid)
+            try:
+                with conn:
+                    row = conn.execute(
+                        "SELECT * FROM aftn_filings WHERE filing_id = ? AND airline_id = ?",
+                        (filing_id, aid),
+                    ).fetchone()
+                    if not row:
+                        raise KeyError(f"Unknown or unauthorized AFTN filing_id '{filing_id}' for tenant '{aid}'")
+                    cur = str(row["state"])
+                    allowed = VALID_AFTN_TRANSITIONS.get(cur, set())
+                    if target_state not in allowed:
+                        raise ValueError(f"Invalid AFTN transition {cur} -> {target_state} (allowed: {sorted(allowed)})")
+                    history = json.loads(row["history_json"] or "[]")
+                    history.append({"ts": now, "event": mt, "detail": detail or mt, "ctot_utc": ctot_utc})
+                    eff_ctot = ctot_utc if (target_state == "CTOT_ASSIGNED" and ctot_utc) else row["ctot_utc"]
+                    eff_eobt = new_eobt_utc if (target_state == "DLA" and new_eobt_utc) else row["eobt_utc"]
+                    conn.execute(
+                        """
+                        UPDATE aftn_filings
+                        SET state = ?, ctot_utc = ?, eobt_utc = ?, history_json = ?, updated_at_utc = ?
+                        WHERE filing_id = ? AND airline_id = ?
+                        """,
+                        (target_state, eff_ctot, eff_eobt, json.dumps(history, ensure_ascii=False), now, filing_id, aid),
+                    )
+                    recompute_flagged = target_state in ("CTOT_ASSIGNED", "REJ")
+                    if recompute_flagged and row["release_id"]:
+                        conn.execute(
+                            """
+                            INSERT INTO occ_events (
+                                event_id, airline_id, release_id, source_system, event_type,
+                                payload_json, processed_result_json, created_at_utc
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                f"EVT-{uuid.uuid4().hex[:10]}", aid, row["release_id"], "AFTN_AMHS", f"AFTN_{mt}",
+                                json.dumps({"filing_id": filing_id, "ctot_utc": eff_ctot, "detail": detail}),
+                                json.dumps({"recompute_required": True, "occ_alert": True}),
+                                now,
+                            ),
+                        )
+                    return {
+                        "filing_id": filing_id,
+                        "airline_id": aid,
+                        "release_id": row["release_id"],
+                        "flight_no": row["flight_no"],
+                        "dep_icao": row["dep_icao"],
+                        "dest_icao": row["dest_icao"],
+                        "eobt_utc": eff_eobt,
+                        "state": target_state,
+                        "ctot_utc": eff_ctot,
+                        "recompute_required": recompute_flagged,
+                        "history": history,
+                    }
+            finally:
+                conn.close()
+
+    def save_efb_package(
+        self,
+        *,
+        airline_id: str,
+        release_id: str,
+        pkg: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        aid = (airline_id or "DEFAULT").strip().upper()
+        now = _utc_iso()
+        with self._lock:
+            conn = self._connect_tenant(aid)
+            try:
+                with conn:
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO efb_packages (
+                            package_id, airline_id, release_id, flight_no, audit_hash, decision,
+                            block_fuel_kg, measured_fob_kg, status, payload_json, dispatched_by,
+                            pilot_id, created_at_utc, acked_at_utc
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            pkg["package_id"], aid, release_id, pkg["flight_no"], pkg["audit_hash"],
+                            pkg["decision"], pkg.get("block_fuel_kg"), None, pkg["status"],
+                            json.dumps(pkg, ensure_ascii=False), pkg["dispatched_by"], None, now, None,
+                        ),
+                    )
+            finally:
+                conn.close()
+        return pkg
+
+    def record_efb_pilot_ack(
+        self,
+        *,
+        airline_id: str,
+        release_id: str,
+        pilot_id: str,
+        measured_fob_kg: Optional[float],
+        accepted: bool,
+        note: str,
+    ) -> Dict[str, Any]:
+        aid = (airline_id or "DEFAULT").strip().upper()
+        now = _utc_iso()
+        with self._lock:
+            conn = self._connect_tenant(aid)
+            try:
+                with conn:
+                    row = conn.execute(
+                        """
+                        SELECT * FROM efb_packages
+                        WHERE airline_id = ? AND release_id = ?
+                        ORDER BY created_at_utc DESC LIMIT 1
+                        """,
+                        (aid, release_id),
+                    ).fetchone()
+                    block_fuel = float(row["block_fuel_kg"]) if (row and row["block_fuel_kg"] is not None) else None
+                    shortfall_kg = 0.0
+                    fuel_shortfall = False
+                    if block_fuel is not None and measured_fob_kg is not None and float(measured_fob_kg) < block_fuel:
+                        fuel_shortfall = True
+                        shortfall_kg = round(block_fuel - float(measured_fob_kg), 1)
+                    efb_status = (
+                        "FUEL_SHORTFALL_BLOCKED"
+                        if fuel_shortfall
+                        else ("PILOT_ACCEPTED" if accepted else "PILOT_REJECTED")
+                    )
+                    if row:
+                        conn.execute(
+                            """
+                            UPDATE efb_packages
+                            SET measured_fob_kg = ?, status = ?, pilot_id = ?, acked_at_utc = ?
+                            WHERE package_id = ? AND airline_id = ?
+                            """,
+                            (measured_fob_kg, efb_status, pilot_id, now, row["package_id"], aid),
+                        )
+                    return {
+                        "package_id": row["package_id"] if row else None,
+                        "release_id": release_id,
+                        "pilot_id": pilot_id,
+                        "planned_block_fuel_kg": block_fuel,
+                        "measured_fob_kg": float(measured_fob_kg) if measured_fob_kg is not None else None,
+                        "fuel_shortfall": fuel_shortfall,
+                        "shortfall_kg": shortfall_kg,
+                        "block_dispatch": fuel_shortfall or (not accepted),
+                        "efb_status": efb_status,
+                        "accepted": accepted and not fuel_shortfall,
+                        "note": note,
+                    }
             finally:
                 conn.close()
 

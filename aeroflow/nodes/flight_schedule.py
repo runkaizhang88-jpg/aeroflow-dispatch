@@ -69,8 +69,31 @@ class FlightScheduleNode(DispatchNode):
             {"name": "crew_fdp_planned_hr", "label": "机组计划执勤期 FDP (CCAR-121 Part P)", "type": "number", "default": 6.0, "min": 1.0, "max": 24.0, "step": 0.5, "unit": "hr"},
             {"name": "crew_fdp_limit_hr", "label": "机组最大允许执勤期限值", "type": "number", "default": 14.0, "min": 8.0, "max": 20.0, "step": 0.5, "unit": "hr"},
             {"name": "crew_rest_hr", "label": "航前连续休息时长 (≥10h)", "type": "number", "default": 12.0, "min": 0.0, "max": 48.0, "step": 1.0, "unit": "hr"},
-            {"name": "pic_high_alt_qualified", "label": "机长具备高高原机场运行资质 (≥8000ft)", "type": "boolean", "default": True},
-            {"name": "pic_rnp_ar_qualified", "label": "机长具备 RNP AR 特殊批准资质", "type": "boolean", "default": True},
+            {
+                "name": "crew_size",
+                "label": "驾驶舱飞行机组人数 (扩编机组)",
+                "type": "select",
+                "default": 2,
+                "options": [
+                    {"value": 2, "label": "2人制标准机组 (FTL ≤ 9h)"},
+                    {"value": 3, "label": "3人制扩编机组 (FTL ≤ 10h)"},
+                    {"value": 4, "label": "4人制双套机组 (FTL ≤ 13h)"},
+                ],
+            },
+            {
+                "name": "rest_facility_class",
+                "label": "机上机组休息设施等级",
+                "type": "select",
+                "default": "NONE",
+                "options": [
+                    {"value": "NONE", "label": "无独立休息设施"},
+                    {"value": "CLASS_1", "label": "1级独立卧铺 (Class 1 Bunk)"},
+                    {"value": "CLASS_2", "label": "2级平躺座椅 (Class 2 Seat)"},
+                    {"value": "CLASS_3", "label": "3级可调座椅 (Class 3 Seat)"},
+                ],
+            },
+            {"name": "pic_high_alt_qualified", "label": "机长具备高高原机场运行资质 (≥8000ft)", "type": "boolean", "default": False},
+            {"name": "pic_rnp_ar_qualified", "label": "机长具备 RNP AR 特殊批准资质", "type": "boolean", "default": False},
         ]
 
     def execute(
@@ -108,12 +131,39 @@ class FlightScheduleNode(DispatchNode):
         to_altn = airports[to_altn_code] if to_altn_code != "NONE" and to_altn_code in airports else None
         redisp_dest = airports[redisp_code] if redisp_code != "NONE" and redisp_code in airports else None
 
+        raw_user = (context or {}).get("raw_user_params") or {}
+        explicit_crew_keys = (
+            "crew_fdp_planned_hr",
+            "crew_fdp_limit_hr",
+            "crew_rest_hr",
+            "pic_high_alt_qualified",
+            "pic_rnp_ar_qualified",
+            "crew_augmented",
+            "crew_size",
+            "crew_members",
+            "rest_facility_class",
+        )
+        has_explicit_crew = any(raw_user.get(k) is not None for k in explicit_crew_keys)
+        crew_size = int(raw_user.get("crew_size") or params.get("crew_size") or (4 if raw_user.get("crew_augmented") else 2))
+        raw_rest_fac = str(raw_user.get("rest_facility_class") or params.get("rest_facility_class") or "NONE").upper()
+        if raw_rest_fac == "NONE" and crew_size >= 4:
+            rest_fac = "CLASS_1"
+        elif raw_rest_fac == "NONE" and crew_size == 3:
+            rest_fac = "CLASS_2"
+        else:
+            rest_fac = raw_rest_fac
+        fdp_limit_override = float(raw_user["crew_fdp_limit_hr"]) if raw_user.get("crew_fdp_limit_hr") is not None else None
+        fdp_planned_override = float(raw_user["crew_fdp_planned_hr"]) if raw_user.get("crew_fdp_planned_hr") is not None else None
         crew = {
-            "fdp_planned_hr": float(params.get("crew_fdp_planned_hr") if params.get("crew_fdp_planned_hr") is not None else 6.0),
-            "fdp_limit_hr": float(params.get("crew_fdp_limit_hr") if params.get("crew_fdp_limit_hr") is not None else 14.0),
-            "rest_hr": float(params.get("crew_rest_hr") if params.get("crew_rest_hr") is not None else 12.0),
-            "pic_high_alt_qualified": bool(params.get("pic_high_alt_qualified", True)),
-            "pic_rnp_ar_qualified": bool(params.get("pic_rnp_ar_qualified", True)),
+            "explicit": has_explicit_crew,
+            "fdp_planned_hr": fdp_planned_override,
+            "fdp_limit_hr": fdp_limit_override,
+            "rest_hr": float(raw_user.get("crew_rest_hr") if raw_user.get("crew_rest_hr") is not None else params.get("crew_rest_hr", 12.0)),
+            "prior_rest_hr": float(raw_user.get("crew_rest_hr") if raw_user.get("crew_rest_hr") is not None else params.get("crew_rest_hr", 12.0)),
+            "augmented_pilots": crew_size,
+            "rest_facility_class": rest_fac,
+            "pic_high_alt_qualified": bool(raw_user.get("pic_high_alt_qualified", False)),
+            "pic_rnp_ar_qualified": bool(raw_user.get("pic_rnp_ar_qualified", False)),
         }
 
         task = {
@@ -133,6 +183,7 @@ class FlightScheduleNode(DispatchNode):
             "wind_comp_kt": wind_kt,
             "route_factor": route_factor,
             "crew": crew,
+            "crew_members": raw_user.get("crew_members"),
             "airport_dataset_version": apt_meta.get("dataset_version", "LOCAL"),
         }
 

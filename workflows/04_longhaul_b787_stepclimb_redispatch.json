@@ -21,7 +21,9 @@
         "etops_rule_min": "180",
         "isa_dev_c": -2,
         "wind_comp_kt": 35,
-        "route_factor": 1.05
+        "route_factor": 1.05,
+        "crew_augmented": true,
+        "crew_size": 4
       }
     },
     {

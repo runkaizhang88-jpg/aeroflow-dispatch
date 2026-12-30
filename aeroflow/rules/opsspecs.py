@@ -1,16 +1,21 @@
 """
-5-Level Inherited Versioned OpsSpecs Rule Engine (v6.0).
+5-Level Inherited Versioned OpsSpecs Rule Engine with DB Persistence & Full Statutory Floors (v7.0).
 
 Resolution hierarchy (most-specific overrides least-specific, while NEVER relaxing
-statutory Regulatory Floor hard limits):
+statutory Regulatory Floor hard bounds):
   Level 1: REGULATORY_FLOOR  (CCAR-121 / ICAO Annex 6 statutory baselines)
-  Level 2: AIRLINE_OPSSPECS  (Carrier-approved Operations Specifications, e.g. B044, C055, ETOPS)
+  Level 2: AIRLINE_OPSSPECS  (Carrier-approved Operations Specifications, persisted in DB)
   Level 3: FLEET_TYPE        (Aircraft type family: B737-800, A320-214, C919-STD, B787-9)
-  Level 4: TAIL_REG          (Individual airframe registration overrides, e.g. B-2001)
-  Level 5: AIRPORT_RUNWAY    (Special airport / runway-end minima, e.g. ZULS RNP AR)
+  Level 4: TAIL_REG          (Individual airframe registration overrides)
+  Level 5: AIRPORT_RUNWAY    (Special airport / runway-end minima)
 
-Every resolved rule bundle carries a deterministic `ruleset_sha256` and `version`
-that is bound into release archival records so historical replays remain 100% immutable.
+v7.0 Upgrades:
+- Persists overrides & audit history into `DispatchStore` (`opsspecs_rules` / `opsspecs_history`)
+  so rules survive process restarts and stay consistent across multi-replica deployments.
+- Enforces BOTH statutory lower bounds (`final_reserve_min`, `contingency_min_pct`,
+  `lvto_min_rvr_m`, `dest_123_ceiling_ft`, `dest_123_vis_m`) AND upper bounds
+  (`etops_max_approved_min <= 330`).
+- Wired directly into `DAGExecutionEngine` context, `FuelPolicyNode`, and `ReleaseGateNode`.
 """
 
 from __future__ import annotations
@@ -20,10 +25,10 @@ import hashlib
 import json
 import threading
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 
-# Level 1: Statutory Regulatory Floor (cannot be relaxed below safe bounds)
 REGULATORY_FLOOR_DEFAULTS: Dict[str, Any] = {
     "final_reserve_min": 30,
     "contingency_min_pct": 0.05,
@@ -37,17 +42,29 @@ REGULATORY_FLOOR_DEFAULTS: Dict[str, Any] = {
     "cat_ii_iii_authorized": False,
 }
 
-# Numeric fields where OpsSpecs may ONLY be stricter (>= floor) or capped (<= ceiling)
-_LOWER_BOUND_FLOORS = {"final_reserve_min", "contingency_min_pct", "lvto_min_rvr_m"}
+# Statutory lower bounds: OpsSpecs may tighten (>= floor) but NEVER relax below floor
+_LOWER_BOUND_FLOORS: Dict[str, float] = {
+    "final_reserve_min": 30.0,
+    "contingency_min_pct": 0.05,
+    "lvto_min_rvr_m": 400.0,
+    "dest_123_ceiling_ft": 2000.0,
+    "dest_123_vis_m": 5000.0,
+}
+
+# Statutory upper bounds: OpsSpecs may NEVER exceed ICAO/CAAC certified ceiling
+_UPPER_BOUND_CEILINGS: Dict[str, float] = {
+    "etops_max_approved_min": 330.0,
+}
 
 
 class OpsSpecsEngine:
-    """Thread-safe 5-level versioned OpsSpecs rule store & resolver."""
+    """Thread-safe 5-level versioned OpsSpecs rule engine backed by DispatchStore when available."""
 
-    def __init__(self) -> None:
+    def __init__(self, store: Optional[Any] = None) -> None:
         self._lock = threading.RLock()
+        self._store = store
         self._version = 1
-        self._layers: Dict[str, Dict[str, Dict[str, Any]]] = {
+        self._default_layers: Dict[str, Dict[str, Dict[str, Any]]] = {
             "AIRLINE": {},
             "FLEET": {
                 "B787-9": {"etops_max_approved_min": 180, "b044_redispatch_authorized": True, "cat_ii_iii_authorized": True},
@@ -61,7 +78,28 @@ class OpsSpecsEngine:
                 "ZBAA": {"lvto_min_rvr_m": 200, "cat_ii_iii_available": True},
             },
         }
+        self._layers: Dict[str, Dict[str, Dict[str, Any]]] = copy.deepcopy(self._default_layers)
         self._history: List[Dict[str, Any]] = []
+
+    def _get_store(self) -> Optional[Any]:
+        st = self._store
+        if st is None:
+            try:
+                from aeroflow.storage.db import get_default_store
+                st = get_default_store()
+            except Exception:
+                return None
+        if st is None:
+            return None
+        try:
+            if hasattr(st, "is_ready") and not st.is_ready():
+                return None
+            db_p = getattr(st, "db_path", None)
+            if db_p is not None and not Path(db_p).parent.exists():
+                return None
+        except Exception:
+            return None
+        return st
 
     def set_override(
         self,
@@ -71,6 +109,7 @@ class OpsSpecsEngine:
         rules: Dict[str, Any],
         actor_id: str = "system",
         reason: str = "",
+        airline_id: str = "DEFAULT",
     ) -> Dict[str, Any]:
         lvl = (level or "").upper().strip()
         if lvl not in self._layers:
@@ -78,11 +117,28 @@ class OpsSpecsEngine:
         k = (key or "").upper().strip()
         if not k:
             raise ValueError("OpsSpecs override key must not be empty.")
+        aid = (airline_id or "DEFAULT").upper().strip()
+
+        st = self._get_store()
+        if st is not None:
+            evt = st.save_opsspecs_override(
+                airline_id=aid,
+                level=lvl,
+                rule_key=k,
+                rules=dict(rules),
+                actor_id=actor_id,
+                reason=reason,
+            )
+            with self._lock:
+                self._version = max(self._version, int(evt["version"]))
+            return evt
+
         with self._lock:
             self._version += 1
             merged = {**self._layers[lvl].get(k, {}), **rules}
             self._layers[lvl][k] = merged
             evt = {
+                "airline_id": aid,
                 "version": self._version,
                 "ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "actor_id": actor_id,
@@ -103,46 +159,66 @@ class OpsSpecsEngine:
         airport_icao: str = "",
         runway_ident: str = "",
     ) -> Dict[str, Any]:
-        """Resolve effective 5-level OpsSpecs ruleset with statutory floor protection & version hash."""
+        """Resolve effective 5-level OpsSpecs ruleset from persistent DB + defaults with full statutory guardrails."""
+        aid = (airline_id or "DEFAULT").upper().strip()
+        st = self._get_store()
+        persisted_layers: Optional[Dict[str, Dict[str, Dict[str, Any]]]] = None
+        persisted_ver = 1
+        if st is not None:
+            try:
+                persisted_layers, persisted_ver = st.load_opsspecs_rules(aid)
+            except Exception:
+                persisted_layers = None
+
         with self._lock:
             eff = copy.deepcopy(REGULATORY_FLOOR_DEFAULTS)
             applied_layers = ["REGULATORY_FLOOR"]
+
+            def _merged_layer(lvl: str, k: str) -> Dict[str, Any]:
+                base = dict(self._layers[lvl].get(k, {}))
+                if persisted_layers and k in persisted_layers.get(lvl, {}):
+                    base.update(persisted_layers[lvl][k])
+                return base
 
             def _apply(layer_name: str, mapping: Dict[str, Any], label: str) -> None:
                 if not mapping:
                     return
                 for rk, rv in mapping.items():
-                    # Statutory lower-bound floors cannot be relaxed unless CAT II/III explicitly lowers LVTO RVR
                     if rk in _LOWER_BOUND_FLOORS and isinstance(rv, (int, float)):
                         if rk == "lvto_min_rvr_m" and eff.get("cat_ii_iii_authorized"):
                             eff[rk] = max(125, int(rv))
                         else:
-                            eff[rk] = max(REGULATORY_FLOOR_DEFAULTS[rk], rv)
+                            floor = _LOWER_BOUND_FLOORS[rk]
+                            eff[rk] = max(floor, rv) if isinstance(rv, float) else int(max(floor, rv))
+                    elif rk in _UPPER_BOUND_CEILINGS and isinstance(rv, (int, float)):
+                        ceil = _UPPER_BOUND_CEILINGS[rk]
+                        eff[rk] = min(ceil, rv) if isinstance(rv, float) else int(min(ceil, rv))
                     else:
                         eff[rk] = rv
                 applied_layers.append(f"{layer_name}:{label}")
 
-            aid = (airline_id or "DEFAULT").upper()
             ac = (aircraft_code or "").upper()
             reg = (aircraft_reg or "").upper()
             apt = (airport_icao or "").upper()
             rwy_key = f"{apt}/{runway_ident.upper()}" if (apt and runway_ident) else ""
 
-            _apply("AIRLINE", self._layers["AIRLINE"].get(aid, {}), aid)
-            _apply("FLEET", self._layers["FLEET"].get(ac, {}), ac)
+            _apply("AIRLINE", _merged_layer("AIRLINE", aid), aid)
+            _apply("FLEET", _merged_layer("FLEET", ac), ac)
             if reg:
-                _apply("TAIL", self._layers["TAIL"].get(reg, {}), reg)
+                _apply("TAIL", _merged_layer("TAIL", reg), reg)
             if apt:
-                _apply("AIRPORT", self._layers["AIRPORT"].get(apt, {}), apt)
+                _apply("AIRPORT", _merged_layer("AIRPORT", apt), apt)
             if rwy_key:
-                _apply("RUNWAY", self._layers["AIRPORT"].get(rwy_key, {}), rwy_key)
+                _apply("RUNWAY", _merged_layer("AIRPORT", rwy_key), rwy_key)
 
+            eff_ver = max(self._version, persisted_ver)
             digest = hashlib.sha256(
-                json.dumps({"v": self._version, "eff": eff}, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                json.dumps({"v": eff_ver, "eff": eff}, sort_keys=True, separators=(",", ":")).encode("utf-8")
             ).hexdigest()[:16]
             return {
-                "opsspecs_version": self._version,
+                "opsspecs_version": eff_ver,
                 "ruleset_sha256": digest,
+                "persisted": st is not None,
                 "applied_layers": applied_layers,
                 "rules": eff,
             }

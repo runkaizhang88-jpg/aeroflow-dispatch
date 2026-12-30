@@ -585,21 +585,55 @@ class ReleaseGateNode(DispatchNode):
                 "detail": f"无火山灰/台风/空间天气告警 · AIRAC {airac['cycle']} 有效（剩余 {airac.get('days_remaining', 0)} 天）。",
             })
 
-        # 18. CREW-LEG: CCAR-121 Part P Flight Duty Period (FDTL) & Special Airport / RNP AR Qualification
-        crew = task.get("crew") or {}
-        crew_fails: List[str] = []
-        fdp_planned = float(crew.get("fdp_planned_hr", 6.0))
-        fdp_limit = float(crew.get("fdp_limit_hr", 14.0))
-        rest_hr = float(crew.get("rest_hr", 12.0))
+        # 18. CREW-LEG: Wired CCAR-121 Part P FDTL Engine (Per-Crewmember + Fail-Closed Production Guard)
+        from aeroflow.rules.opsspecs import get_default_opsspecs_engine
+        from aeroflow.rules.part_p_fdtl import evaluate_crew_members_part_p, evaluate_part_p_fdtl
+
+        ctx_gate = context or {}
+        airline_id = str(ctx_gate.get("airline_id") or "DEFAULT")
+        opsspecs_bundle = get_default_opsspecs_engine().resolve(
+            airline_id=airline_id,
+            aircraft_code=str(ac.get("code") or "B737-800"),
+            aircraft_reg=str(ac.get("registration") or ""),
+            airport_icao=str(task["dest"]["icao"]),
+        )
+
+        strict_crew = bool(params.get("strict_crew_check")) or (_os.getenv("AEROFLOW_ENV", "").lower() in ("prod", "production"))
+        crew = task.get("crew")
+        crew_members = task.get("crew_members")
+        planned_block_hr = round(float(route.get("eet_min", 120.0)) / 60.0 + 0.35, 2)
         max_apt_elev = max(float(task["dep"].get("elev_ft", 0.0)), float(task["dest"].get("elev_ft", 0.0)))
-        if fdp_planned > fdp_limit:
-            crew_fails.append(f"计划执勤期 FDP {fdp_planned:.1f}h > CCAR-121 Part P 限值 {fdp_limit:.1f}h")
-        if rest_hr < 10.0:
-            crew_fails.append(f"航前连续休息 {rest_hr:.1f}h < 法规最低 10.0h")
-        if max_apt_elev >= 8000.0 and not bool(crew.get("pic_high_alt_qualified", True)):
-            crew_fails.append(f"起降场标高 {round(max_apt_elev)}ft ≥ 8000ft（高高原机场），但机长无高高原运行资质")
-        if str(task.get("pbn_spec", "")).upper() == "RNP_AR" and not bool(crew.get("pic_rnp_ar_qualified", True)):
-            crew_fails.append("航路/进近要求 RNP AR，但机长缺少 RNP AR 特殊批准资质")
+        crew_fails: List[str] = []
+        part_p_report: Optional[Dict[str, Any]] = None
+
+        if isinstance(crew_members, list) and len(crew_members) > 0:
+            part_p_report = evaluate_crew_members_part_p(
+                crew_members=crew_members, planned_block_hr=planned_block_hr
+            )
+            crew_fails.extend(part_p_report["violations"])
+            pic_list = [m for m in crew_members if str(m.get("role", "PIC")).upper() in ("PIC", "CAPTAIN")] or [crew_members[0]]
+            pic_rec = pic_list[0]
+            if max_apt_elev >= 8000.0 and not bool(pic_rec.get("pic_high_alt_qualified", pic_rec.get("high_plateau_qualified", False))):
+                crew_fails.append(f"起降场标高 {round(max_apt_elev)}ft ≥ 8000ft（高高原机场），但机长缺少高高原运行资质")
+            if str(task.get("pbn_spec", "")).upper() == "RNP_AR" and not bool(pic_rec.get("pic_rnp_ar_qualified", False)):
+                crew_fails.append("航路/进近要求 RNP AR，但机长缺少 RNP AR 特殊批准资质")
+        elif isinstance(crew, dict) and len(crew) > 0:
+            is_explicit = crew.get("explicit", True)
+            if not is_explicit and strict_crew:
+                crew_fails.append("生产模式缺失 CMS 机组排班与 Part P 执勤数据（Fail-Closed 强制拒放）")
+            else:
+                part_p_report = evaluate_part_p_fdtl(roster=crew, planned_block_hr=planned_block_hr)
+                crew_fails.extend(part_p_report["violations"])
+                if max_apt_elev >= 8000.0 and not bool(crew.get("pic_high_alt_qualified")):
+                    crew_fails.append(f"起降场标高 {round(max_apt_elev)}ft ≥ 8000ft（高高原机场），但机长无高高原运行资质")
+                if str(task.get("pbn_spec", "")).upper() == "RNP_AR" and not bool(crew.get("pic_rnp_ar_qualified")):
+                    crew_fails.append("航路/进近要求 RNP AR，但机长缺少 RNP AR 特殊批准资质")
+        else:
+            # Missing crew data: Fail-Closed in production OR on High-Plateau / RNP AR flights!
+            if strict_crew:
+                crew_fails.append("生产模式缺失 CMS 机组排班与 Part P 执勤数据（Fail-Closed 强制拒放）")
+            elif max_apt_elev >= 8000.0 or str(task.get("pbn_spec", "")).upper() == "RNP_AR":
+                crew_fails.append("高高原或 RNP AR 特殊运行航段缺失机长资质核验记录（禁止静默放行）")
 
         if crew_fails:
             checks.append({
@@ -607,11 +641,22 @@ class ReleaseGateNode(DispatchNode):
                 "title": "机组执勤期 (FDTL) 或特殊运行资质不合规",
                 "detail": "；".join(crew_fails),
             })
-        else:
+        elif part_p_report is not None:
+            fdp_str = (
+                f"{part_p_report['member_count']}人逐人核验通过"
+                if "member_count" in part_p_report
+                else f"FDP {part_p_report['planned_fdp_hr']:.1f}h / {part_p_report['max_fdp_hr']:.1f}h · 休息 {part_p_report['prior_rest_hr']:.1f}h"
+            )
             checks.append({
                 "code": "CREW-LEG", "clause": "CCAR-121 Part P / FDTL & Qual", "status": "PASS",
                 "title": "机组执勤期 (FDTL) 与资质审定",
-                "detail": f"FDP {fdp_planned:.1f}h / {fdp_limit:.1f}h · 航前休息 {rest_hr:.1f}h · 机长资质满足本航段运行要求。",
+                "detail": f"[Part P Engine] {fdp_str} · 满足本航段运行要求。",
+            })
+        else:
+            checks.append({
+                "code": "CREW-LEG", "clause": "CCAR-121 Part P / FDTL & Qual", "status": "PASS",
+                "title": "机组执勤期 (FDTL) 与资质审定 (开发基线)",
+                "detail": "开发模式常规航段基线放行（生产模式须接入 CMS 机组排班数据）。",
             })
 
         fails = sum(1 for c in checks if c["status"] == "FAIL")
@@ -631,6 +676,10 @@ class ReleaseGateNode(DispatchNode):
             "decision": decision,
             "verdict": verdict,
             "dispatcher_id": str(params.get("dispatcher_id") or "OCC-DSP-0104"),
+            "opsspecs_version": opsspecs_bundle["opsspecs_version"],
+            "opsspecs_ruleset_sha256": opsspecs_bundle["ruleset_sha256"],
+            "opsspecs_applied_layers": opsspecs_bundle["applied_layers"],
+            "part_p_fdtl": part_p_report,
             "pass_count": passes,
             "warn_count": warns,
             "fail_count": fails,

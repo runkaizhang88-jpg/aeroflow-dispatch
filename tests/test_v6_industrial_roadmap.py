@@ -281,6 +281,17 @@ class TestV6IndustrialRoadmap(unittest.TestCase):
                 self.assertEqual(st_sv, 200)
                 rid = json.loads(b_sv)["release"]["release_id"]
 
+                st_sign, _, b_sign = asgi_request(
+                    app, "POST", f"/api/releases/{rid}/signoff",
+                    body={
+                        "role": "DISPATCHER",
+                        "signer_name": "Disp V6",
+                        "license_no": "CAAC-D-600",
+                        "expected_audit_hash": ex["telemetry"]["audit_hash"],
+                    },
+                )
+                self.assertEqual(st_sign, 200, b_sign)
+
                 st_efb, _, b_efb = asgi_request(app, "POST", "/api/occ/efb/dispatch-package", body={"release_id": rid})
                 self.assertEqual(st_efb, 200)
                 self.assertEqual(json.loads(b_efb)["efb_package"]["status"], "SENT_TO_EFB")

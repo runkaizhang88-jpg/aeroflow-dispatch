@@ -175,3 +175,65 @@ def get_registry_versions() -> Dict[str, str]:
     for code in list_aircraft_codes():
         versions[f"aircraft:{code}"] = _file_digest(DATA_DIR / "aircraft" / f"{code}.json")
     return versions
+
+
+_RUNTIME_DO200B_MANIFEST = None
+
+
+def get_runtime_do200b_manifest():
+    """Lazily initialize & return the runtime RTCA DO-200B DataChainManifest for all baseline datasets."""
+    global _RUNTIME_DO200B_MANIFEST
+    if _RUNTIME_DO200B_MANIFEST is None:
+        from aeroflow.integrity.do200b import DataChainManifest
+
+        manifest = DataChainManifest(source_authority="AEROFLOW_RUNTIME_DQR")
+        for ds_id, rel in (
+            ("airports", DATA_DIR / "airports" / "airports.json"),
+            ("navdata", DATA_DIR / "navdata" / "airways.json"),
+            ("mel", DATA_DIR / "mel" / "mel_items.json"),
+        ):
+            if rel.exists():
+                manifest.register_file(ds_id, rel, version=f"{ds_id.upper()}-{_file_digest(rel)[:8]}")
+        for code in list_aircraft_codes():
+            p = DATA_DIR / "aircraft" / f"{code}.json"
+            if p.exists():
+                manifest.register_file(f"aircraft:{code}", p, version=f"{code}-{_file_digest(p)[:8]}")
+        _RUNTIME_DO200B_MANIFEST = manifest
+    return _RUNTIME_DO200B_MANIFEST
+
+
+def verify_runtime_data_chain(*, fail_closed: bool = True) -> Dict[str, Any]:
+    """Re-verify every registered baseline aeronautical dataset against its DO-200B CRC32/SHA-256 manifest."""
+    manifest = get_runtime_do200b_manifest()
+    checks: Dict[str, Any] = {}
+    all_ok = True
+    file_map = {
+        "airports": DATA_DIR / "airports" / "airports.json",
+        "navdata": DATA_DIR / "navdata" / "airways.json",
+        "mel": DATA_DIR / "mel" / "mel_items.json",
+    }
+    for code in list_aircraft_codes():
+        file_map[f"aircraft:{code}"] = DATA_DIR / "aircraft" / f"{code}.json"
+    for ds_id, path in file_map.items():
+        if ds_id in manifest.entries and path.exists():
+            res = manifest.verify(ds_id, path.read_bytes(), fail_closed=fail_closed)
+            checks[ds_id] = res
+            if not res.get("verified"):
+                all_ok = False
+    return {
+        "verified": all_ok,
+        "dataset_count": len(checks),
+        "checks": checks,
+    }
+
+
+def get_data_chain_manifest() -> Dict[str, Any]:
+    """Export verified RTCA DO-200B runtime data chain summary for audit & /api/system/integrity."""
+    manifest = get_runtime_do200b_manifest()
+    verification = verify_runtime_data_chain(fail_closed=False)
+    return {
+        **manifest.export_summary(),
+        "runtime_verified": verification["verified"],
+        "verified_dataset_count": verification["dataset_count"],
+    }
+

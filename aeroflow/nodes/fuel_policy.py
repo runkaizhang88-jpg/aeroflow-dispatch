@@ -69,9 +69,26 @@ class FuelPolicyNode(DispatchNode):
         route = inputs["route_nav"]
         altn = inputs["altn_policy"]
 
+        from aeroflow.rules.opsspecs import get_default_opsspecs_engine
+
+        ctx = context or {}
+        airline_id = str(ctx.get("airline_id") or "DEFAULT")
+        dest_icao = str((task.get("dest") or route.get("dest") or {}).get("icao") or "")
+        opsspecs_bundle = get_default_opsspecs_engine().resolve(
+            airline_id=airline_id,
+            aircraft_code=str(ac.get("code") or "B737-800"),
+            aircraft_reg=str(ac.get("registration") or ""),
+            airport_icao=dest_icao,
+        )
+        ops_rules = opsspecs_bundle["rules"]
+
         rule = str(params.get("contingency_rule", "INTL_5PCT"))
         isolated = rule == "ISOLATED_2HR"
         pct = {"DOMESTIC_FIXED": 0.05, "INTL_5PCT": 0.05, "ERA_3PCT": 0.03, "CONSERVATIVE_10PCT": 0.10, "ISOLATED_2HR": 0.05}.get(rule, 0.05)
+        # Honor carrier/fleet/airport OpsSpecs contingency floor when stricter than default 5%
+        ops_cont_min = float(ops_rules.get("contingency_min_pct", 0.05))
+        if rule != "ERA_3PCT" and ops_cont_min > pct:
+            pct = ops_cont_min
 
         gov_slot = altn.get("governing_altn_slot", "ALTN1")
         gov_icao = altn.get("governing_altn_icao", route["altn"]["icao"])

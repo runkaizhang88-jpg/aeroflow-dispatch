@@ -203,8 +203,9 @@ class DAGExecutionEngine:
             nonlocal total_evaluations
             _check_cancel()
             inst = instances[nid]
-            params = self._resolve_params(inst, node_map[nid].get("params", {}))
-            node_ctx = {**context, **(extra_ctx or {})}
+            raw_user_params = dict(node_map[nid].get("params", {}) or {})
+            params = self._resolve_params(inst, raw_user_params)
+            node_ctx = {**context, **(extra_ctx or {}), "raw_user_params": raw_user_params}
 
             resolved_inputs: Dict[str, Any] = {}
             upstream_sigs: Dict[str, str] = {}
@@ -233,6 +234,7 @@ class DAGExecutionEngine:
                     "code_sha256": self.registry.get_code_hash(inst.NODE_TYPE),
                     "kernel_sha256": code_manifest["kernel_sha256"],
                     "params": params,
+                    "raw_user_params": raw_user_params,
                     "upstream": upstream_sigs,
                     "extras": cache_extras,
                     "coupled_tow": extra_ctx.get("actual_tow_kg") if extra_ctx else None,
@@ -470,7 +472,8 @@ class DAGExecutionEngine:
                         if entry_final is None:
                             continue
                         inst = instances[nid]
-                        params = self._resolve_params(inst, node_map[nid].get("params", {}))
+                        raw_user_params = dict(node_map[nid].get("params", {}) or {})
+                        params = self._resolve_params(inst, raw_user_params)
                         upstream_sigs: Dict[str, str] = {}
                         for port in inst.INPUTS:
                             pname = port["name"]
@@ -485,6 +488,7 @@ class DAGExecutionEngine:
                                 "code_sha256": self.registry.get_code_hash(inst.NODE_TYPE),
                                 "kernel_sha256": code_manifest["kernel_sha256"],
                                 "params": params,
+                                "raw_user_params": raw_user_params,
                                 "upstream": upstream_sigs,
                                 "extras": last_extras.get(nid),
                                 "coupled_tow": None,

@@ -40,6 +40,7 @@ from aeroflow.physics.arinc424 import parse_arinc424_records
 from aeroflow.physics.icao_fpl import generate_icao_fpl
 from aeroflow.security.pki import get_hsm_provider_status, issue_session_token, verify_password
 from aeroflow.storage.db import DispatchStore, SignoffError, set_default_store
+from aeroflow.workers.queue import get_default_worker_queue
 
 logger = logging.getLogger("aeroflow.api")
 
@@ -59,8 +60,6 @@ MANDATORY_RELEASE_NODE_TYPES = {
     "ReleaseGate",
     "OFPBuilder",
 }
-
-_SSE_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="aeroflow-sse")
 
 
 class LoginPayload(BaseModel):
@@ -479,8 +478,9 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
     ) -> StreamingResponse:
         """
         Real-time Server-Sent Events (SSE) streaming DAG execution endpoint.
-        Pushes per-node start/done/error and coupled-solver iteration telemetry live,
-        with client-disconnect cancellation and bounded timeout protection.
+        Submits jobs through the bounded DispatchJobQueue, pushes per-node start/done/error
+        and coupled-solver iteration telemetry live, with client-disconnect cancellation
+        and bounded timeout protection.
         """
         nodes = req.workflow.get("nodes", [])
         edges = req.workflow.get("edges", [])
@@ -489,39 +489,30 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
         if len(edges) > cfg.max_edges_per_request:
             raise HTTPException(status_code=413, detail=f"Workflow exceeds max edge limit ({cfg.max_edges_per_request}).")
 
-        ev_queue: queue.Queue = queue.Queue()
-        cancel_ev = threading.Event()
-        sentinel = object()
+        worker_queue = get_default_worker_queue()
 
-        def on_event(ev: Dict[str, Any]) -> None:
-            if not cancel_ev.is_set():
-                ev_queue.put(ev)
+        def _status_for_error(exc: Exception) -> int:
+            if isinstance(exc, GraphValidationError):
+                return 400
+            if isinstance(exc, KeyError):
+                return 404
+            return 500
 
-        def worker() -> None:
-            try:
-                res = engine.execute(
-                    req.workflow,
-                    force_recompute=req.force_recompute,
-                    reference_utc=req.reference_utc,
-                    force_refresh_external=req.force_refresh_external,
-                    airline_id=principal.airline_id,
-                    on_event=on_event,
-                    cancel_event=cancel_ev,
-                )
-                if not cancel_ev.is_set():
-                    ev_queue.put({"event": "final", "result": res})
-            except ExecutionCancelledError:
-                pass
-            except GraphValidationError as exc:
-                ev_queue.put({"event": "error", "status_code": 400, "detail": str(exc)})
-            except KeyError as exc:
-                ev_queue.put({"event": "error", "status_code": 404, "detail": str(exc)})
-            except Exception as exc:
-                ev_queue.put({"event": "error", "status_code": 500, "detail": str(exc)})
-            finally:
-                ev_queue.put(sentinel)
+        def _run_job(emit_ev, cancel_ev: threading.Event) -> Dict[str, Any]:
+            return engine.execute(
+                req.workflow,
+                force_recompute=req.force_recompute,
+                reference_utc=req.reference_utc,
+                force_refresh_external=req.force_refresh_external,
+                airline_id=principal.airline_id,
+                on_event=emit_ev,
+                cancel_event=cancel_ev,
+            )
 
-        _SSE_EXECUTOR.submit(worker)
+        job_id, ev_queue, cancel_ev, sentinel = worker_queue.submit(
+            _run_job,
+            error_status_resolver=_status_for_error,
+        )
 
         async def event_generator():
             deadline = time.monotonic() + float(cfg.stream_timeout_sec)
@@ -533,7 +524,7 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
                     remain = deadline - time.monotonic()
                     if remain <= 0:
                         cancel_ev.set()
-                        yield f"data: {json.dumps({'event': 'error', 'status_code': 504, 'detail': 'Stream execution timed out.'}, ensure_ascii=False)}\n\n"
+                        yield f"data: {json.dumps({'event': 'error', 'job_id': job_id, 'status_code': 504, 'detail': 'Stream execution timed out.'}, ensure_ascii=False)}\n\n"
                         break
                     try:
                         item = await anyio.to_thread.run_sync(lambda: ev_queue.get(timeout=min(0.25, max(0.05, remain))))
@@ -554,8 +545,18 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
                 "Cache-Control": "no-cache",
                 "Connection": "keep-alive",
                 "X-Accel-Buffering": "no",
+                "X-AeroFlow-Job-Id": job_id,
+                "X-AeroFlow-Worker-Mode": worker_queue.mode,
             },
         )
+
+    @application.get("/api/jobs/{job_id}")
+    def get_job_status(job_id: str, principal: Principal = any_auth) -> Dict[str, Any]:
+        status = get_default_worker_queue().get_job_status(job_id)
+        if not status:
+            raise HTTPException(status_code=404, detail=f"Job not found or evicted: {job_id}")
+        return {"ok": True, "job": status}
+
 
     # ---------------- Persistent OFP Releases, Ed25519 PKI Dual Sign-Off, Overrides & Flight Following ----------------
 
@@ -870,17 +871,34 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
     def occ_events(release_id: Optional[str] = None, limit: int = 60, principal: Principal = any_auth) -> Dict[str, Any]:
         return {"events": store.list_occ_events(release_id=release_id, airline_id=principal.airline_id, limit=min(limit, 200))}
 
-    # ---------------- EFB Bidirectional Sync, AFTN State Machine & OpsSpecs (v6.0) ----------------
+    # ---------------- EFB Bidirectional Sync, AFTN State Machine & OpsSpecs (v7.0 Persistent) ----------------
 
     @application.post("/api/occ/efb/dispatch-package")
     def efb_dispatch_package(payload: Dict[str, Any], principal: Principal = ops_auth) -> Dict[str, Any]:
-        """Generate & dispatch an EFB flight briefing package (OFP + Navlog + LDM + Audit Hash) to cockpit EFB."""
+        """
+        Generate, persist & dispatch an EFB flight briefing package to cockpit EFB.
+        Pre-flight safety gates (v7.0 Fail-Closed):
+        - Rejects NO-GO releases (HTTP 400).
+        - Rejects unsigned DRAFT releases — requires at least Dispatcher sign-off before EFB push.
+        """
         release_id = str(payload.get("release_id") or "").strip()
         if not release_id:
             raise HTTPException(status_code=400, detail="release_id is required")
         rel = store.get_release(release_id, airline_id=principal.airline_id)
         if not rel:
             raise HTTPException(status_code=404, detail=f"Release not found: {release_id}")
+        decision = str(rel.get("decision") or "").upper()
+        if decision not in ("GO", "CAUTION"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Cannot dispatch EFB package for release {release_id}: decision is '{decision}' (must be GO or CAUTION).",
+            )
+        rel_status = str(rel.get("status") or "DRAFT").upper()
+        if rel_status == "DRAFT":
+            raise HTTPException(
+                status_code=400,
+                detail=f"Cannot dispatch EFB package for unsigned DRAFT release {release_id}: Dispatcher sign-off required first.",
+            )
         ofp = rel.get("ofp_release") or {}
         pkg_id = f"EFB-{release_id[-8:].upper()}-V{rel.get('version', 1)}"
         pkg = {
@@ -890,7 +908,8 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
             "dep_icao": rel.get("dep_icao"),
             "dest_icao": rel.get("dest_icao"),
             "audit_hash": rel.get("audit_hash"),
-            "decision": rel.get("decision"),
+            "decision": decision,
+            "release_status": rel_status,
             "block_fuel_kg": ofp.get("block_fuel_kg"),
             "zfw_kg": ofp.get("zfw_kg"),
             "tow_kg": ofp.get("tow_kg"),
@@ -900,20 +919,26 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
             "dispatched_by": principal.user_id,
             "status": "SENT_TO_EFB",
         }
+        store.save_efb_package(airline_id=principal.airline_id, release_id=release_id, pkg=pkg)
         store.log_audit_event(
             event_type="EFB_DISPATCH_PACKAGE",
             actor_id=principal.user_id,
             actor_role=principal.role,
             resource_id=release_id,
             airline_id=principal.airline_id,
-            summary=f"EFB package {pkg_id} dispatched for {rel.get('flight_no')}",
-            metadata={"package_id": pkg_id, "audit_hash": rel.get("audit_hash")},
+            summary=f"EFB package {pkg_id} dispatched for {rel.get('flight_no')} ({rel_status})",
+            metadata={"package_id": pkg_id, "audit_hash": rel.get("audit_hash"), "block_fuel_kg": ofp.get("block_fuel_kg")},
         )
         return {"ok": True, "efb_package": pkg}
 
     @application.post("/api/occ/efb/pilot-ack")
     def efb_pilot_ack(payload: Dict[str, Any], principal: Principal = ops_auth) -> Dict[str, Any]:
-        """Receive cockpit EFB pilot acknowledgement, measured FOB (kg), and optional PIC sign-off linkage."""
+        """
+        Receive cockpit EFB pilot acknowledgement & measured FOB (kg).
+        Hard safety gate (v7.0): if measured_fob_kg < planned block_fuel_kg, flags
+        `fuel_shortfall=True`, `block_dispatch=True`, `efb_status="FUEL_SHORTFALL_BLOCKED"`,
+        and records an immutable `EFB_FUEL_SHORTFALL` audit event.
+        """
         release_id = str(payload.get("release_id") or "").strip()
         if not release_id:
             raise HTTPException(status_code=400, detail="release_id is required")
@@ -921,31 +946,52 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
         if not rel:
             raise HTTPException(status_code=404, detail=f"Release not found: {release_id}")
         measured_fob = payload.get("measured_fob_kg")
+        measured_fob_val = float(measured_fob) if measured_fob is not None else None
+        pilot_id = str(payload.get("pilot_id") or principal.user_id)
+        accepted = bool(payload.get("accepted", True))
         pilot_note = str(payload.get("note") or "EFB PIC acknowledged")
-        ack = {
-            "release_id": release_id,
-            "flight_no": rel.get("flight_no"),
-            "pilot_id": str(payload.get("pilot_id") or principal.user_id),
-            "measured_fob_kg": float(measured_fob) if measured_fob is not None else None,
-            "accepted": bool(payload.get("accepted", True)),
-            "note": pilot_note,
-        }
+
+        ack = store.record_efb_pilot_ack(
+            airline_id=principal.airline_id,
+            release_id=release_id,
+            pilot_id=pilot_id,
+            measured_fob_kg=measured_fob_val,
+            accepted=accepted,
+            note=pilot_note,
+        )
+        # Fallback check against release OFP block_fuel_kg if no EFB package row existed prior to ack
+        ofp_block = (rel.get("ofp_release") or {}).get("block_fuel_kg")
+        if ack.get("planned_block_fuel_kg") is None and ofp_block is not None:
+            ack["planned_block_fuel_kg"] = float(ofp_block)
+            if measured_fob_val is not None and measured_fob_val < float(ofp_block):
+                ack["fuel_shortfall"] = True
+                ack["shortfall_kg"] = round(float(ofp_block) - measured_fob_val, 1)
+                ack["block_dispatch"] = True
+                ack["efb_status"] = "FUEL_SHORTFALL_BLOCKED"
+                ack["accepted"] = False
+        ack["flight_no"] = rel.get("flight_no")
+
+        event_type = "EFB_FUEL_SHORTFALL" if ack.get("fuel_shortfall") else "EFB_PILOT_ACK"
+        summary = (
+            f"EFB FUEL SHORTFALL BLOCKED for {rel.get('flight_no')}: measured {measured_fob_val} kg < planned {ack.get('planned_block_fuel_kg')} kg (shortfall {ack.get('shortfall_kg')} kg)"
+            if ack.get("fuel_shortfall")
+            else f"EFB PIC ACK for {rel.get('flight_no')} (FOB={ack['measured_fob_kg']} kg, status={ack['efb_status']})"
+        )
         store.log_audit_event(
-            event_type="EFB_PILOT_ACK",
+            event_type=event_type,
             actor_id=principal.user_id,
             actor_role=principal.role,
             resource_id=release_id,
             airline_id=principal.airline_id,
-            summary=f"EFB PIC ACK for {rel.get('flight_no')} (FOB={ack['measured_fob_kg']} kg)",
+            summary=summary,
             metadata=ack,
         )
         return {"ok": True, "pilot_ack": ack}
 
     @application.post("/api/occ/aftn/file")
     def occ_aftn_file(payload: Dict[str, Any], principal: Principal = ops_auth) -> Dict[str, Any]:
-        from aeroflow.gateways.bus import get_default_bus
-        bus = get_default_bus()
-        rec = bus.aftn.file_fpl(
+        rec = store.create_aftn_filing(
+            airline_id=principal.airline_id,
             flight_no=str(payload.get("flight_no") or "AFL000"),
             dep_icao=str(payload.get("dep_icao") or "ZBAA"),
             dest_icao=str(payload.get("dest_icao") or "ZSSS"),
@@ -957,18 +1003,19 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
 
     @application.post("/api/occ/aftn/receipt")
     def occ_aftn_receipt(payload: Dict[str, Any], principal: Principal = ops_auth) -> Dict[str, Any]:
-        from aeroflow.gateways.bus import get_default_bus
-        bus = get_default_bus()
         try:
-            rec = bus.aftn.apply_receipt(
-                str(payload.get("filing_id") or ""),
-                str(payload.get("msg_type") or "ACK"),
+            rec = store.apply_aftn_receipt(
+                airline_id=principal.airline_id,
+                filing_id=str(payload.get("filing_id") or ""),
+                msg_type=str(payload.get("msg_type") or "ACK"),
                 detail=str(payload.get("detail") or ""),
                 ctot_utc=payload.get("ctot_utc"),
                 new_eobt_utc=payload.get("new_eobt_utc"),
             )
             return {"ok": True, "filing": rec}
-        except (KeyError, ValueError) as exc:
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @application.get("/api/rules/opsspecs")
@@ -979,8 +1026,8 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
         runway_ident: str = "",
         principal: Principal = any_auth,
     ) -> Dict[str, Any]:
-        from aeroflow.rules.opsspecs import get_default_opsspecs_engine
-        return get_default_opsspecs_engine().resolve(
+        from aeroflow.rules.opsspecs import OpsSpecsEngine
+        return OpsSpecsEngine(store=store).resolve(
             airline_id=principal.airline_id,
             aircraft_code=aircraft_code,
             aircraft_reg=aircraft_reg,
@@ -990,18 +1037,41 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
 
     @application.post("/api/rules/opsspecs/override")
     def set_opsspecs_override(payload: Dict[str, Any], principal: Principal = admin_ops_auth) -> Dict[str, Any]:
-        from aeroflow.rules.opsspecs import get_default_opsspecs_engine
+        from aeroflow.rules.opsspecs import OpsSpecsEngine
         try:
-            evt = get_default_opsspecs_engine().set_override(
+            evt = OpsSpecsEngine(store=store).set_override(
                 level=str(payload.get("level") or "AIRLINE"),
                 key=str(payload.get("key") or principal.airline_id),
                 rules=dict(payload.get("rules") or {}),
                 actor_id=principal.user_id,
                 reason=str(payload.get("reason") or ""),
+                airline_id=principal.airline_id,
             )
+            engine.clear_cache()
             return {"ok": True, "event": evt}
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @application.get("/api/worm/verify")
+    def verify_worm_chain(principal: Principal = admin_ops_auth) -> Dict[str, Any]:
+        """Verify cryptographic cross-release SHA-256 hash chain integrity of the WORM archive."""
+        return {"ok": True, **store.worm.verify_chain()}
+
+    @application.get("/api/system/integrity")
+    def system_integrity(principal: Principal = any_auth) -> Dict[str, Any]:
+        """Expose honest runtime status of worker queue, WORM archive, and DO-200B data chain manifest."""
+        from aeroflow.data_store import get_data_chain_manifest
+        return {
+            "version": __version__,
+            "worker_queue": get_default_worker_queue().stats(),
+            "worm_archive": {
+                "storage_mode": store.worm.storage_mode,
+                "retention_days": store.worm.retention_days,
+                "chain_verification": store.worm.verify_chain(),
+            },
+            "do200b_data_chain": get_data_chain_manifest(),
+        }
+
 
     @application.get("/api/audit/events")
     def audit_events(limit: int = 80, principal: Principal = any_auth) -> Dict[str, Any]:
