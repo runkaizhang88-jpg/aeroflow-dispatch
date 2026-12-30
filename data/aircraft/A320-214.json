@@ -33,7 +33,13 @@
     "taxi_fuel_kg": 180,
     "ref_toda_sl_m": 2350,
     "ref_lda_sl_m": 1680,
-    "climb_grad_2seg_ref_pct": 3.5
+    "climb_grad_2seg_ref_pct": 3.5,
+    "ci_range": [0, 99],
+    "flap_profiles": {
+      "CONF_1F": {"cl_max": 1.92, "dcd": 0.0092, "v2_over_vs": 1.20, "to_len_mult": 1.08, "v_speed_delta_kt": 7.0},
+      "CONF_2":  {"cl_max": 2.20, "dcd": 0.0170, "v2_over_vs": 1.18, "to_len_mult": 1.00, "v_speed_delta_kt": 0.0},
+      "CONF_3":  {"cl_max": 2.50, "dcd": 0.0315, "v2_over_vs": 1.16, "to_len_mult": 0.91, "v_speed_delta_kt": -6.0}
+    }
   },
   "weight_balance": {
     "has_trim_tank": false,
@@ -44,6 +50,7 @@
     "k_constant": 1000.0,
     "c_constant": 50.0,
     "pax_weight_kg": 75.0,
+    "pax_class_weights_kg": {"adult": 75.0, "child": 35.0, "infant": 10.0, "crew": 85.0},
     "stations": {
       "fwd_cabin_arm_m": 10.6,
       "mid_cabin_arm_m": 17.7,
@@ -60,6 +67,28 @@
       { "mac": 21.0, "weight_kg": 77000 },
       { "mac": 37.5, "weight_kg": 77000 },
       { "mac": 40.0, "weight_kg": 64500 },
+      { "mac": 40.0, "weight_kg": 41000 }
+    ],
+    "zfw_envelope": [
+      { "mac": 17.5, "weight_kg": 41000 },
+      { "mac": 17.5, "weight_kg": 56000 },
+      { "mac": 19.5, "weight_kg": 61000 },
+      { "mac": 39.0, "weight_kg": 61000 },
+      { "mac": 39.5, "weight_kg": 41000 }
+    ],
+    "tow_envelope": [
+      { "mac": 17.0, "weight_kg": 41000 },
+      { "mac": 17.0, "weight_kg": 58000 },
+      { "mac": 21.0, "weight_kg": 77000 },
+      { "mac": 37.5, "weight_kg": 77000 },
+      { "mac": 40.0, "weight_kg": 64500 },
+      { "mac": 40.0, "weight_kg": 41000 }
+    ],
+    "lw_envelope": [
+      { "mac": 17.0, "weight_kg": 41000 },
+      { "mac": 17.0, "weight_kg": 58000 },
+      { "mac": 19.5, "weight_kg": 64500 },
+      { "mac": 39.5, "weight_kg": 64500 },
       { "mac": 40.0, "weight_kg": 41000 }
     ]
   }

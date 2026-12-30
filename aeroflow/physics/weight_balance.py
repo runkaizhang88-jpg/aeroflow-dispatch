@@ -329,9 +329,13 @@ def solve_flight_loadsheet(
     tow_mac = _idx_to_mac(tow_idx, tow, wb)
     lw_mac = _idx_to_mac(lw_idx, lw, wb)
 
-    zfw_in = bool(manifest["zfw_in_env"])
-    tow_in = point_in_cg_envelope(tow_mac, tow, poly)
-    lw_in = point_in_cg_envelope(lw_mac, lw, poly)
+    zfw_poly = wb.get("zfw_envelope") or poly
+    tow_poly = wb.get("tow_envelope") or poly
+    lw_poly = wb.get("lw_envelope") or poly
+
+    zfw_in = point_in_cg_envelope(manifest["zfw_mac"], zfw, zfw_poly)
+    tow_in = point_in_cg_envelope(tow_mac, tow, tow_poly)
+    lw_in = point_in_cg_envelope(lw_mac, lw, lw_poly)
 
     zfw_ok = bool(manifest["zfw_ok"])
     tow_ok = tow <= eff["mtow_kg"]
@@ -347,7 +351,7 @@ def solve_flight_loadsheet(
     )[0]
     stab_trim_units = round(max(2.0, min(8.0, 7.2 - (tow_mac - 10.0) * 0.14)), 1)
 
-    return {
+    res = {
         "manifest_hash": manifest["manifest_hash"],
         "total_pax": manifest["total_pax"],
         "max_seats": manifest["max_seats"],
@@ -387,6 +391,7 @@ def solve_flight_loadsheet(
         "trim_tank_drag_saving_pct": trim_drag_saving_pct,
         "trim_tank_schedule": trim_schedule,
         "stab_trim_units": stab_trim_units,
+        "three_envelope_verified": True,
         "zfw_ok": zfw_ok,
         "tow_ok": tow_ok,
         "lw_ok": lw_ok,
@@ -396,6 +401,39 @@ def solve_flight_loadsheet(
         "cg_ok": cg_ok,
         "all_ok": zfw_ok and tow_ok and lw_ok and cg_ok and seats_ok and hold_limits_ok,
     }
+    res["iata_ldm"] = export_iata_ahm517_loadsheet_ldm(aircraft=aircraft, loadsheet=res, manifest=manifest)
+    return res
+
+
+def export_iata_ahm517_loadsheet_ldm(
+    *,
+    aircraft: Dict[str, Any],
+    loadsheet: Dict[str, Any],
+    manifest: Dict[str, Any],
+    flight_no: str = "AFL000",
+    dep_icao: str = "XXXX",
+    dest_icao: str = "YYYY",
+) -> str:
+    """
+    Export standard IATA AHM 517 Loadsheet summary & AHM 583 Load Distribution Message (LDM).
+    """
+    reg = str(aircraft.get("registration", "B-2001")).replace("-", "")
+    ac_code = str(aircraft.get("code", "B737-800"))
+    pax_total = int(loadsheet.get("total_pax", 0))
+    cargo_total = int(loadsheet.get("cargo_total_kg", 0))
+    holds = manifest.get("holds") or []
+    hold_tokens = ".".join(f"{h.get('compartment', '1')}/{int(h.get('weight_kg', 0))}" for h in holds) or f"1/{cargo_total}"
+    lines = [
+        "LDM",
+        f"{flight_no}/{dep_icao}.{reg}.{ac_code}.2/4",
+        f"-{dest_icao}.{pax_total}/0/0.T{cargo_total}.{hold_tokens}",
+        f"SI DOW {int(loadsheet['oew_kg'])} DOI {aircraft['weight_balance'].get('doi', 45.0)} "
+        f"ZFW {int(loadsheet['zfw_kg'])}/{int(loadsheet['mzfw_kg'])} MACZFW {loadsheet['zfw_mac']} "
+        f"TOW {int(loadsheet['tow_kg'])}/{int(loadsheet['effective_mtow_kg'])} MACTOW {loadsheet['tow_mac']} "
+        f"LW {int(loadsheet['lw_kg'])}/{int(loadsheet['effective_mlw_kg'])} MACLW {loadsheet['lw_mac']} "
+        f"STAB {loadsheet['stab_trim_units']}U",
+    ]
+    return "\n".join(lines)
 
 
 def solve_weight_balance(

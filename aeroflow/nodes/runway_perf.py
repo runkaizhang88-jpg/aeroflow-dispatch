@@ -85,6 +85,8 @@ class RunwayPerfNode(DispatchNode):
                 {"value": "ENG_WING", "label": "ENG+WING · 发动机+机翼防冰"},
             ],
         },
+        {"name": "dep_runway_ident", "label": "起飞跑道端 (AUTO=按风向自动匹配)", "type": "text", "default": "AUTO"},
+        {"name": "dest_runway_ident", "label": "着陆跑道端 (AUTO=按风向自动匹配)", "type": "text", "default": "AUTO"},
         {"name": "dep_slope_pct", "label": "起飞跑道坡度 (+上坡/-下坡)", "type": "number", "default": 0.0, "min": -2.0, "max": 2.0, "step": 0.2, "unit": "%"},
         {"name": "clearway_m", "label": "起飞净空道 (CWY)", "type": "number", "default": 0, "min": 0, "max": 600, "step": 50, "unit": "m"},
         {"name": "stopway_m", "label": "起飞停止道 (SWY)", "type": "number", "default": 0, "min": 0, "max": 300, "step": 30, "unit": "m"},
@@ -110,6 +112,9 @@ class RunwayPerfNode(DispatchNode):
         dep_ntm = by_apt.get(task["dep"]["icao"])
         dest_ntm = by_apt.get(task["dest"]["icao"])
 
+        dep_rwy_id = str(params.get("dep_runway_ident") or "AUTO").strip()
+        dest_rwy_id = str(params.get("dest_runway_ident") or "AUTO").strip()
+
         perf = solve_runway_performance(
             aircraft=ac,
             dep_apt=task["dep"],
@@ -118,6 +123,8 @@ class RunwayPerfNode(DispatchNode):
             dest_wx=wx["dest"],
             dep_notam=dep_ntm,
             dest_notam=dest_ntm,
+            dep_runway_ident=None if dep_rwy_id.upper() in ("", "AUTO") else dep_rwy_id,
+            dest_runway_ident=None if dest_rwy_id.upper() in ("", "AUTO") else dest_rwy_id,
             dep_surface=str(params.get("dep_surface", "AUTO")),
             dest_surface=str(params.get("dest_surface", "AUTO")),
             dep_slope_pct=float(params.get("dep_slope_pct") or 0.0),

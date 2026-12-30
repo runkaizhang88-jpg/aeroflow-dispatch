@@ -61,9 +61,9 @@ BADA4_TEM_CATALOG: Dict[str, Dict[str, Any]] = {
         "v_tire_max_kt": 195.0,
         "max_brake_energy_mj": 60.0,
         "flap_aero": {
-            "FLAP_1":  {"cl_max": 1.92, "dcd": 0.0092, "v2_over_vs": 1.20},
-            "FLAP_5":  {"cl_max": 2.18, "dcd": 0.0170, "v2_over_vs": 1.18},
-            "FLAP_15": {"cl_max": 2.50, "dcd": 0.0315, "v2_over_vs": 1.16},
+            "CONF_1F": {"cl_max": 1.92, "dcd": 0.0092, "v2_over_vs": 1.20},
+            "CONF_2":  {"cl_max": 2.20, "dcd": 0.0170, "v2_over_vs": 1.18},
+            "CONF_3":  {"cl_max": 2.50, "dcd": 0.0315, "v2_over_vs": 1.16},
         },
         "acr_rigid": {"A": (205, 410), "B": (235, 470), "C": (270, 535), "D": (305, 600)},
         "acr_flex":  {"A": (195, 380), "B": (220, 435), "C": (255, 505), "D": (300, 590)},
@@ -82,9 +82,9 @@ BADA4_TEM_CATALOG: Dict[str, Dict[str, Any]] = {
         "v_tire_max_kt": 195.0,
         "max_brake_energy_mj": 64.0,
         "flap_aero": {
-            "FLAP_1":  {"cl_max": 1.95, "dcd": 0.0088, "v2_over_vs": 1.20},
-            "FLAP_5":  {"cl_max": 2.22, "dcd": 0.0165, "v2_over_vs": 1.18},
-            "FLAP_15": {"cl_max": 2.52, "dcd": 0.0305, "v2_over_vs": 1.16},
+            "FLAP_1": {"cl_max": 1.95, "dcd": 0.0088, "v2_over_vs": 1.20},
+            "FLAP_2": {"cl_max": 2.22, "dcd": 0.0165, "v2_over_vs": 1.18},
+            "FLAP_3": {"cl_max": 2.52, "dcd": 0.0305, "v2_over_vs": 1.16},
         },
         "acr_rigid": {"A": (215, 430), "B": (245, 490), "C": (280, 560), "D": (320, 630)},
         "acr_flex":  {"A": (205, 395), "B": (230, 450), "C": (265, 525), "D": (315, 615)},
@@ -103,9 +103,9 @@ BADA4_TEM_CATALOG: Dict[str, Dict[str, Any]] = {
         "v_tire_max_kt": 204.0,
         "max_brake_energy_mj": 148.0,
         "flap_aero": {
-            "FLAP_1":  {"cl_max": 1.96, "dcd": 0.0090, "v2_over_vs": 1.20},
-            "FLAP_5":  {"cl_max": 2.26, "dcd": 0.0168, "v2_over_vs": 1.18},
-            "FLAP_15": {"cl_max": 2.58, "dcd": 0.0298, "v2_over_vs": 1.16},
+            "FLAP_5":  {"cl_max": 1.98, "dcd": 0.0092, "v2_over_vs": 1.20},
+            "FLAP_15": {"cl_max": 2.28, "dcd": 0.0170, "v2_over_vs": 1.18},
+            "FLAP_20": {"cl_max": 2.58, "dcd": 0.0295, "v2_over_vs": 1.16},
         },
         "acr_rigid": {"A": (420, 740), "B": (460, 815), "C": (510, 910), "D": (565, 1020)},
         "acr_flex":  {"A": (385, 675), "B": (430, 755), "C": (485, 865), "D": (555, 985)},
@@ -114,112 +114,317 @@ BADA4_TEM_CATALOG: Dict[str, Dict[str, Any]] = {
 }
 
 
+def resolve_flap_aero(aircraft_code: str, flap: str) -> Tuple[str, Dict[str, float]]:
+    """Resolve an aircraft-specific flap setting (with safe tier mapping for cross-airframe aliases)."""
+    bada = BADA4_TEM_CATALOG.get(aircraft_code, BADA4_TEM_CATALOG["B737-800"])
+    fa_map = bada["flap_aero"]
+    key = (flap or "").upper().strip()
+    if key in fa_map:
+        return key, fa_map[key]
+    keys = list(fa_map.keys())
+    # Map low/mid/high generic tiers cleanly if caller passed a legacy generic token
+    if key in ("FLAP_1", "CONF_1F", "LOW"):
+        return keys[0], fa_map[keys[0]]
+    if key in ("FLAP_15", "FLAP_20", "CONF_3", "FLAP_3", "HIGH"):
+        return keys[-1], fa_map[keys[-1]]
+    mid_idx = min(1, len(keys) - 1)
+    return keys[mid_idx], fa_map[keys[mid_idx]]
+
+
 # ---------------------------------------------------------------------------
-# 2. ICAO Annex 15 eTOD Obstacles, Segmented Runway Slopes & Annex 14 PCR
+# 2. Runway-End Composite Key (ICAO, RunwayIdent) Survey DB (v6.0)
 # ---------------------------------------------------------------------------
-# eTOD obstacle fields:
-#   id, dist_from_der_m (meters beyond Departure End of Runway),
-#   lateral_offset_m (+right / -left of extended centerline),
-#   height_above_der_ft (ft above DER elevation), type
-AIRPORT_RUNWAY_SURVEY_DB: Dict[str, Dict[str, Any]] = {
-    "ZBAA": {
-        "pcr": {"value": 920, "pavement": "R", "subgrade": "B", "tire": "W", "eval": "T", "code": "920/R/B/W/T"},
-        "slope_profile": [(0, 35.0), (1200, 35.6), (2400, 36.1), (3800, 35.4)],
-        "etod_obstacles": [
-            {"id": "ZBAA-O1", "dist_from_der_m": 1250, "lateral_offset_m": 45, "height_above_der_ft": 62, "type": "ILS_LOC_MAST"},
-            {"id": "ZBAA-O2", "dist_from_der_m": 3400, "lateral_offset_m": -120, "height_above_der_ft": 185, "type": "TOWER"},
-            {"id": "ZBAA-O3", "dist_from_der_m": 6200, "lateral_offset_m": 210, "height_above_der_ft": 310, "type": "BUILDING"},
-        ],
-    },
-    "ZSPD": {
-        "pcr": {"value": 950, "pavement": "R", "subgrade": "C", "tire": "W", "eval": "T", "code": "950/R/C/W/T"},
-        "slope_profile": [(0, 4.0), (1500, 4.2), (3000, 4.1), (4000, 4.0)],
-        "etod_obstacles": [
-            {"id": "ZSPD-O1", "dist_from_der_m": 1500, "lateral_offset_m": 30, "height_above_der_ft": 48, "type": "ANTENNA"},
-            {"id": "ZSPD-O2", "dist_from_der_m": 4800, "lateral_offset_m": 180, "height_above_der_ft": 165, "type": "CRANE"},
-        ],
-    },
-    "ZGGG": {
-        "pcr": {"value": 900, "pavement": "R", "subgrade": "B", "tire": "W", "eval": "T", "code": "900/R/B/W/T"},
-        "slope_profile": [(0, 15.0), (1300, 15.9), (2600, 16.4), (3800, 15.8)],
-        "etod_obstacles": [
-            {"id": "ZGGG-O1", "dist_from_der_m": 1800, "lateral_offset_m": -65, "height_above_der_ft": 95, "type": "HILLOCK"},
-            {"id": "ZGGG-O2", "dist_from_der_m": 5100, "lateral_offset_m": 140, "height_above_der_ft": 265, "type": "RIDGE"},
-        ],
-    },
-    "ZUUU": {
-        "pcr": {"value": 850, "pavement": "R", "subgrade": "B", "tire": "W", "eval": "T", "code": "850/R/B/W/T"},
-        "slope_profile": [(0, 495.0), (1200, 497.4), (2400, 500.2), (3600, 502.5)],
-        "etod_obstacles": [
-            {"id": "ZUUU-O1", "dist_from_der_m": 2200, "lateral_offset_m": 50, "height_above_der_ft": 145, "type": "URBAN_TOWER"},
-            {"id": "ZUUU-O2", "dist_from_der_m": 5400, "lateral_offset_m": -190, "height_above_der_ft": 340, "type": "TERRAIN_SPUR"},
-        ],
-    },
-    "ZULS": {
-        "pcr": {"value": 640, "pavement": "R", "subgrade": "B", "tire": "W", "eval": "T", "code": "640/R/B/W/T"},
-        "slope_profile": [(0, 3566.0), (1300, 3571.0), (2600, 3574.5), (4000, 3577.2)],
-        "etod_obstacles": [
-            {"id": "ZULS-O1", "dist_from_der_m": 2800, "lateral_offset_m": 110, "height_above_der_ft": 280, "type": "VALLEY_WALL_N"},
-            {"id": "ZULS-O2", "dist_from_der_m": 6500, "lateral_offset_m": -240, "height_above_der_ft": 620, "type": "RIDGE_PASS"},
-            {"id": "ZULS-O3", "dist_from_der_m": 11000, "lateral_offset_m": 320, "height_above_der_ft": 1150, "type": "MOUNTAIN_SPUR"},
-        ],
-    },
-    "ZPPP": {
-        "pcr": {"value": 880, "pavement": "R", "subgrade": "B", "tire": "W", "eval": "T", "code": "880/R/B/W/T"},
-        "slope_profile": [(0, 2101.0), (1500, 2106.5), (3000, 2110.0), (4500, 2113.5)],
-        "etod_obstacles": [
-            {"id": "ZPPP-O1", "dist_from_der_m": 2600, "lateral_offset_m": 80, "height_above_der_ft": 190, "type": "KARST_RIDGE"},
-            {"id": "ZPPP-O2", "dist_from_der_m": 6800, "lateral_offset_m": -210, "height_above_der_ft": 485, "type": "HIGH_TERRAIN"},
-        ],
-    },
-    "KLAX": {
-        "pcr": {"value": 980, "pavement": "R", "subgrade": "B", "tire": "W", "eval": "T", "code": "980/R/B/W/T"},
-        "slope_profile": [(0, 38.0), (1200, 37.2), (2400, 36.4), (3685, 35.0)],
-        "etod_obstacles": [
-            {"id": "KLAX-O1", "dist_from_der_m": 1400, "lateral_offset_m": 40, "height_above_der_ft": 55, "type": "LIGHT_POLE"},
-        ],
-    },
-    "RJAA": {
-        "pcr": {"value": 940, "pavement": "F", "subgrade": "B", "tire": "W", "eval": "T", "code": "940/F/B/W/T"},
-        "slope_profile": [(0, 41.0), (1300, 42.5), (2600, 43.0), (4000, 42.2)],
-        "etod_obstacles": [
-            {"id": "RJAA-O1", "dist_from_der_m": 1900, "lateral_offset_m": -55, "height_above_der_ft": 110, "type": "TREE_LINE"},
-            {"id": "RJAA-O2", "dist_from_der_m": 4600, "lateral_offset_m": 150, "height_above_der_ft": 215, "type": "HILL"},
-        ],
-    },
-    "PANC": {
-        "pcr": {"value": 910, "pavement": "F", "subgrade": "B", "tire": "W", "eval": "T", "code": "910/F/B/W/T"},
-        "slope_profile": [(0, 45.0), (1100, 44.2), (2200, 43.5), (3322, 42.8)],
-        "etod_obstacles": [
-            {"id": "PANC-O1", "dist_from_der_m": 2100, "lateral_offset_m": 75, "height_above_der_ft": 120, "type": "BLUFF"},
-        ],
-    },
+# Each runway end maintains independent TORA/TODA/ASDA/LDA, displaced threshold,
+# true heading, directional longitudinal slope profile, eTOD Area 2a/2b obstacles, and PCR.
+def _mk_rwy_end(
+    icao: str,
+    ident: str,
+    hdg_true: float,
+    tora: int,
+    cwy: int,
+    swy: int,
+    disp_thr: int,
+    pcr: Dict[str, Any],
+    slope_profile: List[Tuple[float, float]],
+    obstacles: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    return {
+        "icao": icao,
+        "runway_ident": ident,
+        "runway_heading_true_deg": float(hdg_true),
+        "tora_m": int(tora),
+        "toda_m": int(tora + max(0, cwy)),
+        "asda_m": int(tora + max(0, swy)),
+        "lda_m": int(max(800, tora - max(0, disp_thr))),
+        "clearway_m": int(max(0, cwy)),
+        "stopway_m": int(max(0, swy)),
+        "displaced_threshold_m": int(max(0, disp_thr)),
+        "pcr": dict(pcr),
+        "slope_profile": list(slope_profile),
+        "etod_obstacles": [dict(o) for o in obstacles],
+    }
+
+
+def _reverse_slope(profile: List[Tuple[float, float]]) -> List[Tuple[float, float]]:
+    if not profile:
+        return []
+    total = profile[-1][0]
+    return [(round(total - d, 1), elev) for d, elev in reversed(profile)]
+
+
+_PCR_ZBAA = {"value": 920, "pavement": "R", "subgrade": "B", "tire": "W", "eval": "T", "code": "920/R/B/W/T"}
+_PCR_ZSSS = {"value": 890, "pavement": "R", "subgrade": "C", "tire": "W", "eval": "T", "code": "890/R/C/W/T"}
+_PCR_ZSPD = {"value": 950, "pavement": "R", "subgrade": "C", "tire": "W", "eval": "T", "code": "950/R/C/W/T"}
+_PCR_ZGGG = {"value": 900, "pavement": "R", "subgrade": "B", "tire": "W", "eval": "T", "code": "900/R/B/W/T"}
+_PCR_ZUUU = {"value": 850, "pavement": "R", "subgrade": "B", "tire": "W", "eval": "T", "code": "850/R/B/W/T"}
+_PCR_ZULS = {"value": 640, "pavement": "R", "subgrade": "B", "tire": "W", "eval": "T", "code": "640/R/B/W/T"}
+_PCR_ZPPP = {"value": 880, "pavement": "R", "subgrade": "B", "tire": "W", "eval": "T", "code": "880/R/B/W/T"}
+_PCR_ZSHC = {"value": 870, "pavement": "R", "subgrade": "B", "tire": "W", "eval": "T", "code": "870/R/B/W/T"}
+_PCR_ZGSZ = {"value": 910, "pavement": "R", "subgrade": "B", "tire": "W", "eval": "T", "code": "910/R/B/W/T"}
+_PCR_ZSNJ = {"value": 860, "pavement": "R", "subgrade": "B", "tire": "W", "eval": "T", "code": "860/R/B/W/T"}
+_PCR_ZSOF = {"value": 820, "pavement": "R", "subgrade": "B", "tire": "W", "eval": "T", "code": "820/R/B/W/T"}
+_PCR_ZUCK = {"value": 880, "pavement": "R", "subgrade": "B", "tire": "W", "eval": "T", "code": "880/R/B/W/T"}
+_PCR_ZWWW = {"value": 840, "pavement": "R", "subgrade": "B", "tire": "W", "eval": "T", "code": "840/R/B/W/T"}
+_PCR_KLAX = {"value": 980, "pavement": "R", "subgrade": "B", "tire": "W", "eval": "T", "code": "980/R/B/W/T"}
+_PCR_KSFO = {"value": 960, "pavement": "F", "subgrade": "B", "tire": "W", "eval": "T", "code": "960/F/B/W/T"}
+_PCR_RJAA = {"value": 940, "pavement": "F", "subgrade": "B", "tire": "W", "eval": "T", "code": "940/F/B/W/T"}
+_PCR_PANC = {"value": 910, "pavement": "F", "subgrade": "B", "tire": "W", "eval": "T", "code": "910/F/B/W/T"}
+_PCR_UHPP = {"value": 780, "pavement": "R", "subgrade": "B", "tire": "W", "eval": "T", "code": "780/R/B/W/T"}
+
+_ZBAA_36R_SLOPE = [(0.0, 35.0), (1200.0, 35.6), (2400.0, 36.4), (3800.0, 37.8)]
+_ZSSS_36L_SLOPE = [(0.0, 3.0), (1100.0, 3.2), (2200.0, 3.1), (3400.0, 3.0)]
+_ZSPD_35R_SLOPE = [(0.0, 4.0), (1500.0, 4.2), (3000.0, 4.1), (4000.0, 4.0)]
+_ZGGG_02R_SLOPE = [(0.0, 15.0), (1300.0, 15.9), (2600.0, 16.4), (3800.0, 15.8)]
+_ZUUU_02R_SLOPE = [(0.0, 495.0), (1200.0, 497.4), (2400.0, 500.2), (3600.0, 502.5)]
+_ZULS_09_SLOPE  = [(0.0, 3566.0), (1300.0, 3571.0), (2600.0, 3574.5), (4000.0, 3577.2)]
+_ZPPP_03_SLOPE  = [(0.0, 2101.0), (1500.0, 2106.5), (3000.0, 2110.0), (4500.0, 2113.5)]
+_ZSHC_07_SLOPE  = [(0.0, 6.0), (1200.0, 6.3), (2400.0, 6.5), (3600.0, 6.2)]
+_ZGSZ_15_SLOPE  = [(0.0, 4.0), (1200.0, 4.1), (2400.0, 4.3), (3800.0, 4.2)]
+_ZSNJ_06_SLOPE  = [(0.0, 14.0), (1200.0, 14.8), (2400.0, 15.5), (3600.0, 16.0)]
+_ZSOF_15_SLOPE  = [(0.0, 62.0), (1100.0, 63.0), (2200.0, 63.5), (3400.0, 64.0)]
+_ZUCK_02L_SLOPE = [(0.0, 405.0), (1200.0, 409.5), (2400.0, 413.0), (3600.0, 416.0)]
+_ZWWW_25_SLOPE  = [(0.0, 648.0), (1200.0, 644.0), (2400.0, 640.0), (3600.0, 636.0)]
+_KLAX_25R_SLOPE = [(0.0, 38.0), (1200.0, 37.2), (2400.0, 36.4), (3685.0, 35.0)]
+_KSFO_28R_SLOPE = [(0.0, 4.0), (1200.0, 3.8), (2400.0, 3.5), (3618.0, 3.2)]
+_RJAA_34L_SLOPE = [(0.0, 41.0), (1300.0, 42.5), (2600.0, 43.0), (4000.0, 42.2)]
+_PANC_33_SLOPE  = [(0.0, 45.0), (1100.0, 44.2), (2200.0, 43.5), (3322.0, 42.8)]
+_UHPP_34R_SLOPE = [(0.0, 39.0), (1100.0, 40.5), (2200.0, 42.0), (3400.0, 43.2)]
+
+RUNWAY_END_SURVEY_DB: Dict[Tuple[str, str], Dict[str, Any]] = {
+    ("ZBAA", "36R"): _mk_rwy_end("ZBAA", "36R", 358.0, 3800, 150, 60, 0, _PCR_ZBAA, _ZBAA_36R_SLOPE, [
+        {"id": "ZBAA-36R-O1", "dist_from_der_m": 1250, "lateral_offset_m": 45, "height_above_der_ft": 62, "type": "ILS_LOC_MAST"},
+        {"id": "ZBAA-36R-O2", "dist_from_der_m": 3400, "lateral_offset_m": -120, "height_above_der_ft": 185, "type": "TOWER"},
+        {"id": "ZBAA-36R-O3", "dist_from_der_m": 6200, "lateral_offset_m": 210, "height_above_der_ft": 310, "type": "BUILDING"},
+    ]),
+    ("ZBAA", "18L"): _mk_rwy_end("ZBAA", "18L", 178.0, 3800, 60, 120, 200, _PCR_ZBAA, _reverse_slope(_ZBAA_36R_SLOPE), [
+        {"id": "ZBAA-18L-O1", "dist_from_der_m": 1600, "lateral_offset_m": -35, "height_above_der_ft": 48, "type": "APPROACH_LIGHT"},
+        {"id": "ZBAA-18L-O2", "dist_from_der_m": 4900, "lateral_offset_m": 110, "height_above_der_ft": 140, "type": "SUBURBAN_MAST"},
+    ]),
+    ("ZSSS", "36L"): _mk_rwy_end("ZSSS", "36L", 356.0, 3400, 60, 60, 0, _PCR_ZSSS, _ZSSS_36L_SLOPE, [
+        {"id": "ZSSS-36L-O1", "dist_from_der_m": 1400, "lateral_offset_m": 40, "height_above_der_ft": 75, "type": "URBAN_BUILDING"},
+        {"id": "ZSSS-36L-O2", "dist_from_der_m": 4200, "lateral_offset_m": -90, "height_above_der_ft": 210, "type": "HIGHRISE"},
+    ]),
+    ("ZSSS", "18R"): _mk_rwy_end("ZSSS", "18R", 176.0, 3400, 60, 60, 150, _PCR_ZSSS, _reverse_slope(_ZSSS_36L_SLOPE), [
+        {"id": "ZSSS-18R-O1", "dist_from_der_m": 1750, "lateral_offset_m": 55, "height_above_der_ft": 68, "type": "ANTENNA"},
+    ]),
+    ("ZSPD", "35R"): _mk_rwy_end("ZSPD", "35R", 347.0, 4000, 150, 60, 0, _PCR_ZSPD, _ZSPD_35R_SLOPE, [
+        {"id": "ZSPD-35R-O1", "dist_from_der_m": 1500, "lateral_offset_m": 30, "height_above_der_ft": 48, "type": "ANTENNA"},
+        {"id": "ZSPD-35R-O2", "dist_from_der_m": 4800, "lateral_offset_m": 180, "height_above_der_ft": 165, "type": "CRANE"},
+    ]),
+    ("ZSPD", "17L"): _mk_rwy_end("ZSPD", "17L", 167.0, 4000, 150, 60, 0, _PCR_ZSPD, _reverse_slope(_ZSPD_35R_SLOPE), [
+        {"id": "ZSPD-17L-O1", "dist_from_der_m": 2100, "lateral_offset_m": -40, "height_above_der_ft": 52, "type": "SEAWALL_MAST"},
+    ]),
+    ("ZGGG", "02R"): _mk_rwy_end("ZGGG", "02R", 19.0, 3800, 120, 60, 0, _PCR_ZGGG, _ZGGG_02R_SLOPE, [
+        {"id": "ZGGG-02R-O1", "dist_from_der_m": 1800, "lateral_offset_m": -65, "height_above_der_ft": 95, "type": "HILLOCK"},
+        {"id": "ZGGG-02R-O2", "dist_from_der_m": 5100, "lateral_offset_m": 140, "height_above_der_ft": 265, "type": "RIDGE"},
+    ]),
+    ("ZGGG", "20L"): _mk_rwy_end("ZGGG", "20L", 199.0, 3800, 60, 90, 0, _PCR_ZGGG, _reverse_slope(_ZGGG_02R_SLOPE), [
+        {"id": "ZGGG-20L-O1", "dist_from_der_m": 2200, "lateral_offset_m": 80, "height_above_der_ft": 105, "type": "INDUSTRIAL_TOWER"},
+    ]),
+    ("ZUUU", "02R"): _mk_rwy_end("ZUUU", "02R", 21.0, 3600, 90, 60, 0, _PCR_ZUUU, _ZUUU_02R_SLOPE, [
+        {"id": "ZUUU-02R-O1", "dist_from_der_m": 2200, "lateral_offset_m": 50, "height_above_der_ft": 145, "type": "URBAN_TOWER"},
+        {"id": "ZUUU-02R-O2", "dist_from_der_m": 5400, "lateral_offset_m": -190, "height_above_der_ft": 340, "type": "TERRAIN_SPUR"},
+    ]),
+    ("ZUUU", "20L"): _mk_rwy_end("ZUUU", "20L", 201.0, 3600, 60, 90, 0, _PCR_ZUUU, _reverse_slope(_ZUUU_02R_SLOPE), [
+        {"id": "ZUUU-20L-O1", "dist_from_der_m": 2400, "lateral_offset_m": -45, "height_above_der_ft": 92, "type": "LIGHT_POLE"},
+    ]),
+    ("ZULS", "09"): _mk_rwy_end("ZULS", "09", 92.0, 4000, 120, 60, 0, _PCR_ZULS, _ZULS_09_SLOPE, [
+        {"id": "ZULS-09-O1", "dist_from_der_m": 2800, "lateral_offset_m": 110, "height_above_der_ft": 280, "type": "VALLEY_WALL_N"},
+        {"id": "ZULS-09-O2", "dist_from_der_m": 6500, "lateral_offset_m": -240, "height_above_der_ft": 620, "type": "RIDGE_PASS"},
+        {"id": "ZULS-09-O3", "dist_from_der_m": 11000, "lateral_offset_m": 320, "height_above_der_ft": 1150, "type": "MOUNTAIN_SPUR"},
+    ]),
+    ("ZULS", "27"): _mk_rwy_end("ZULS", "27", 272.0, 4000, 60, 120, 0, _PCR_ZULS, _reverse_slope(_ZULS_09_SLOPE), [
+        {"id": "ZULS-27-O1", "dist_from_der_m": 3100, "lateral_offset_m": -140, "height_above_der_ft": 390, "type": "WEST_RIDGE"},
+        {"id": "ZULS-27-O2", "dist_from_der_m": 8200, "lateral_offset_m": 260, "height_above_der_ft": 980, "type": "PLATEAU_PEAK"},
+    ]),
+    ("ZPPP", "03"): _mk_rwy_end("ZPPP", "03", 31.0, 4500, 150, 60, 0, _PCR_ZPPP, _ZPPP_03_SLOPE, [
+        {"id": "ZPPP-03-O1", "dist_from_der_m": 2600, "lateral_offset_m": 80, "height_above_der_ft": 190, "type": "KARST_RIDGE"},
+        {"id": "ZPPP-03-O2", "dist_from_der_m": 6800, "lateral_offset_m": -210, "height_above_der_ft": 485, "type": "HIGH_TERRAIN"},
+    ]),
+    ("ZPPP", "21"): _mk_rwy_end("ZPPP", "21", 211.0, 4500, 60, 120, 0, _PCR_ZPPP, _reverse_slope(_ZPPP_03_SLOPE), [
+        {"id": "ZPPP-21-O1", "dist_from_der_m": 3000, "lateral_offset_m": -75, "height_above_der_ft": 160, "type": "HILL"},
+    ]),
+    ("ZSHC", "07"): _mk_rwy_end("ZSHC", "07", 68.0, 3600, 90, 60, 0, _PCR_ZSHC, _ZSHC_07_SLOPE, [
+        {"id": "ZSHC-07-O1", "dist_from_der_m": 1900, "lateral_offset_m": 50, "height_above_der_ft": 72, "type": "DYKE_MAST"},
+    ]),
+    ("ZSHC", "25"): _mk_rwy_end("ZSHC", "25", 248.0, 3600, 60, 60, 0, _PCR_ZSHC, _reverse_slope(_ZSHC_07_SLOPE), [
+        {"id": "ZSHC-25-O1", "dist_from_der_m": 2400, "lateral_offset_m": -65, "height_above_der_ft": 88, "type": "TOWER"},
+    ]),
+    ("ZGSZ", "15"): _mk_rwy_end("ZGSZ", "15", 152.0, 3800, 120, 60, 0, _PCR_ZGSZ, _ZGSZ_15_SLOPE, [
+        {"id": "ZGSZ-15-O1", "dist_from_der_m": 2100, "lateral_offset_m": 40, "height_above_der_ft": 64, "type": "PORT_CRANE"},
+    ]),
+    ("ZGSZ", "33"): _mk_rwy_end("ZGSZ", "33", 332.0, 3800, 60, 60, 0, _PCR_ZGSZ, _reverse_slope(_ZGSZ_15_SLOPE), [
+        {"id": "ZGSZ-33-O1", "dist_from_der_m": 2500, "lateral_offset_m": -85, "height_above_der_ft": 110, "type": "HILL"},
+    ]),
+    ("ZSNJ", "06"): _mk_rwy_end("ZSNJ", "06", 59.0, 3600, 90, 60, 0, _PCR_ZSNJ, _ZSNJ_06_SLOPE, [
+        {"id": "ZSNJ-06-O1", "dist_from_der_m": 2100, "lateral_offset_m": 60, "height_above_der_ft": 84, "type": "MAST"},
+    ]),
+    ("ZSNJ", "24"): _mk_rwy_end("ZSNJ", "24", 239.0, 3600, 60, 60, 0, _PCR_ZSNJ, _reverse_slope(_ZSNJ_06_SLOPE), [
+        {"id": "ZSNJ-24-O1", "dist_from_der_m": 2400, "lateral_offset_m": -55, "height_above_der_ft": 78, "type": "TREE_LINE"},
+    ]),
+    ("ZSOF", "15"): _mk_rwy_end("ZSOF", "15", 150.0, 3400, 60, 60, 0, _PCR_ZSOF, _ZSOF_15_SLOPE, [
+        {"id": "ZSOF-15-O1", "dist_from_der_m": 1850, "lateral_offset_m": 45, "height_above_der_ft": 65, "type": "ANTENNA"},
+    ]),
+    ("ZSOF", "33"): _mk_rwy_end("ZSOF", "33", 330.0, 3400, 60, 60, 0, _PCR_ZSOF, _reverse_slope(_ZSOF_15_SLOPE), [
+        {"id": "ZSOF-33-O1", "dist_from_der_m": 2200, "lateral_offset_m": -40, "height_above_der_ft": 70, "type": "TOWER"},
+    ]),
+    ("ZUCK", "02L"): _mk_rwy_end("ZUCK", "02L", 23.0, 3600, 90, 60, 0, _PCR_ZUCK, _ZUCK_02L_SLOPE, [
+        {"id": "ZUCK-02L-O1", "dist_from_der_m": 2300, "lateral_offset_m": 70, "height_above_der_ft": 180, "type": "KARST_HILL"},
+    ]),
+    ("ZUCK", "20R"): _mk_rwy_end("ZUCK", "20R", 203.0, 3600, 60, 90, 0, _PCR_ZUCK, _reverse_slope(_ZUCK_02L_SLOPE), [
+        {"id": "ZUCK-20R-O1", "dist_from_der_m": 2600, "lateral_offset_m": -90, "height_above_der_ft": 165, "type": "RIDGE"},
+    ]),
+    ("ZWWW", "25"): _mk_rwy_end("ZWWW", "25", 253.0, 3600, 90, 60, 0, _PCR_ZWWW, _ZWWW_25_SLOPE, [
+        {"id": "ZWWW-25-O1", "dist_from_der_m": 2500, "lateral_offset_m": 60, "height_above_der_ft": 120, "type": "TERRAIN"},
+    ]),
+    ("ZWWW", "07"): _mk_rwy_end("ZWWW", "07", 73.0, 3600, 60, 90, 0, _PCR_ZWWW, _reverse_slope(_ZWWW_25_SLOPE), [
+        {"id": "ZWWW-07-O1", "dist_from_der_m": 2800, "lateral_offset_m": -100, "height_above_der_ft": 210, "type": "FOOTHILL"},
+    ]),
+    ("KLAX", "25R"): _mk_rwy_end("KLAX", "25R", 262.0, 3685, 180, 60, 0, _PCR_KLAX, _KLAX_25R_SLOPE, [
+        {"id": "KLAX-25R-O1", "dist_from_der_m": 1400, "lateral_offset_m": 40, "height_above_der_ft": 55, "type": "LIGHT_POLE"},
+    ]),
+    ("KLAX", "07L"): _mk_rwy_end("KLAX", "07L", 82.0, 3685, 60, 90, 290, _PCR_KLAX, _reverse_slope(_KLAX_25R_SLOPE), [
+        {"id": "KLAX-07L-O1", "dist_from_der_m": 1900, "lateral_offset_m": -50, "height_above_der_ft": 125, "type": "URBAN_BUILDING"},
+    ]),
+    ("KSFO", "28R"): _mk_rwy_end("KSFO", "28R", 297.0, 3618, 120, 60, 0, _PCR_KSFO, _KSFO_28R_SLOPE, [
+        {"id": "KSFO-28R-O1", "dist_from_der_m": 2400, "lateral_offset_m": 80, "height_above_der_ft": 115, "type": "SAN_BRUNO_SPUR"},
+    ]),
+    ("KSFO", "10L"): _mk_rwy_end("KSFO", "10L", 117.0, 3618, 150, 60, 0, _PCR_KSFO, _reverse_slope(_KSFO_28R_SLOPE), [
+        {"id": "KSFO-10L-O1", "dist_from_der_m": 1700, "lateral_offset_m": 30, "height_above_der_ft": 42, "type": "BAY_MARKER"},
+    ]),
+    ("RJAA", "34L"): _mk_rwy_end("RJAA", "34L", 329.0, 4000, 120, 60, 0, _PCR_RJAA, _RJAA_34L_SLOPE, [
+        {"id": "RJAA-34L-O1", "dist_from_der_m": 1900, "lateral_offset_m": -55, "height_above_der_ft": 110, "type": "TREE_LINE"},
+        {"id": "RJAA-34L-O2", "dist_from_der_m": 4600, "lateral_offset_m": 150, "height_above_der_ft": 215, "type": "HILL"},
+    ]),
+    ("RJAA", "16R"): _mk_rwy_end("RJAA", "16R", 149.0, 4000, 60, 90, 0, _PCR_RJAA, _reverse_slope(_RJAA_34L_SLOPE), [
+        {"id": "RJAA-16R-O1", "dist_from_der_m": 2200, "lateral_offset_m": 75, "height_above_der_ft": 95, "type": "ANTENNA"},
+    ]),
+    ("PANC", "33"): _mk_rwy_end("PANC", "33", 347.0, 3322, 120, 60, 0, _PCR_PANC, _PANC_33_SLOPE, [
+        {"id": "PANC-33-O1", "dist_from_der_m": 2100, "lateral_offset_m": 75, "height_above_der_ft": 120, "type": "BLUFF"},
+    ]),
+    ("PANC", "15"): _mk_rwy_end("PANC", "15", 167.0, 3322, 60, 60, 0, _PCR_PANC, _reverse_slope(_PANC_33_SLOPE), [
+        {"id": "PANC-15-O1", "dist_from_der_m": 2500, "lateral_offset_m": -60, "height_above_der_ft": 135, "type": "TREE_LINE"},
+    ]),
+    ("UHPP", "34R"): _mk_rwy_end("UHPP", "34R", 336.0, 3400, 60, 60, 0, _PCR_UHPP, _UHPP_34R_SLOPE, [
+        {"id": "UHPP-34R-O1", "dist_from_der_m": 3200, "lateral_offset_m": 120, "height_above_der_ft": 240, "type": "VOLCANO_FOOTHILL"},
+    ]),
+    ("UHPP", "16L"): _mk_rwy_end("UHPP", "16L", 156.0, 3400, 60, 60, 0, _PCR_UHPP, _reverse_slope(_UHPP_34R_SLOPE), [
+        {"id": "UHPP-16L-O1", "dist_from_der_m": 2600, "lateral_offset_m": -80, "height_above_der_ft": 110, "type": "COASTAL_BLUFF"},
+    ]),
 }
 
+# Backward-compatible primary-runway alias view keyed by ICAO
+AIRPORT_RUNWAY_SURVEY_DB: Dict[str, Dict[str, Any]] = {}
+for (_icao, _rwy_id), _rec in RUNWAY_END_SURVEY_DB.items():
+    if _icao not in AIRPORT_RUNWAY_SURVEY_DB:
+        AIRPORT_RUNWAY_SURVEY_DB[_icao] = _rec
 
-def get_airport_runway_survey(icao: str, elev_ft: float = 0.0, rwy_len_m: float = 3200.0) -> Dict[str, Any]:
-    """Retrieve ICAO Annex 15 eTOD obstacles, segmented slope profile & Annex 14 PCR for an airport."""
-    key = (icao or "").upper()
-    if key in AIRPORT_RUNWAY_SURVEY_DB:
-        rec = AIRPORT_RUNWAY_SURVEY_DB[key]
+
+def get_runway_end_survey(
+    icao: str,
+    runway_ident: Optional[str] = None,
+    *,
+    wind_dir_deg: Optional[float] = None,
+    elev_ft: float = 0.0,
+    rwy_len_m: float = 3200.0,
+) -> Dict[str, Any]:
+    """
+    Retrieve runway-end keyed (ICAO, RunwayIdent) ICAO Annex 15 eTOD obstacles,
+    directional longitudinal slope profile, TORA/TODA/ASDA/LDA & Annex 14 PCR.
+
+    v6.0 Fail-Closed Rule:
+    - Never fabricates a `GENERIC_SCREEN` placeholder obstacle for unsurveyed runways.
+    - Unsurveyed runways return `survey_status = "UNSURVEYED_RUNWAY"` so ReleaseGate
+      can enforce strict production blocking.
+    """
+    key_icao = (icao or "").upper().strip()
+    key_rwy = (runway_ident or "").upper().strip()
+    if key_rwy and (key_icao, key_rwy) in RUNWAY_END_SURVEY_DB:
+        rec = RUNWAY_END_SURVEY_DB[(key_icao, key_rwy)]
         return {
-            "icao": key,
-            "source": "AIP_ETOD_SURVEY_DB",
+            **rec,
+            "source": "AIP_ETOD_RUNWAY_END_DB",
+            "survey_status": "SURVEYED",
             "pcr": dict(rec["pcr"]),
             "slope_profile": list(rec["slope_profile"]),
             "etod_obstacles": [dict(o) for o in rec["etod_obstacles"]],
         }
+
+    # If runway_ident omitted/AUTO, match best headwind runway end at this airport
+    if not key_rwy or key_rwy == "AUTO":
+        ends = [rec for (ic, _), rec in RUNWAY_END_SURVEY_DB.items() if ic == key_icao]
+        if ends:
+            if wind_dir_deg is not None:
+                def _hw_score(r: Dict[str, Any]) -> float:
+                    diff = math.radians(float(wind_dir_deg) - float(r["runway_heading_true_deg"]))
+                    return math.cos(diff)
+                chosen = max(ends, key=_hw_score)
+            else:
+                chosen = ends[0]
+            return {
+                **chosen,
+                "source": "AIP_ETOD_RUNWAY_END_DB",
+                "survey_status": "SURVEYED",
+                "pcr": dict(chosen["pcr"]),
+                "slope_profile": list(chosen["slope_profile"]),
+                "etod_obstacles": [dict(o) for o in chosen["etod_obstacles"]],
+            }
+
     elev_m = round(elev_ft * 0.3048, 1)
-    # Conservative default survey for uncatalogued airports (flagged clearly)
     return {
-        "icao": key,
-        "source": "DEFAULT_UNSURVEYED_ESTIMATE",
+        "icao": key_icao,
+        "runway_ident": key_rwy or "UNKN",
+        "runway_heading_true_deg": 0.0,
+        "tora_m": round(rwy_len_m),
+        "toda_m": round(rwy_len_m),
+        "asda_m": round(rwy_len_m),
+        "lda_m": round(rwy_len_m),
+        "clearway_m": 0,
+        "stopway_m": 0,
+        "displaced_threshold_m": 0,
+        "source": "UNSURVEYED_RUNWAY",
+        "survey_status": "UNSURVEYED_RUNWAY",
         "pcr": {"value": 720, "pavement": "R", "subgrade": "B", "tire": "W", "eval": "U", "code": "720/R/B/W/U"},
         "slope_profile": [(0.0, elev_m), (rwy_len_m * 0.5, elev_m), (rwy_len_m, elev_m)],
-        "etod_obstacles": [
-            {"id": f"{key}-STD-1", "dist_from_der_m": 1500, "lateral_offset_m": 0, "height_above_der_ft": 75, "type": "GENERIC_SCREEN"},
-        ],
+        "etod_obstacles": [],
     }
+
+
+def get_airport_runway_survey(
+    icao: str,
+    elev_ft: float = 0.0,
+    rwy_len_m: float = 3200.0,
+    runway_ident: Optional[str] = None,
+    wind_dir_deg: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Backward-compatible entry point delegating to runway-end keyed survey lookup."""
+    return get_runway_end_survey(
+        icao,
+        runway_ident=runway_ident,
+        wind_dir_deg=wind_dir_deg,
+        elev_ft=elev_ft,
+        rwy_len_m=rwy_len_m,
+    )
 
 
 def compute_segmented_slope(slope_profile: List[Tuple[float, float]]) -> Dict[str, Any]:
@@ -319,13 +524,102 @@ def evaluate_acr_pcr_compatibility(
 
 
 # ---------------------------------------------------------------------------
-# 3. OEM SCAP Interface & BADA 4.x Physics Takeoff / OEI Net Flight Path
+# 3. PerformanceEngineAdapter ABC (OpenTEMAdapter vs SCAPSubprocessAdapter)
 # ---------------------------------------------------------------------------
+import abc
+import os
+import subprocess
+from pathlib import Path
+
+
+class PerformanceEngineAdapter(abc.ABC):
+    """
+    Abstract performance engine interface separating uncertified open aerodynamic
+    models (`NON_CERTIFIED_TEM`) from isolated OEM IATA SCAP binary adapters
+    (`CERTIFIED_OEM_SCAP`).
+    """
+
+    TIER: str = "NON_CERTIFIED_TEM"
+    CERTIFIED: bool = False
+
+    @abc.abstractmethod
+    def compute_takeoff_limits(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        """Compute takeoff performance limits for a given aircraft/runway/atmosphere state."""
+
+
+class OpenTEMAdapter(PerformanceEngineAdapter):
+    """Open-source Total Energy Model polar adapter (honestly marked NON_CERTIFIED_TEM)."""
+
+    TIER = "NON_CERTIFIED_TEM"
+    CERTIFIED = False
+
+    def compute_takeoff_limits(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        climb_mtow, obs_mtow, nfp = solve_bada4_etod_obstacle_rtow(
+            aircraft_code=str(request["aircraft_code"]),
+            oew_kg=float(request["oew_kg"]),
+            struct_mtow_kg=float(request["struct_mtow_kg"]),
+            flap=str(request["flap"]),
+            press_alt_ft=float(request["press_alt_ft"]),
+            oat_c=float(request["oat_c"]),
+            headwind_kt=float(request.get("headwind_kt", 0.0)),
+            tailwind_kt=float(request.get("tailwind_kt", 0.0)),
+            obstacles=list(request.get("obstacles", [])),
+            packs_on=bool(request.get("packs_on", True)),
+            anti_ice=str(request.get("anti_ice", "OFF")),
+        )
+        return {
+            "tier": self.TIER,
+            "certified": self.CERTIFIED,
+            "climb_2seg_mtow_kg": climb_mtow,
+            "obstacle_mtow_kg": obs_mtow,
+            "nfp": nfp,
+        }
+
+
+class SCAPSubprocessAdapter(PerformanceEngineAdapter):
+    """
+    Sandboxed subprocess adapter for real IATA SCAP (Standard Computerized Airplane
+    Performance) compiled Fortran/C shared-library wrappers (`SCAP_TO / SCAP_LD / SCAP_INFLT`).
+    Executes the operator-supplied SCAP binary in an isolated subprocess with a strict timeout
+    and JSON stdin/stdout contract. Raises RuntimeError if no certified executable is configured.
+    """
+
+    TIER = "CERTIFIED_OEM_SCAP"
+    CERTIFIED = True
+
+    def __init__(self, executable_path: Optional[str] = None, timeout_sec: float = 5.0) -> None:
+        self.executable_path = executable_path or os.getenv("AEROFLOW_SCAP_BINARY", "")
+        self.timeout_sec = float(timeout_sec)
+
+    def is_available(self) -> bool:
+        return bool(self.executable_path and Path(self.executable_path).is_file())
+
+    def compute_takeoff_limits(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        if not self.is_available():
+            raise RuntimeError(
+                "SCAPSubprocessAdapter requires a real IATA SCAP wrapper binary configured via AEROFLOW_SCAP_BINARY."
+            )
+        proc = subprocess.run(
+            [self.executable_path, "--mode", "SCAP_TO"],
+            input=json.dumps(request).encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=self.timeout_sec,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"SCAP subprocess exited {proc.returncode}: {proc.stderr.decode('utf-8', 'replace')[:240]}")
+        out = json.loads(proc.stdout.decode("utf-8"))
+        out.setdefault("tier", self.TIER)
+        out.setdefault("certified", True)
+        return out
+
+
 def load_oem_scap_package(scap_payload: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """
-    Validate and register an OEM SCAP (Standard Computerized Airplane Performance) tabular module.
-    When an operator attaches a certified OEM SCAP JSON/module payload, performance switches from
-    BADA4_TEM to CERTIFIED_OEM_SCAP with cryptographic dataset provenance.
+    Validate a tabular OEM SCAP override package (e.g. pre-exported Boeing OPT / Airbus FlySmart
+    runway tables) with SHA-256 dataset provenance. For live binary IATA SCAP execution, use
+    `SCAPSubprocessAdapter`.
     """
     if not scap_payload or not isinstance(scap_payload, dict):
         return None
@@ -335,6 +629,7 @@ def load_oem_scap_package(scap_payload: Optional[Dict[str, Any]]) -> Optional[Di
     digest = hashlib.sha256(json.dumps(scap_payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
     return {
         "provider": "OEM_SCAP",
+        "tier": "CERTIFIED_OEM_SCAP",
         "certified": True,
         "vendor": str(scap_payload["vendor"]),
         "aircraft_code": str(scap_payload["aircraft_code"]),
@@ -377,7 +672,7 @@ def compute_bada4_oei_gradients(
     and CCAR-121.189 Net Gradient (Gross - 0.8% for 2-engine, -0.9% 3-eng, -1.0% 4-eng).
     """
     bada = BADA4_TEM_CATALOG.get(aircraft_code, BADA4_TEM_CATALOG["B737-800"])
-    fa = bada["flap_aero"].get(flap, bada["flap_aero"]["FLAP_5"])
+    _, fa = resolve_flap_aero(aircraft_code, flap)
 
     rho, sigma, d_isa = _isa_density_ratio(press_alt_ft, oat_c)
     weight_n = max(10000.0, mass_kg * 9.80665)

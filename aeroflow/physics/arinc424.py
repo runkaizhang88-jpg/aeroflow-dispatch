@@ -373,3 +373,131 @@ def parse_arinc424_records(raw_text: str, airac_cycle: str = "2613") -> Dict[str
         "approaches": approaches,
         "procedure_geometries": procedure_geometries,
     }
+
+
+def parse_arinc424_full_132(raw_text: str, airac_cycle: str = "2613") -> Dict[str, Any]:
+    """
+    Full 132-byte ARINC 424-20+ fixed-width parser extending `parse_arinc424_records` with:
+    - `DB`: NDB Navaids
+    - `PG`: Airport Runways (ident, length_ft, bearing, lat/lon)
+    - `PC`: Terminal Waypoints
+    - `UC` / `UR`: Controlled & Restrictive Airspace boundaries
+    - `AS`: Grid MORA
+    - Continuation records (col 39 > '1') attached to parent record
+    Computes an RTCA DO-200B IEEE CRC32 checksum over the raw dataset bytes.
+    """
+    import zlib
+
+    base = parse_arinc424_records(raw_text, airac_cycle=airac_cycle)
+    ndbs: Dict[str, Dict[str, Any]] = {}
+    runways: Dict[str, List[Dict[str, Any]]] = {}
+    terminal_waypoints: Dict[str, Dict[str, Any]] = {}
+    airspaces: List[Dict[str, Any]] = []
+    grid_mora: List[Dict[str, Any]] = []
+    continuations = 0
+
+    for line in raw_text.splitlines():
+        if len(line) < 20 or line.startswith("#") or not line.startswith("S"):
+            continue
+        sec = line[4:5].upper()
+        subsec = line[5:6].upper() if len(line) > 5 else " "
+        if sec == "P" and len(line) > 12:
+            subsec = line[12:13].upper()
+        cont_char = line[38:39] if len(line) > 38 else "0"
+        if (sec == "E" or (sec == "P" and subsec in ("D", "E", "F"))) and cont_char.isdigit() and int(cont_char) >= 2:
+            continuations += 1
+            continue
+
+        if sec == "D" and subsec == "B" and len(line) >= 51:
+            ident = line[13:17].strip()
+            lat, lon = parse_arinc_latlon(line[32:41], line[41:51])
+            if ident and lat is not None and lon is not None:
+                ndbs[ident] = {"ident": ident, "lat": round(lat, 5), "lon": round(lon, 5), "type": "NDB"}
+        elif sec == "P" and subsec == "G" and len(line) >= 51:
+            icao = line[6:10].strip()
+            rwy_id = line[13:18].strip().replace("RW", "")
+            rwy_len_ft = int(line[22:27].strip() or "10000") if line[22:27].strip().isdigit() else 10000
+            lat, lon = parse_arinc_latlon(line[32:41], line[41:51])
+            if icao and rwy_id:
+                runways.setdefault(icao, []).append({
+                    "icao": icao, "runway_ident": rwy_id,
+                    "length_m": round(rwy_len_ft * 0.3048),
+                    "lat": round(lat, 5) if lat is not None else None,
+                    "lon": round(lon, 5) if lon is not None else None,
+                })
+        elif sec == "P" and subsec == "C" and len(line) >= 51:
+            ident = line[13:18].strip()
+            lat, lon = parse_arinc_latlon(line[32:41], line[41:51])
+            if ident and lat is not None and lon is not None:
+                terminal_waypoints[ident] = {"ident": ident, "lat": round(lat, 5), "lon": round(lon, 5), "type": "TERMINAL_FIX"}
+        elif sec == "U" and subsec in ("C", "R") and len(line) >= 25:
+            icao_region = line[6:8].strip()
+            desig = line[9:19].strip()
+            airspaces.append({"kind": "CONTROLLED" if subsec == "C" else "RESTRICTIVE", "region": icao_region, "designator": desig})
+        elif sec == "A" and subsec == "S" and len(line) >= 20:
+            grid_mora.append({"raw_sector": line[6:20].strip()})
+
+    crc32_hex = f"{zlib.crc32(raw_text.encode('utf-8')) & 0xFFFFFFFF:08X}"
+    base["ndbs"] = ndbs
+    base["runways"] = runways
+    base["terminal_waypoints"] = terminal_waypoints
+    base["airspaces"] = airspaces
+    base["grid_mora"] = grid_mora
+    base["_meta"]["continuation_records"] = continuations
+    base["_meta"]["do200b_crc32"] = crc32_hex
+    base["_meta"]["record_types"] = ["EA", "D", "DB", "ER", "PG", "PC", "PD", "PE", "PF", "UC", "UR", "AS"]
+    return base
+
+
+class AIRACDualCycleManager:
+    """
+    Zero-downtime AIRAC `ACTIVE` / `STAGED` dual-cycle manager with RTCA DO-200B CRC32
+    verification and atomic UTC 00:01 effective-date cutover.
+    """
+
+    def __init__(self) -> None:
+        self._active: Optional[Dict[str, Any]] = None
+        self._staged: Optional[Dict[str, Any]] = None
+
+    def stage_cycle(
+        self,
+        *,
+        cycle_id: str,
+        effective_utc: str,
+        dataset: Dict[str, Any],
+        expected_crc32: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        import json as _json
+        import zlib
+
+        canonical = _json.dumps(dataset, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        actual_crc = f"{zlib.crc32(canonical) & 0xFFFFFFFF:08X}"
+        if expected_crc32 and actual_crc.upper() != expected_crc32.upper():
+            raise ValueError(f"DO-200B CRC32 mismatch on staged AIRAC {cycle_id}: expected {expected_crc32}, got {actual_crc}")
+        slot = {
+            "cycle_id": cycle_id,
+            "effective_utc": effective_utc,
+            "crc32": actual_crc,
+            "status": "STAGED",
+            "dataset": dataset,
+        }
+        self._staged = slot
+        if self._active is None:
+            self._active = {**slot, "status": "ACTIVE"}
+            self._staged = None
+        return {"cycle_id": cycle_id, "crc32": actual_crc, "status": "ACTIVE" if self._staged is None else "STAGED"}
+
+    def cutover_if_effective(self, now_utc: str) -> Dict[str, Any]:
+        """Atomically promote STAGED cycle to ACTIVE when now_utc >= staged.effective_utc (e.g. 00:01Z)."""
+        if self._staged and str(now_utc) >= str(self._staged["effective_utc"]):
+            self._active = {**self._staged, "status": "ACTIVE"}
+            self._staged = None
+            return {"cutover": True, "active_cycle": self._active["cycle_id"], "crc32": self._active["crc32"]}
+        return {
+            "cutover": False,
+            "active_cycle": self._active["cycle_id"] if self._active else None,
+            "staged_cycle": self._staged["cycle_id"] if self._staged else None,
+        }
+
+    def get_active(self) -> Optional[Dict[str, Any]]:
+        return self._active

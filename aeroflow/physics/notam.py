@@ -365,3 +365,70 @@ def parse_single_notam(
         "text": up,
         "e_text": e_text,
     }
+
+
+_DOW_MAP = {"MON": 0, "TUE": 1, "WED": 2, "THU": 3, "FRI": 4, "SAT": 5, "SUN": 6}
+
+
+def parse_icao_item_d_schedule(
+    item_d: str,
+    reference_utc: datetime,
+    *,
+    is_holiday: bool = False,
+) -> Dict[str, Any]:
+    """
+    Deterministic ICAO NOTAM Item D composite time-window parser (v6.0):
+    Supports `DAILY`, `MON-FRI`, `MON WED FRI`, `HHMM-HHMM`, `SR-SS`, `SS-SR`, `EXC HOL`, `PERM/EST`.
+    Returns `active_at_reference` (bool) and `deterministic` (bool) so valid off-window NOTAMs
+    do not cause unnecessary `NTM-AMB` manual override burdens.
+    """
+    s = (item_d or "").upper().strip()
+    if not s or s in ("PERM", "H24", "DAILY 0000-2359"):
+        return {"active_at_reference": True, "deterministic": True, "parsed_rule": s or "H24"}
+
+    if is_holiday and ("EXC HOL" in s or "EXCEPT HOL" in s):
+        return {"active_at_reference": False, "deterministic": True, "parsed_rule": "EXC_HOL"}
+
+    # Check day-of-week filters (MON-FRI or explicit MON WED FRI)
+    allowed_days: Optional[set] = None
+    range_m = re.search(r"\b(MON|TUE|WED|THU|FRI|SAT|SUN)-(MON|TUE|WED|THU|FRI|SAT|SUN)\b", s)
+    if range_m:
+        d0, d1 = _DOW_MAP[range_m.group(1)], _DOW_MAP[range_m.group(2)]
+        if d0 <= d1:
+            allowed_days = set(range(d0, d1 + 1))
+        else:
+            allowed_days = set(range(d0, 7)) | set(range(0, d1 + 1))
+    else:
+        found_days = re.findall(r"\b(MON|TUE|WED|THU|FRI|SAT|SUN)\b", s)
+        if found_days:
+            allowed_days = {_DOW_MAP[d] for d in found_days}
+
+    if allowed_days is not None and reference_utc.weekday() not in allowed_days:
+        return {"active_at_reference": False, "deterministic": True, "parsed_rule": f"DOW_EXCLUDED:{sorted(allowed_days)}"}
+
+    ref_hhmm = reference_utc.hour * 100 + reference_utc.minute
+
+    # Solar windows (conservative UTC daylight approximation 0600-1800Z when lat/lon omitted)
+    if "SR-SS" in s:
+        return {"active_at_reference": 600 <= ref_hhmm <= 1800, "deterministic": True, "parsed_rule": "SR-SS"}
+    if "SS-SR" in s:
+        return {"active_at_reference": (ref_hhmm >= 1800 or ref_hhmm <= 600), "deterministic": True, "parsed_rule": "SS-SR"}
+
+    # Explicit HHMM-HHMM windows (may have multiple windows separated by space/comma)
+    wins = re.findall(r"\b(\d{4})-(\d{4})\b", s)
+    if wins:
+        for w0_s, w1_s in wins:
+            w0, w1 = int(w0_s), int(w1_s)
+            if w0 <= w1:
+                if w0 <= ref_hhmm <= w1:
+                    return {"active_at_reference": True, "deterministic": True, "parsed_rule": f"WINDOW:{w0_s}-{w1_s}"}
+            else:
+                if ref_hhmm >= w0 or ref_hhmm <= w1:
+                    return {"active_at_reference": True, "deterministic": True, "parsed_rule": f"OVERNIGHT:{w0_s}-{w1_s}"}
+        return {"active_at_reference": False, "deterministic": True, "parsed_rule": f"OUTSIDE_WINDOWS:{wins}"}
+
+    if allowed_days is not None:
+        return {"active_at_reference": True, "deterministic": True, "parsed_rule": f"DOW_MATCHED:{sorted(allowed_days)}"}
+
+    # Unrecognized free-text Item D -> fail-closed (assume active, flag non-deterministic)
+    return {"active_at_reference": True, "deterministic": False, "parsed_rule": "AMBIGUOUS_ITEM_D"}

@@ -28,17 +28,145 @@ def compute_cost_index_cruise(
     cruise_fl: int,
     opt_fl: int,
 ) -> Tuple[float, float]:
-    """Map Cost Index (0..100) and FL deviation to cruise Mach and base fuel burn multiplier."""
-    ci = max(0, min(100, int(cost_index)))
-    frac = ci / 100.0
+    """Map aircraft-specific Cost Index (perf.ci_range) and FL deviation to cruise Mach and fuel burn multiplier."""
+    ci_bounds = perf.get("ci_range") or [0, 100]
+    ci_lo = int(ci_bounds[0]) if len(ci_bounds) >= 2 else 0
+    ci_hi = max(ci_lo + 1, int(ci_bounds[1]) if len(ci_bounds) >= 2 else 100)
+    ci = max(ci_lo, min(ci_hi, int(cost_index)))
+    frac = (ci - ci_lo) / float(ci_hi - ci_lo)
     mach_lrc = float(perf["mach_lrc"])
     mach_hs = float(perf["mach_high_speed"])
     mach = round(mach_lrc + (mach_hs - mach_lrc) * frac, 3)
 
-    ci_burn_mult = 1.0 + 0.048 * (frac ** 1.35)
+    ci_burn_mult = 1.0 + 0.095 * (frac ** 1.35)
     fl_diff_kft = abs(cruise_fl - opt_fl) / 10.0
     fl_penalty = float(perf["fl_burn_penalty_per_1000ft"]) * fl_diff_kft
     return mach, round(ci_burn_mult * (1.0 + fl_penalty), 4)
+
+
+def compute_1_3g_buffet_ceiling(
+    aircraft: Dict[str, Any],
+    mass_kg: float,
+    mach: float,
+) -> Dict[str, Any]:
+    """
+    Compute aerodynamic 1.3g buffet-onset ceiling (MAX FL) and optimum cruise altitude (OPT FL)
+    from W / (0.7 * p(h) * M^2 * S) <= CL_buffet_max / 1.3.
+    """
+    import math
+    from aeroflow.physics.performance_models import BADA4_TEM_CATALOG
+
+    ac_code = str(aircraft.get("code", "B737-800"))
+    bada = BADA4_TEM_CATALOG.get(ac_code, BADA4_TEM_CATALOG["B737-800"])
+    wing_s = float(bada["wing_area_m2"])
+    max_cert_fl = int(aircraft["effective"].get("max_cruise_fl", aircraft["limits"]["max_cruise_fl"]))
+    w_n = max(10000.0, float(mass_kg) * 9.80665)
+    m_val = max(0.65, min(0.88, float(mach)))
+    # Transonic buffet CL_max drops gently with Mach above M0.78
+    cl_buffet_1g = max(0.42, 0.78 - max(0.0, m_val - 0.76) * 1.45)
+    cl_limit_13g = cl_buffet_1g / 1.3
+
+    max_fl_buffet = 250
+    for fl in range(250, max_cert_fl + 1, 10):
+        h_m = fl * 100.0 * 0.3048
+        if h_m <= 11000.0:
+            t_k = 288.15 - 0.0065 * h_m
+            p_pa = 101325.0 * ((t_k / 288.15) ** 5.25588)
+        else:
+            p_pa = 22632.06 * math.exp(-9.80665 * (h_m - 11000.0) / (287.058 * 216.65))
+        cl_req = w_n / max(1.0, 0.7 * p_pa * (m_val ** 2) * wing_s)
+        if cl_req <= cl_limit_13g:
+            max_fl_buffet = fl
+        else:
+            break
+    opt_fl_dynamic = max(250, min(max_fl_buffet - 20, max_cert_fl - 20))
+    return {
+        "max_fl_buffet": max_fl_buffet,
+        "opt_fl_dynamic": opt_fl_dynamic,
+        "cl_limit_13g": round(cl_limit_13g, 3),
+        "buffet_margin_g": 1.3,
+    }
+
+
+def integrate_climb_descent_profile(
+    *,
+    aircraft: Dict[str, Any],
+    start_mass_kg: float,
+    cruise_fl: int,
+    dep_elev_ft: float = 0.0,
+    dest_elev_ft: float = 0.0,
+    isa_dev_c: float = 0.0,
+    climb_wind_kt: float = 0.0,
+    descent_wind_kt: float = 0.0,
+    step_ft: int = 2000,
+) -> Dict[str, Any]:
+    """
+    2,000-ft altitude-step numerical integration for Climb (DEP -> TOC) and
+    Descent (TOD -> DEST) accounting for instantaneous mass, ISA deviation,
+    and vertical wind profile.
+    """
+    perf = aircraft["performance"]
+    ref_mass = float(perf["ref_cruise_mass_kg"])
+    base_burn_hr = float(perf["cruise_fuel_burn_kg_hr"])
+    top_ft = max(float(cruise_fl) * 100.0, dep_elev_ft + 2000.0)
+
+    # Climb integration in 2,000 ft slabs
+    mass = float(start_mass_kg)
+    h = max(0.0, float(dep_elev_ft))
+    climb_fuel = 0.0
+    climb_time_min = 0.0
+    climb_dist_nm = 0.0
+    isa_roc_pen = max(0.72, 1.0 - max(0.0, isa_dev_c) * 0.008)
+
+    while h < top_ft - 1.0:
+        dh = min(float(step_ft), top_ft - h)
+        h_mid = h + 0.5 * dh
+        alt_frac = min(1.0, h_mid / 41000.0)
+        mass_ratio = max(0.75, min(1.30, mass / max(ref_mass, 1.0)))
+        # Rate of climb decreases with altitude & weight
+        roc_fpm = max(450.0, (2850.0 * (1.0 - 0.72 * alt_frac) / (mass_ratio ** 0.85)) * isa_roc_pen)
+        dt_min = dh / roc_fpm
+        # Climb TAS increases from ~260 kt IAS low to ~430 kt TAS near TOC
+        tas_kt = 265.0 + 175.0 * alt_frac
+        gs_kt = max(180.0, tas_kt + climb_wind_kt * (0.4 + 0.6 * alt_frac))
+        # Climb fuel flow ~1.65x cruise low, tapering to ~1.25x near TOC
+        ff_hr = base_burn_hr * (1.68 - 0.42 * alt_frac) * (mass_ratio ** 0.55)
+        df = ff_hr * (dt_min / 60.0)
+        climb_fuel += df
+        climb_time_min += dt_min
+        climb_dist_nm += gs_kt * (dt_min / 60.0)
+        mass = max(ref_mass * 0.6, mass - df)
+        h += dh
+
+    # Descent integration in 2,000 ft slabs (idle/ECON descent ~1800-2200 fpm)
+    h = top_ft
+    dest_h = max(0.0, float(dest_elev_ft))
+    desc_fuel = 0.0
+    desc_time_min = 0.0
+    desc_dist_nm = 0.0
+    while h > dest_h + 1.0:
+        dh = min(float(step_ft), h - dest_h)
+        h_mid = h - 0.5 * dh
+        alt_frac = min(1.0, h_mid / 41000.0)
+        rod_fpm = 1650.0 + 650.0 * alt_frac
+        dt_min = dh / rod_fpm
+        tas_kt = 240.0 + 185.0 * alt_frac
+        gs_kt = max(160.0, tas_kt + descent_wind_kt * (0.4 + 0.6 * alt_frac))
+        ff_hr = base_burn_hr * (0.34 - 0.08 * alt_frac)
+        desc_fuel += ff_hr * (dt_min / 60.0)
+        desc_time_min += dt_min
+        desc_dist_nm += gs_kt * (dt_min / 60.0)
+        h -= dh
+
+    return {
+        "step_ft": step_ft,
+        "climb_fuel_kg": round(climb_fuel),
+        "climb_time_min": round(climb_time_min, 1),
+        "climb_dist_nm": round(climb_dist_nm, 1),
+        "descent_fuel_kg": round(desc_fuel),
+        "descent_time_min": round(desc_time_min, 1),
+        "descent_dist_nm": round(desc_dist_nm, 1),
+    }
 
 
 def optimize_step_climb(
@@ -125,30 +253,40 @@ def optimize_redispatch_decision_point(
     std_trip_kg: float,
     altn2_fuel_kg: float,
     final_reserve_kg: float,
+    dest1_wx_ok: bool = True,
+    dest1_wind_comp_kt: Optional[float] = None,
+    dest1_altn_dist_nm: float = 160.0,
 ) -> Dict[str, Any]:
     """
     CCAR-121.631 / OpSpec B044 Dynamic Redispatch Decision Point (DP) Optimizer.
 
     Sweeps every eligible enroute waypoint along the flight track (typically 45%..88% of total route)
-    as candidate Decision Points (DP). For each candidate DP:
-      - Computes leg fuel DEP -> DP (`trip_to_dp`) and DP -> DEST_2 (`trip_dp_to_dest2`)
-      - Computes diversion leg fuel DP -> DEST_1 (`trip_dp_to_dest1`) + DEST_1 alternate (`altn1_fuel`)
-      - Under B044 / CCAR-121.631, required minimum takeoff fuel must satisfy BOTH:
-        (A) Original Dispatch to DEST_1:
-            Trip(DEP->DP) + Trip(DP->DEST_1) + Cont(DEP->DP->DEST_1) + Altn_1 + FinRes
-        (B) Redispatch at DP to DEST_2:
-            Trip(DEP->DP) + Trip(DP->DEST_2) + Cont(DP->DEST_2) + Altn_2 + FinRes
-      - Finds the exact optimal DP waypoint minimizing max(A, B) while maximizing contingency savings
-        versus standard full-route contingency (`std_trip_kg * contingency_pct`).
+    as candidate Decision Points (DP). Auto-invalidates redispatch if DEST_1 weather/NOTAM/runway
+    fails legal minima (`dest1_wx_ok=False`).
     """
     navlog = route.get("navlog") or []
     total_dist_nm = max(1.0, float(route.get("route_dist_nm", 1.0)))
     base_burn_hr = float(aircraft["performance"]["cruise_fuel_burn_kg_hr"])
-    gs_kt = max(320.0, float(route.get("cruise_gs_kt", route.get("avg_gs_kt", 450.0))))
+    tas_kt = max(360.0, float(route.get("cruise_tas_kt", route.get("cruise_gs_kt", 460.0))))
+    avg_wind_kt = float(dest1_wind_comp_kt) if dest1_wind_comp_kt is not None else float(route.get("avg_wind_comp_kt", 0.0))
+    gs_dest1_kt = max(290.0, tas_kt + avg_wind_kt * 0.85)
     cont_rate = max(0.05, float(contingency_pct))
 
     # Standard non-redispatch baseline takeoff fuel
     std_total_req = std_trip_kg + std_trip_kg * cont_rate + altn2_fuel_kg + final_reserve_kg
+
+    if not dest1_wx_ok:
+        return {
+            "optimized": False,
+            "reason": "B044 Redispatch invalidated: initial destination (DEST_1) weather/NOTAM/runway below legal minima; reverted to standard dispatch",
+            "optimal_dp_fix": None,
+            "optimal_dp_frac": 1.0,
+            "dp_dist_from_dep_nm": 0.0,
+            "effective_contingency_frac": 1.0,
+            "required_takeoff_fuel_kg": round(std_total_req),
+            "fuel_saved_kg": 0,
+            "candidates_evaluated": 0,
+        }
 
     if not dest1_apt or "lat" not in dest1_apt or "lon" not in dest1_apt or not dest1_apt.get("icao"):
         return {
@@ -188,19 +326,21 @@ def optimize_redispatch_decision_point(
 
         trip_to_dp = std_trip_kg * frac
         trip_dp_to_dest2 = std_trip_kg * (1.0 - frac)
-        # B044 contingency applies ONLY to remaining segment DP -> DEST_2 (subject to 5-min floor)
         cont_dp_dest2 = max(350.0, trip_dp_to_dest2 * cont_rate)
         req_to_dest2 = trip_to_dp + trip_dp_to_dest2 + cont_dp_dest2 + altn2_fuel_kg + final_reserve_kg
 
-        # Exact diversion fuel from candidate DP to legal intermediate Redispatch Destination (DEST_1)
+        # Wind-adjusted diversion leg DP -> DEST_1 using waypoint local wind if available
+        wp_wind = float(wp.get("wind_comp_kt", avg_wind_kt))
+        gs_div = max(290.0, tas_kt + wp_wind * 0.70)
         d_dp_dest1_nm = haversine_nm(
             float(wp["lat"]), float(wp["lon"]),
             float(dest1_apt["lat"]), float(dest1_apt["lon"]),
-        ) * 1.04
+        ) * 1.03
 
-        trip_dp_dest1 = (d_dp_dest1_nm / gs_kt) * base_burn_hr + 240.0
+        trip_dp_dest1 = (d_dp_dest1_nm / gs_div) * base_burn_hr + 240.0
         cont_to_dest1 = max(350.0, (trip_to_dp + trip_dp_dest1) * min(cont_rate, 0.05))
-        altn1_fuel = max(900.0, altn2_fuel_kg * 0.72)
+        # Real DEST_1 alternate fuel from dest1_altn_dist_nm + approach burn (instead of static 0.72 * altn2)
+        altn1_fuel = max(900.0, (dest1_altn_dist_nm / max(300.0, gs_dest1_kt * 0.82)) * base_burn_hr + 380.0)
         req_to_dest1 = trip_to_dp + trip_dp_dest1 + cont_to_dest1 + altn1_fuel + final_reserve_kg
 
         governing_req = max(req_to_dest2, req_to_dest1)

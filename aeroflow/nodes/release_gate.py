@@ -499,11 +499,22 @@ class ReleaseGateNode(DispatchNode):
                 "detail": f"ZFW {wb['zfw_mac']}% / TOW {wb['tow_mac']}% / MID {mid_mac}% / LW {wb['lw_mac']}% 越界。",
             })
 
-        # 16. RWY-PERF: Fail-Closed eTOD Obstacle Clearance, GRF RWYCC 0, and DEP+DEST ACR/PCR Pavement
+        # 16. RWY-PERF: Fail-Closed Runway-End Survey, eTOD Obstacle Clearance, GRF RWYCC 0 & ACR/PCR
+        import os as _os
+        strict_rwy_survey = bool(params.get("strict_runway_survey")) or (_os.getenv("AEROFLOW_ENV", "").lower() in ("prod", "production"))
+        dep_unsurveyed = rwy_perf.get("dep_survey_status") == "UNSURVEYED_RUNWAY"
+        dest_unsurveyed = rwy_perf.get("dest_survey_status") == "UNSURVEYED_RUNWAY"
         acr_pcr = rwy_perf.get("acr_pcr") or {}
         dest_acr_pcr = rwy_perf.get("dest_acr_pcr") or {}
         nfp_info = rwy_perf.get("oei_net_flight_path") or {}
-        if rwy_perf.get("rwycc_prohibited"):
+        if strict_rwy_survey and (dep_unsurveyed or dest_unsurveyed):
+            bad_rwy = f"{task['dep']['icao']}/{rwy_perf.get('dep_runway_ident')}" if dep_unsurveyed else f"{task['dest']['icao']}/{rwy_perf.get('dest_runway_ident')}"
+            checks.append({
+                "code": "RWY-PERF", "clause": "ICAO Annex 15 eTOD / CCAR-121.189", "status": "FAIL",
+                "title": f"未编目跑道端 {bad_rwy} 生产模式强制阻断 (UNSURVEYED_RUNWAY)",
+                "detail": f"跑道端 {bad_rwy} 缺少实测 eTOD 障碍物与纵坡剖面，禁止使用虚构占位障碍物放行，强制 NO-GO。",
+            })
+        elif rwy_perf.get("rwycc_prohibited"):
             checks.append({
                 "code": "RWY-PERF", "clause": "ICAO GRF / CCAR-121.189", "status": "FAIL",
                 "title": "GRF RWYCC 0 湿冰跑道禁止起降",
@@ -535,12 +546,14 @@ class ReleaseGateNode(DispatchNode):
         else:
             flx_txt = f"FLX {rwy_perf['flex_temp_c']}°C" if rwy_perf.get("flex_temp_c") is not None else "TOGA"
             pcr_txt = f" · ACR {acr_pcr.get('aircraft_acr', '-')}/PCR {acr_pcr.get('runway_pcr', '-')}" if acr_pcr else ""
+            rwy_lbl = f"{rwy_perf.get('dep_runway_ident', '-')}/{rwy_perf.get('dest_runway_ident', '-')}"
+            v1_win = f" [V1 {rwy_perf.get('v1_min_kt', '-')}-{rwy_perf.get('v1_max_kt', '-')}]" if rwy_perf.get("v1_min_kt") is not None else ""
             checks.append({
-                "code": "RWY-PERF", "clause": "ICAO GRF / eTOD / ACR-PCR", "status": "PASS",
+                "code": "RWY-PERF", "clause": "CCAR-25.109 / GRF / eTOD / ACR-PCR", "status": "WARN" if (dep_unsurveyed or dest_unsurveyed) else "PASS",
                 "title": "起降性能、eTOD 越障与道面承载",
                 "detail": (
-                    f"[{rwy_perf.get('perf_model_source', 'OPEN_TEM_POLAR')}] RWYCC {rwy_perf['dep_rwycc']}/{rwy_perf['dest_rwycc']} · "
-                    f"{rwy_perf['selected_flap']} ({flx_txt}) · V {rwy_perf['v1_kt']}/{rwy_perf['vr_kt']}/{rwy_perf['v2_kt']}kt{pcr_txt}。"
+                    f"[{rwy_perf.get('perf_engine_tier', 'NON_CERTIFIED_TEM')}] RWY {rwy_lbl} · RWYCC {rwy_perf['dep_rwycc']}/{rwy_perf['dest_rwycc']} · "
+                    f"{rwy_perf['selected_flap']} ({flx_txt}) · V {rwy_perf['v1_kt']}/{rwy_perf['vr_kt']}/{rwy_perf['v2_kt']}kt{v1_win}{pcr_txt}。"
                 ),
             })
 

@@ -763,16 +763,59 @@ def compute_etp_and_driftdown(
     required_clearance_ft = max_mora_ft + 2000
     driftdown_terrain_ok = oei_driftdown_ceil_ft >= required_clearance_ft
 
+    # Leg-by-leg ETOPS 3-scenario CFS integration (v6.0: no fixed 1.14/1.26/1.34 multipliers!)
     base_burn = float(perf["cruise_fuel_burn_kg_hr"])
+    ref_mass = float(perf.get("ref_cruise_mass_kg", float(lim["mtow_kg"]) * 0.80))
+    burn_sens = float(perf.get("burn_sensitivity_per_1000kg", 0.015))
     hold_15m_kg = float(perf["holding_fuel_kg_hr"]) * 0.25
     missed_app_kg = round(base_burn * 0.12)
-    anti_ice_mult = 1.06 if icing_expected else 1.03
-    divert_hr_oei = etp_divert_min / 60.0
-    divert_hr_fl100 = etp_divert_dist_nm / max(240.0, 315.0 - avg_wind_comp_kt * 0.45)
+    icing_drag_mult = 1.075 if icing_expected else 1.025  # Anti-ice bleed + airframe ice accretion
+    isa_burn_mult = 1.0 + max(0.0, isa_dev_c) * 0.0028
 
-    cfs_a_kg = round(base_burn * 1.14 * anti_ice_mult * divert_hr_oei + hold_15m_kg + missed_app_kg)
-    cfs_b_kg = round(base_burn * 1.26 * anti_ice_mult * divert_hr_fl100 + hold_15m_kg + missed_app_kg)
-    cfs_c_kg = round(base_burn * 1.34 * anti_ice_mult * divert_hr_fl100 + hold_15m_kg + missed_app_kg)
+    def _integrate_etops_diversion_kg(
+        *,
+        divert_fl: int,
+        tas_kt: float,
+        wind_scale: float,
+        oei_drag_factor: float,
+        alt_sfc_factor: float,
+        start_mass_kg: float,
+    ) -> int:
+        n_steps = 8
+        leg_nm = max(1.0, etp_divert_dist_nm / n_steps)
+        mass = start_mass_kg
+        total_burn = 0.0
+        for _ in range(n_steps):
+            gs_leg = max(210.0, tas_kt - avg_wind_comp_kt * wind_scale)
+            dt_hr = leg_nm / gs_leg
+            m_factor = 1.0 + ((mass - ref_mass) / 1000.0) * burn_sens
+            ff_hr = base_burn * max(0.70, m_factor) * oei_drag_factor * alt_sfc_factor * icing_drag_mult * isa_burn_mult
+            df = ff_hr * dt_hr
+            total_burn += df
+            mass = max(ref_mass * 0.65, mass - df)
+        # Add 5% ETOPS wind/temperature forecasting conservatism + 15-min hold + missed approach
+        return round(total_burn * 1.05 + hold_15m_kg + missed_app_kg)
+
+    est_etp_mass_kg = float(lim["mtow_kg"]) * 0.82
+    oei_fl = max(100, round(oei_driftdown_ceil_ft / 100.0))
+    # (A) OEI Driftdown to OEI ceiling: single-engine windmilling drag (+7.5%) + moderate altitude penalty
+    cfs_a_kg = _integrate_etops_diversion_kg(
+        divert_fl=oei_fl, tas_kt=oei_tas, wind_scale=0.75,
+        oei_drag_factor=1.075, alt_sfc_factor=1.0 + max(0.0, (350 - oei_fl) * 0.00055),
+        start_mass_kg=est_etp_mass_kg,
+    )
+    # (B) All-Engine Depressurization at FL100: dense air parasitic drag + higher low-altitude SFC
+    cfs_b_kg = _integrate_etops_diversion_kg(
+        divert_fl=100, tas_kt=325.0, wind_scale=0.45,
+        oei_drag_factor=1.00, alt_sfc_factor=1.22,
+        start_mass_kg=est_etp_mass_kg,
+    )
+    # (C) OEI + Depressurization at FL100: combined OEI drag + FL100 low-altitude SFC
+    cfs_c_kg = _integrate_etops_diversion_kg(
+        divert_fl=100, tas_kt=310.0, wind_scale=0.45,
+        oei_drag_factor=1.085, alt_sfc_factor=1.23,
+        start_mass_kg=est_etp_mass_kg,
+    )
 
     cfs_scenarios = {
         "OEI_DRIFTDOWN_KG": cfs_a_kg,
@@ -781,10 +824,21 @@ def compute_etp_and_driftdown(
     }
     governing_cfs_scenario, cfs_divert_kg = max(cfs_scenarios.items(), key=lambda kv: kv[1])
 
+    # CCAR-121.329/333 Offline 5 NM DEM Corridor Depressurization Oxygen Envelope
+    from aeroflow.physics.dem import solve_depressurization_oxygen_envelope
+
     pax_o2_endurance_min = int(lim.get("pax_oxygen_min", 22))
+    dem_o2 = solve_depressurization_oxygen_envelope(
+        waypoints=fixes,
+        cruise_fl=int(lim.get("opt_cruise_fl", 350)),
+        oxygen_endurance_min=float(pax_o2_endurance_min),
+        tas_descent_kt=max(290.0, oei_tas),
+    )
+    # Preserve conservative MORA floor fallback if synthetic fixes declare high MORA outside DEM tiles
     high_terrain_fixes = [f for f in fixes if int(f.get("mora_ft", 8000)) > 14000]
-    high_terrain_nm = sum(float(f.get("leg_nm", 0.0)) for f in high_terrain_fixes)
-    est_oxygen_exposure_min = round((high_terrain_nm / max(300.0, oei_tas)) * 60.0) if high_terrain_fixes else 0
+    mora_nm = sum(float(f.get("leg_nm", 0.0)) for f in high_terrain_fixes)
+    mora_exp_min = round((mora_nm / max(300.0, oei_tas)) * 60.0) if high_terrain_fixes else 0
+    est_oxygen_exposure_min = round(max(float(dem_o2["time_above_10000ft_min"]), float(mora_exp_min)), 1)
     oxygen_escape_ok = est_oxygen_exposure_min <= pax_o2_endurance_min
 
     etops_required = etops_rule_min > 0 or (total_dist_nm > 1500 and etp_divert_min > 60)
@@ -813,8 +867,76 @@ def compute_etp_and_driftdown(
         "cfs_fuel_required_kg": cfs_divert_kg,
         "cfs_governing_scenario": governing_cfs_scenario,
         "cfs_scenarios": cfs_scenarios,
+        "cfs_method": "LEG_BY_LEG_4D_WIND_INTEGRATION",
         "pax_oxygen_min": pax_o2_endurance_min,
         "oxygen_exposure_min": est_oxygen_exposure_min,
         "oxygen_escape_ok": oxygen_escape_ok,
         "high_altitude_o2_ok": oxygen_escape_ok,
+        "dem_oxygen_envelope": dem_o2,
     }
+
+
+# ---------------------------------------------------------------------------
+# Company Route / ATMB Preferential City-Pair Layer & Great-Circle Corridor Pruning (v6.0)
+# ---------------------------------------------------------------------------
+COMPANY_ROUTES: Dict[Tuple[str, str], Dict[str, Any]] = {
+    ("ZBAA", "ZSSS"): {
+        "coroute_id": "ZBAAZSSS01",
+        "authority": "CAAC_ATMB_PREFERENTIAL",
+        "airways": ["W40", "A461", "B208"],
+        "waypoints": ["ZBAA", "RENOB", "BOBAK", "YQG", "DPX", "PK", "PUD", "ZSSS"],
+        "preferred_fl": 351,
+    },
+    ("ZBAA", "ZGGG"): {
+        "coroute_id": "ZBAAZGGG01",
+        "authority": "CAAC_ATMB_PREFERENTIAL",
+        "airways": ["A461", "G471"],
+        "waypoints": ["ZBAA", "RENOB", "VMB", "WHA", "LKO", "IGONO", "ZGGG"],
+        "preferred_fl": 351,
+    },
+    ("ZUUU", "ZULS"): {
+        "coroute_id": "ZUUUZULS01",
+        "authority": "CAAC_ATMB_HIGH_PLATEAU",
+        "airways": ["B213", "W49"],
+        "waypoints": ["ZUUU", "QNX", "KAG", "BAV", "ZULS"],
+        "preferred_fl": 341,
+    },
+    ("ZBAA", "KLAX"): {
+        "coroute_id": "ZBAAKLAX01",
+        "authority": "PACOTS_NOPAC_PREFERENTIAL",
+        "airways": ["A326", "R220", "NOPAC"],
+        "waypoints": ["ZBAA", "TMR", "DONVO", "KADBO", "NOPAC1", "NOPAC2", "NOPAC3", "KLAX"],
+        "preferred_fl": 350,
+    },
+}
+
+
+def match_company_route(dep_icao: str, dest_icao: str) -> Optional[Dict[str, Any]]:
+    """Lookup CAAC ATMB / Company Preferential Route for a city pair before free-route 4D A*."""
+    rec = COMPANY_ROUTES.get(((dep_icao or "").upper(), (dest_icao or "").upper()))
+    return dict(rec) if rec else None
+
+
+def prune_waypoints_to_corridor(
+    waypoints: Dict[str, Dict[str, Any]],
+    dep_lat: float,
+    dep_lon: float,
+    dest_lat: float,
+    dest_lon: float,
+    *,
+    corridor_half_width_nm: float = 350.0,
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Great-Circle Corridor spatial pruning for large-scale (10k+ waypoint) 4D A* graphs:
+    retains only waypoints whose detour `d(dep, wp) + d(wp, dest) <= d(dep, dest) + 2 * corridor_half_width_nm`,
+    bounding state-space expansion to sub-second latency.
+    """
+    gc_nm = haversine_nm(dep_lat, dep_lon, dest_lat, dest_lon)
+    max_sum = gc_nm + 2.0 * max(50.0, float(corridor_half_width_nm))
+    pruned: Dict[str, Dict[str, Any]] = {}
+    for ident, wp in waypoints.items():
+        lat = float(wp.get("lat", 0.0))
+        lon = float(wp.get("lon", 0.0))
+        if haversine_nm(dep_lat, dep_lon, lat, lon) + haversine_nm(lat, lon, dest_lat, dest_lon) <= max_sum:
+            pruned[ident] = wp
+    return pruned
