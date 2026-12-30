@@ -27,7 +27,7 @@
       "params": {
         "aircraft_code": "B737-800",
         "registration": "B-2091",
-        "oew_adjust_kg": 0
+        "dow_delta_kg": 0
       }
     },
     {
@@ -39,7 +39,9 @@
         "max_age_min": 90,
         "dep_metar": "METAR ZBAA 241700Z 35012KT CAVOK 04/M06 Q1024 NOSIG",
         "dest_metar": "METAR ZSSS 241700Z 02010KT 8000 SCT035 12/06 Q1018 NOSIG",
+        "dest_taf": "TAF ZSSS 241500Z 2418/2518 02010KT 8000 SCT035",
         "altn_metar": "METAR ZSHC 241700Z 07008KT CAVOK 13/05 Q1019 NOSIG",
+        "altn_taf": "TAF ZSHC 241500Z 2418/2518 07008KT CAVOK",
         "altn2_metar": ""
       }
     },
@@ -94,11 +96,21 @@
       }
     },
     {
+      "id": "rwy",
+      "type": "RunwayPerf",
+      "position": { "x": 1100, "y": 40 },
+      "params": {
+        "dep_surface": "AUTO",
+        "dest_surface": "AUTO",
+        "flap_setting": "AUTO"
+      }
+    },
+    {
       "id": "fuel",
       "type": "FuelPolicy",
-      "position": { "x": 1100, "y": 330 },
+      "position": { "x": 1100, "y": 380 },
       "params": {
-        "contingency_policy": "5pct",
+        "contingency_rule": "INTL_5PCT",
         "extra_fuel_kg": 400,
         "taxi_extra_min": 5
       }
@@ -138,6 +150,10 @@
     { "id": "e7", "source": "ntm", "source_port": "notam_data", "target": "altn", "target_port": "notam_data" },
     { "id": "e8", "source": "sched", "source_port": "flight_task", "target": "route", "target_port": "flight_task" },
     { "id": "e9", "source": "mel", "source_port": "aircraft", "target": "route", "target_port": "aircraft" },
+    { "id": "e9r1", "source": "sched", "source_port": "flight_task", "target": "rwy", "target_port": "flight_task" },
+    { "id": "e9r2", "source": "mel", "source_port": "aircraft", "target": "rwy", "target_port": "aircraft" },
+    { "id": "e9r3", "source": "wx", "source_port": "wx_data", "target": "rwy", "target_port": "wx_data" },
+    { "id": "e9r4", "source": "ntm", "source_port": "notam_data", "target": "rwy", "target_port": "notam_data" },
     { "id": "e10", "source": "mel", "source_port": "aircraft", "target": "fuel", "target_port": "aircraft" },
     { "id": "e11", "source": "manifest", "source_port": "payload_manifest", "target": "fuel", "target_port": "payload_manifest" },
     { "id": "e12", "source": "route", "source_port": "route_nav", "target": "fuel", "target_port": "route_nav" },
@@ -145,17 +161,20 @@
     { "id": "e14", "source": "mel", "source_port": "aircraft", "target": "wb", "target_port": "aircraft" },
     { "id": "e15", "source": "manifest", "source_port": "payload_manifest", "target": "wb", "target_port": "payload_manifest" },
     { "id": "e16", "source": "fuel", "source_port": "fuel_plan", "target": "wb", "target_port": "fuel_plan" },
+    { "id": "e16r", "source": "rwy", "source_port": "rwy_perf", "target": "wb", "target_port": "rwy_perf" },
     { "id": "e17", "source": "sched", "source_port": "flight_task", "target": "gate", "target_port": "flight_task" },
     { "id": "e18", "source": "mel", "source_port": "aircraft", "target": "gate", "target_port": "aircraft" },
     { "id": "e19", "source": "wx", "source_port": "wx_data", "target": "gate", "target_port": "wx_data" },
     { "id": "e20", "source": "ntm", "source_port": "notam_data", "target": "gate", "target_port": "notam_data" },
     { "id": "e21", "source": "route", "source_port": "route_nav", "target": "gate", "target_port": "route_nav" },
     { "id": "e22", "source": "altn", "source_port": "altn_policy", "target": "gate", "target_port": "altn_policy" },
+    { "id": "e22r", "source": "rwy", "source_port": "rwy_perf", "target": "gate", "target_port": "rwy_perf" },
     { "id": "e23", "source": "fuel", "source_port": "fuel_plan", "target": "gate", "target_port": "fuel_plan" },
     { "id": "e24", "source": "wb", "source_port": "loadsheet", "target": "gate", "target_port": "loadsheet" },
     { "id": "e25", "source": "sched", "source_port": "flight_task", "target": "ofp", "target_port": "flight_task" },
     { "id": "e26", "source": "mel", "source_port": "aircraft", "target": "ofp", "target_port": "aircraft" },
     { "id": "e27", "source": "route", "source_port": "route_nav", "target": "ofp", "target_port": "route_nav" },
+    { "id": "e27r", "source": "rwy", "source_port": "rwy_perf", "target": "ofp", "target_port": "rwy_perf" },
     { "id": "e28", "source": "fuel", "source_port": "fuel_plan", "target": "ofp", "target_port": "fuel_plan" },
     { "id": "e29", "source": "wb", "source_port": "loadsheet", "target": "ofp", "target_port": "loadsheet" },
     { "id": "e30", "source": "gate", "source_port": "compliance", "target": "ofp", "target_port": "compliance" }

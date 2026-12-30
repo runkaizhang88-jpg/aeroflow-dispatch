@@ -46,10 +46,28 @@ def _resolve_day_hour(ref_dt: datetime, day: int, hour: int, minute: int = 0) ->
     return datetime(y, m, d, hour, minute, tzinfo=timezone.utc) + timedelta(days=add_day)
 
 
+_WIND_RE = re.compile(r"\b(\d{3}|VRB)(\d{2,3})(?:G(\d{2,3}))?(KT|MPS)\b")
+
+
 def _extract_wx_tokens(segment: str) -> Dict[str, Any]:
     s = segment.upper()
     vis_m: Optional[int] = None
     ceiling_m: Optional[int] = None
+    wind_dir_deg: Optional[int] = None
+    wind_kt: Optional[int] = None
+    gust_kt: Optional[int] = None
+    wind_variable = False
+
+    wm = _WIND_RE.search(s)
+    if wm:
+        wdir, wspd, wgust, unit = wm.groups()
+        scale = 1.94384 if unit == "MPS" else 1.0
+        wind_kt = round(int(wspd) * scale)
+        gust_kt = round(int(wgust) * scale) if wgust else None
+        if wdir == "VRB":
+            wind_variable = True
+        else:
+            wind_dir_deg = int(wdir)
 
     if "CAVOK" in s:
         vis_m = 10000
@@ -86,7 +104,16 @@ def _extract_wx_tokens(segment: str) -> Dict[str, Any]:
 
     has_ts = bool(_TS_RE.search(s) or "CB" in s)
     is_wet = bool(_WET_RE.search(s))
-    return {"vis_m": vis_m, "ceiling_m": ceiling_m, "has_ts": has_ts, "is_wet": is_wet}
+    return {
+        "vis_m": vis_m,
+        "ceiling_m": ceiling_m,
+        "has_ts": has_ts,
+        "is_wet": is_wet,
+        "wind_dir_deg": wind_dir_deg,
+        "wind_kt": wind_kt,
+        "gust_kt": gust_kt,
+        "wind_variable": wind_variable,
+    }
 
 
 def evaluate_taf_window(
@@ -99,7 +126,9 @@ def evaluate_taf_window(
     """
     Evaluate ICAO TAF against [ETA - window_half_hours, ETA + window_half_hours] honoring:
     - Asymmetric BECMG (deterioration effective at start, improvement only after end)
-    - Role-specific TEMPO / PROB30 / PROB40 dispatch rules
+    - Strict separation of Body (BASE/FM/BECMG) vs Intermittent (TEMPO/PROB40/PROB30)
+      so BECMG_IMPROVED never overwrites a worse TEMPO and CCAR-121.619 vs 121.623 can be distinguished
+    - Forecast wind/gust extraction
     - Next temporal transition boundary UTC for exact cache expiration
     """
     text = " ".join((raw_taf or "").strip().upper().split())
@@ -175,12 +204,34 @@ def evaluate_taf_window(
     role_u = (role or "DEST").upper()
     prevailing_vis = 10000
     prevailing_ceil = 3000
-    worst_vis = 10000
-    worst_ceil = 3000
-    any_ts = False
-    any_wet = False
+    body_vis = 10000
+    body_ceil = 3000
+    body_ts = False
+    body_wet = False
+    temp_vis = 10000
+    temp_ceil = 3000
+    temp_ts = False
+    temp_wet = False
+
+    worst_wind_kt = 0
+    worst_gust_kt: Optional[int] = None
+    worst_wind_dir_deg: Optional[int] = None
+    worst_wind_var = False
+
     active_groups: List[Dict[str, Any]] = []
     notes: List[str] = []
+
+    def _record_wind(wx_d: Dict[str, Any]) -> None:
+        nonlocal worst_wind_kt, worst_gust_kt, worst_wind_dir_deg, worst_wind_var
+        if wx_d["wind_kt"] is None:
+            return
+        cand_peak = max(wx_d["wind_kt"], wx_d["gust_kt"] or 0)
+        cur_peak = max(worst_wind_kt, worst_gust_kt or 0)
+        if cand_peak >= cur_peak:
+            worst_wind_kt = wx_d["wind_kt"]
+            worst_gust_kt = wx_d["gust_kt"]
+            worst_wind_dir_deg = wx_d["wind_dir_deg"]
+            worst_wind_var = bool(wx_d["wind_variable"])
 
     for g in groups:
         wx = _extract_wx_tokens(g["body"])
@@ -191,37 +242,38 @@ def evaluate_taf_window(
             if g["start"] <= win_end and g["end"] >= win_start:
                 prevailing_vis = g_vis
                 prevailing_ceil = g_ceil
-                worst_vis = min(worst_vis, g_vis)
-                worst_ceil = min(worst_ceil, g_ceil)
-                any_ts = any_ts or wx["has_ts"]
-                any_wet = any_wet or wx["is_wet"]
-                active_groups.append({"kind": g["kind"], "vis_m": g_vis, "ceiling_m": g_ceil, "raw": g["body"][:80]})
+                body_vis = min(body_vis, g_vis)
+                body_ceil = min(body_ceil, g_ceil)
+                body_ts = body_ts or wx["has_ts"]
+                body_wet = body_wet or wx["is_wet"]
+                _record_wind(wx)
+                active_groups.append({"kind": g["kind"], "vis_m": g_vis, "ceiling_m": g_ceil, "wind_kt": wx["wind_kt"], "gust_kt": wx["gust_kt"], "raw": g["body"][:80]})
 
         elif g["kind"] == "BECMG":
             # CCAR-121 Asymmetric BECMG rule:
-            # - Deterioration (lower vis or lower ceiling or TS) takes effect from START of BECMG window
-            # - Improvement takes effect ONLY after END of BECMG window
+            # - Deterioration takes effect from START of BECMG window
+            # - Improvement takes effect ONLY after END of BECMG window (updates BODY only, never erases active TEMPO!)
             is_deterioration = (g_vis < prevailing_vis) or (g_ceil < prevailing_ceil) or wx["has_ts"]
             if is_deterioration:
-                # Effective from g["start"] onward through end of TAF
                 if g["start"] <= win_end:
-                    worst_vis = min(worst_vis, g_vis)
-                    worst_ceil = min(worst_ceil, g_ceil)
-                    any_ts = any_ts or wx["has_ts"]
-                    any_wet = any_wet or wx["is_wet"]
+                    body_vis = min(body_vis, g_vis)
+                    body_ceil = min(body_ceil, g_ceil)
+                    body_ts = body_ts or wx["has_ts"]
+                    body_wet = body_wet or wx["is_wet"]
                     prevailing_vis = min(prevailing_vis, g_vis)
                     prevailing_ceil = min(prevailing_ceil, g_ceil)
-                    active_groups.append({"kind": "BECMG_DETERIORATION", "vis_m": g_vis, "ceiling_m": g_ceil, "raw": g["body"][:80]})
+                    _record_wind(wx)
+                    active_groups.append({"kind": "BECMG_DETERIORATION", "vis_m": g_vis, "ceiling_m": g_ceil, "wind_kt": wx["wind_kt"], "gust_kt": wx["gust_kt"], "raw": g["body"][:80]})
             else:
-                # Improvement applies ONLY if BECMG completed BEFORE the evaluation window starts
                 if g["end"] <= win_start:
                     prevailing_vis = g_vis
                     prevailing_ceil = g_ceil
-                    worst_vis = g_vis
-                    worst_ceil = g_ceil
-                    any_ts = wx["has_ts"]
-                    any_wet = wx["is_wet"]
-                    active_groups.append({"kind": "BECMG_IMPROVED", "vis_m": g_vis, "ceiling_m": g_ceil, "raw": g["body"][:80]})
+                    body_vis = g_vis
+                    body_ceil = g_ceil
+                    body_ts = wx["has_ts"]
+                    body_wet = wx["is_wet"]
+                    _record_wind(wx)
+                    active_groups.append({"kind": "BECMG_IMPROVED", "vis_m": g_vis, "ceiling_m": g_ceil, "wind_kt": wx["wind_kt"], "gust_kt": wx["gust_kt"], "raw": g["body"][:80]})
                 elif g["start"] <= win_end:
                     notes.append("BECMG improvement incomplete before ETA window — prevailing worse conditions retained per CCAR-121")
 
@@ -229,16 +281,20 @@ def evaluate_taf_window(
             overlaps = g["start"] <= win_end and g["end"] >= win_start
             if not overlaps:
                 continue
-            # Role-specific applicability:
-            # - PROB30 without TS/CB is advisory only at DEST (non-governing); at ALTN convective PROB30 still flags TS
             if g["kind"] == "PROB30" and not wx["has_ts"] and role_u == "DEST":
                 notes.append(f"PROB30 non-convective ({g_vis}m) advisory only at DEST")
                 continue
-            worst_vis = min(worst_vis, g_vis)
-            worst_ceil = min(worst_ceil, g_ceil)
-            any_ts = any_ts or wx["has_ts"]
-            any_wet = any_wet or wx["is_wet"]
-            active_groups.append({"kind": g["kind"], "vis_m": g_vis, "ceiling_m": g_ceil, "raw": g["body"][:80]})
+            temp_vis = min(temp_vis, g_vis)
+            temp_ceil = min(temp_ceil, g_ceil)
+            temp_ts = temp_ts or wx["has_ts"]
+            temp_wet = temp_wet or wx["is_wet"]
+            _record_wind(wx)
+            active_groups.append({"kind": g["kind"], "vis_m": g_vis, "ceiling_m": g_ceil, "wind_kt": wx["wind_kt"], "gust_kt": wx["gust_kt"], "raw": g["body"][:80]})
+
+    worst_vis = min(body_vis, temp_vis)
+    worst_ceil = min(body_ceil, temp_ceil)
+    any_ts = body_ts or temp_ts
+    any_wet = body_wet or temp_wet
 
     return {
         "available": True,
@@ -248,8 +304,18 @@ def evaluate_taf_window(
         "valid_to_utc": val_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "next_transition_utc": next_transition_utc,
         "valid_for_eta": valid_for_eta,
+        "body_vis_m": body_vis,
+        "body_ceiling_m": body_ceil,
+        "body_has_ts": body_ts,
+        "temp_vis_m": temp_vis,
+        "temp_ceiling_m": temp_ceil,
+        "temp_has_ts": temp_ts,
         "worst_vis_m": worst_vis,
         "worst_ceiling_m": worst_ceil,
+        "worst_wind_dir_deg": worst_wind_dir_deg,
+        "worst_wind_kt": worst_wind_kt,
+        "worst_gust_kt": worst_gust_kt,
+        "worst_wind_variable": worst_wind_var,
         "has_thunderstorm": any_ts,
         "is_wet_runway": any_wet,
         "active_groups": active_groups,

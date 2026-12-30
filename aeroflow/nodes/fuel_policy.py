@@ -103,22 +103,27 @@ class FuelPolicyNode(DispatchNode):
             fuel_temp_c=fuel_temp_c,
         )
 
-        redispatch_req = bool(params.get("enable_redispatch", False)) and (
-            bool(task.get("redispatch_dest1")) or float(route["route_dist_nm"]) >= 1500.0
-        )
+        redispatch_dest1 = task.get("redispatch_dest1") or route.get("redispatch_dest1")
+        redispatch_req = bool(params.get("enable_redispatch", False)) and bool(redispatch_dest1)
         redispatch_dp: Optional[Dict[str, Any]] = None
         redispatch_frac = 1.0
+        redispatch_active = False
         if redispatch_req:
             redispatch_dp = optimize_redispatch_decision_point(
                 aircraft=ac,
                 route=route,
-                dest1_apt=task.get("redispatch_dest1"),
+                dest1_apt=redispatch_dest1,
                 contingency_pct=max(pct, 0.10),
                 std_trip_kg=float(base_plan["trip_kg"]),
                 altn2_fuel_kg=float(base_plan["alternate_kg"]),
                 final_reserve_kg=float(base_plan["final_reserve_kg"]),
             )
-            redispatch_frac = float(redispatch_dp.get("effective_contingency_frac", 0.55))
+            if redispatch_dp.get("optimized"):
+                redispatch_frac = float(redispatch_dp["effective_contingency_frac"])
+                redispatch_active = True
+            else:
+                redispatch_frac = 1.0
+                redispatch_active = False
 
         plan = (
             solve_iterative_fuel_plan(
@@ -136,7 +141,7 @@ class FuelPolicyNode(DispatchNode):
                 apu_ground_min=apu_min,
                 fuel_temp_c=fuel_temp_c,
             )
-            if redispatch_req
+            if redispatch_active
             else base_plan
         )
 

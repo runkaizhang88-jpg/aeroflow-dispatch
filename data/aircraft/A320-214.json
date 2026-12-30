@@ -30,9 +30,13 @@
     "descent_dist_nm": 90,
     "descent_time_min": 18,
     "holding_fuel_kg_hr": 2100,
-    "taxi_fuel_kg": 180
+    "taxi_fuel_kg": 180,
+    "ref_toda_sl_m": 2350,
+    "ref_lda_sl_m": 1680,
+    "climb_grad_2seg_ref_pct": 3.5
   },
   "weight_balance": {
+    "has_trim_tank": false,
     "doi": 48.0,
     "ref_arm_m": 17.85,
     "lemac_m": 16.80,

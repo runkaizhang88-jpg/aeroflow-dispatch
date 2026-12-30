@@ -78,9 +78,15 @@ class UpperAirGridNode(DispatchNode):
         trk = initial_bearing_deg(dep["lat"], dep["lon"], dest["lat"], dest["lon"])
         navdata, _ = load_navdata_with_meta()
         ats = build_ats_route(dep, dest, navdata)
-        enr_fixes = [f for f in ats["fixes"] if f["phase"] not in ("DEP", "DEST")]
+        all_fixes = ats["fixes"]
+        local_trk_by_ident: Dict[str, float] = {}
+        for i in range(1, len(all_fixes)):
+            local_trk_by_ident[all_fixes[i]["ident"]] = initial_bearing_deg(
+                all_fixes[i - 1]["lat"], all_fixes[i - 1]["lon"], all_fixes[i]["lat"], all_fixes[i]["lon"]
+            )
+        enr_fixes = [f for f in all_fixes if f["phase"] not in ("DEP", "DEST")]
         if not enr_fixes:
-            enr_fixes = ats["fixes"]
+            enr_fixes = all_fixes
 
         total_est_min = max(45.0, (ats["ats_dist_nm"] / 450.0) * 60.0 + 20.0)
         pts_4d = [
@@ -89,6 +95,7 @@ class UpperAirGridNode(DispatchNode):
                 "lat": f["lat"],
                 "lon": f["lon"],
                 "fl": fl,
+                "local_trk": local_trk_by_ident.get(f["ident"], trk),
                 "eta_offset_min": round(float(f["frac"]) * total_est_min, 1),
             }
             for f in enr_fixes
@@ -159,19 +166,22 @@ class UpperAirGridNode(DispatchNode):
 
             enriched: List[Dict[str, Any]] = []
             for s in samples:
-                comp = project_wind_on_track(s["wind_dir_deg"], s["wind_speed_kt"], trk)
+                fix_trk = local_trk_by_ident.get(s.get("ident", ""), trk)
+                comp = project_wind_on_track(s["wind_dir_deg"], s["wind_speed_kt"], fix_trk)
                 isa_t = isa_temperature_c(fl * 100)
-                enriched.append({**s, "track_deg": round(trk), "wind_comp_kt": comp, "isa_dev_c": round(s["oat_c"] - isa_t, 1)})
+                enriched.append({**s, "track_deg": round(fix_trk), "wind_comp_kt": comp, "isa_dev_c": round(s["oat_c"] - isa_t, 1)})
 
             climb_prof = resp.get("climb_profile", [])
             descent_prof = resp.get("descent_profile", [])
+            dep_seg_trk = local_trk_by_ident.get(all_fixes[1]["ident"], trk) if len(all_fixes) >= 2 else trk
+            dest_seg_trk = local_trk_by_ident.get(all_fixes[-1]["ident"], trk) if len(all_fixes) >= 2 else trk
             climb_comp = (
-                round(sum(project_wind_on_track(c["wind_dir_deg"], c["wind_speed_kt"], trk) for c in climb_prof) / len(climb_prof), 1)
+                round(sum(project_wind_on_track(c["wind_dir_deg"], c["wind_speed_kt"], dep_seg_trk) for c in climb_prof) / len(climb_prof), 1)
                 if climb_prof
                 else 0.0
             )
             descent_comp = (
-                round(sum(project_wind_on_track(c["wind_dir_deg"], c["wind_speed_kt"], trk) for c in descent_prof) / len(descent_prof), 1)
+                round(sum(project_wind_on_track(c["wind_dir_deg"], c["wind_speed_kt"], dest_seg_trk) for c in descent_prof) / len(descent_prof), 1)
                 if descent_prof
                 else 0.0
             )

@@ -29,7 +29,7 @@
       "params": {
         "aircraft_code": "B737-800",
         "registration": "B-2091",
-        "oew_adjust_kg": 0
+        "dow_delta_kg": 0
       }
     },
     {
@@ -118,7 +118,7 @@
       "type": "FuelPolicy",
       "position": { "x": 1100, "y": 445 },
       "params": {
-        "contingency_policy": "5pct",
+        "contingency_rule": "INTL_5PCT",
         "enable_redispatch": false,
         "extra_fuel_kg": 400,
         "taxi_extra_min": 5

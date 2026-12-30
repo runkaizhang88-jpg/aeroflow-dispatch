@@ -72,8 +72,12 @@ class OFPBuilderNode(DispatchNode):
         cruise_legs = [lg for lg in route["navlog"] if lg["phase"] not in ("DEP", "CLB", "DEST")]
         cruise_dist_sum = sum(lg["leg_nm"] for lg in cruise_legs) or 1.0
 
-        for lg in copy.deepcopy(route["navlog"]):
-            if lg["phase"] == "DEP":
+        leg_burns_4d = fuel.get("leg_burns_kg") or []
+        use_4d_burns = len(leg_burns_4d) == len(route["navlog"])
+        for idx_lg, lg in enumerate(copy.deepcopy(route["navlog"])):
+            if use_4d_burns:
+                leg_burn = float(leg_burns_4d[idx_lg])
+            elif lg["phase"] == "DEP":
                 leg_burn = 0.0
             elif lg["phase"] == "CLB":
                 leg_burn = climb_f
@@ -114,7 +118,7 @@ class OFPBuilderNode(DispatchNode):
         fl_disp = route.get("flight_level_label") or f"FL{route['effective_fl']}"
         ofp_lines = [
             "==================================================================================================",
-            f"  AEROFLOW OPERATIONAL FLIGHT PLAN & DISPATCH RELEASE v3.0   [{comp['decision']}]",
+            f"  AEROFLOW OPERATIONAL FLIGHT PLAN & DISPATCH RELEASE v5.0   [{comp['decision']}]",
             "==================================================================================================",
             f"  FLT: {task['flight_no']:<10}  ACFT: {ac['code']} ({ac['registration']})  CI: {task['cost_index']:<3}  PF: {ac['effective'].get('performance_factor_pct', 0.0):+.1f}%  REF: {utc_now}",
             f"  DEP: {task['dep']['icao']}/{task['dep']['primary_rwy']}   DEST: {task['dest']['icao']}/{task['dest']['primary_rwy']}   ALTN1: {task['altn']['icao']}   ALTN2: {altn2_icao}   TO-ALTN: {to_altn_icao}",
@@ -161,7 +165,7 @@ class OFPBuilderNode(DispatchNode):
             "altn2": task.get("altn2"),
             "aircraft_code": ac["code"],
             "registration": ac["registration"],
-            "perf_model_source": (rwy_perf or {}).get("perf_model_source", "BADA4_TEM"),
+            "perf_model_source": (rwy_perf or {}).get("perf_model_source", "OPEN_TEM_POLAR"),
             "acr_pcr": (rwy_perf or {}).get("acr_pcr"),
             "manifest_hash": wb["manifest_hash"],
             "wind_source": route["wind_source"],

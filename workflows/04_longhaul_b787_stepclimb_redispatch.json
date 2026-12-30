@@ -31,7 +31,7 @@
       "params": {
         "aircraft_code": "B787-9",
         "registration": "B-20A8",
-        "oew_adjust_kg": 0
+        "dow_delta_kg": 0
       }
     },
     {
@@ -45,7 +45,9 @@
         "dest_metar": "METAR KLAX 241700Z 25010KT 10SM FEW025 18/11 A3005",
         "dest_taf": "TAF KLAX 241500Z 2416/2522 25012KT P6SM SCT025 TEMPO 2502/2506 4SM BR BKN015",
         "altn_metar": "METAR KSFO 241700Z 28012KT 10SM SCT030 15/09 A3008",
-        "to_altn_metar": "METAR ZBAD 241700Z 34008KT 8000 FEW030 M01/M05 Q1024 NOSIG"
+        "altn_taf": "TAF KSFO 241500Z 2416/2522 28012KT P6SM SCT030",
+        "to_altn_metar": "METAR ZBAD 241700Z 34008KT 8000 FEW030 M01/M05 Q1024 NOSIG",
+        "to_altn_taf": "TAF ZBAD 241500Z 2418/2518 34008KT 8000 FEW030"
       }
     },
     {
@@ -116,9 +118,8 @@
       "type": "FuelPolicy",
       "position": { "x": 1100, "y": 445 },
       "params": {
-        "contingency_policy": "5pct",
+        "contingency_rule": "INTL_5PCT",
         "enable_redispatch": true,
-        "redispatch_dp_frac": 0.65,
         "extra_fuel_kg": 1500,
         "taxi_extra_min": 10
       }
@@ -163,6 +164,7 @@
     { "id": "e14r", "source": "mel", "source_port": "aircraft", "target": "rwy", "target_port": "aircraft" },
     { "id": "e15r", "source": "wx", "source_port": "wx_data", "target": "rwy", "target_port": "wx_data" },
     { "id": "e16r", "source": "ntm", "source_port": "notam_data", "target": "rwy", "target_port": "notam_data" },
+    { "id": "e12f", "source": "sched", "source_port": "flight_task", "target": "fuel", "target_port": "flight_task" },
     { "id": "e13", "source": "mel", "source_port": "aircraft", "target": "fuel", "target_port": "aircraft" },
     { "id": "e14", "source": "manifest", "source_port": "payload_manifest", "target": "fuel", "target_port": "payload_manifest" },
     { "id": "e15", "source": "route", "source_port": "route_nav", "target": "fuel", "target_port": "route_nav" },

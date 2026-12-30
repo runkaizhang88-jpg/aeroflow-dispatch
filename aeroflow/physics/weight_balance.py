@@ -105,14 +105,15 @@ def solve_payload_manifest(
     k_val = float(wb["k_constant"])
     bulk_arm = float(st.get("bulk_cargo_arm_m", float(st["aft_cargo_arm_m"]) + 2.8))
 
-    # Compartment lengths (m) for linear running-load intensity check (kg/m)
+    # Compartment lengths (m) for underfloor cargo hold linear running-load intensity check (kg/m)
+    # Main-deck passengers are verified via cumulative fuselage bending moment, NOT underfloor cargo floor rails.
     fwd_len_m = 11.5 if is_widebody else 6.2
     aft_len_m = 10.5 if is_widebody else 5.8
     bulk_len_m = 3.2 if is_widebody else 2.2
     max_running_kg_m = 1950.0 if is_widebody else 920.0
 
-    fwd_running_kg_m = round((cargo_fwd_kg + pax_fwd * pax_unit * 0.45) / fwd_len_m, 1)
-    aft_running_kg_m = round((aft_hold_total + pax_aft * pax_unit * 0.45) / aft_len_m, 1)
+    fwd_running_kg_m = round(cargo_fwd_kg / fwd_len_m, 1)
+    aft_running_kg_m = round(aft_hold_total / aft_len_m, 1)
     bulk_running_kg_m = round(cargo_bulk_kg / bulk_len_m, 1)
     max_observed_running_kg_m = max(fwd_running_kg_m, aft_running_kg_m, bulk_running_kg_m)
 
@@ -212,8 +213,9 @@ def solve_flight_loadsheet(
     trip_fuel_kg: float,
 ) -> Dict[str, Any]:
     """
-    Compute TOW, TOC, Mid-Cruise (with Dynamic Widebody Aft Trim Tank fuel transfer & gear retracted),
-    TOD (post-forward-transfer), and LW mass & CG envelope continuously from the canonical manifest.
+    Compute TOW, TOC, Mid-Cruise (with optional Trim Tank fuel transfer ONLY for aircraft explicitly
+    equipped with a horizontal stabilizer trim tank, plus landing gear retraction moment),
+    TOD, and LW mass & CG envelope continuously from the canonical manifest.
     """
     eff = aircraft["effective"]
     lim = aircraft["limits"]
@@ -230,11 +232,12 @@ def solve_flight_loadsheet(
     wing_cap = float(st["wing_tank_cap_kg"])
     gear_retract_idx = float(wb.get("gear_retract_index_delta", -0.35))
 
-    # Dynamic Horizontal Stabilizer Trim Tank model (active on widebodies e.g. B787-9 or configured cap)
-    is_widebody = float(lim["mtow_kg"]) > 150000
-    trim_tank_cap_kg = float(st.get("trim_tank_cap_kg", 4800.0 if is_widebody else 0.0))
+    # Aircraft-factual Trim Tank gating (v5.0): B787-9, B737-800, A320-214, C919 do NOT have tail trim tanks!
+    # Only activate when airframe config explicitly sets weight_balance.has_trim_tank = true (e.g. A330/A350/A380).
+    has_trim_flag = bool(wb.get("has_trim_tank", False))
+    trim_tank_cap_kg = float(st.get("trim_tank_cap_kg", 0.0)) if has_trim_flag else 0.0
     trim_tank_arm_m = float(st.get("trim_tank_arm_m", ref + 24.5))
-    trim_tank_equipped = trim_tank_cap_kg > 0.0
+    trim_tank_equipped = has_trim_flag and trim_tank_cap_kg > 0.0
 
     def fuel_idx(fuel_kg: float, trim_fuel_kg: float = 0.0) -> float:
         tf = max(0.0, min(trim_fuel_kg, fuel_kg, trim_tank_cap_kg))

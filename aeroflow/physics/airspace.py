@@ -68,11 +68,29 @@ CAAC_METRIC_RVSM_TABLE: List[Dict[str, Any]] = [
 ]
 
 METRIC_RVSM_FIRS = {"ZBPE", "ZSHA", "ZGZU", "ZPKM", "ZHWH", "ZLHW", "ZYSH", "ZWUQ", "ZJSA"}
+# Mainland China ICAO nationality prefixes ONLY (explicitly excludes ZM=Mongolia, ZK=North Korea!)
+_CHINA_MAINLAND_PREFIXES = ("ZB", "ZG", "ZH", "ZJ", "ZL", "ZP", "ZS", "ZU", "ZW", "ZY")
 
 
 def is_chinese_metric_fir(icao_or_fir: str) -> bool:
     code = (icao_or_fir or "").strip().upper()
-    return code.startswith("Z") or code in METRIC_RVSM_FIRS
+    if len(code) < 2:
+        return False
+    if code in METRIC_RVSM_FIRS:
+        return True
+    return code[:2] in _CHINA_MAINLAND_PREFIXES
+
+
+def convert_fl_for_fir(fl: int, fir_code: str, eastbound: bool, max_cruise_fl: int = 410, rvsm_capable: bool = True) -> int:
+    """Convert cruise FL across CAAC Metric RVSM <-> ICAO Imperial RVSM FIR boundary (e.g. FL351 -> FL350)."""
+    if not rvsm_capable or fl < 290 or fl > 415:
+        return min(fl, max_cruise_fl)
+    direction = "EAST" if eastbound else "WEST"
+    if is_chinese_metric_fir(fir_code):
+        valid = [lv["fl"] for lv in CAAC_METRIC_RVSM_TABLE if lv["dir"] == direction and lv["fl"] <= max_cruise_fl]
+        return min(valid, key=lambda f: abs(f - fl)) if valid else fl
+    valid_imp = [f for f in range(290, min(411, max_cruise_fl + 1), 10) if ((f // 10) % 2 == 1) == eastbound]
+    return min(valid_imp, key=lambda f: abs(f - fl)) if valid_imp else fl
 
 
 def resolve_cruise_flight_level(
@@ -147,26 +165,40 @@ def resolve_cruise_flight_level(
     }
 
 
-# ---------------- 28-Day Official AIRAC Cycle Validator ----------------
+# ---------------- 28-Day Official AIRAC Cycle Validator (Exact Epoch Math) ----------------
 
-# Known ICAO AIRAC anchor: Cycle 2601 effective 2026-01-22T00:00:00Z, strictly 28-day cadence
-_AIRAC_ANCHOR_UTC = datetime(2026, 1, 22, 0, 0, tzinfo=timezone.utc)
+# Official ICAO Annex 15 AIRAC epoch anchor: Cycle 9802 effective 1998-01-29T00:00:00Z.
+# Stepping by exact 28-day increments correctly handles 14-cycle years (e.g. 2020, 2031, 2042).
+_AIRAC_EPOCH_UTC = datetime(1998, 1, 29, 0, 0, tzinfo=timezone.utc)
+
+
+def _airac_cycle_effective_utc(year: int, cycle_num: int) -> Optional[datetime]:
+    """Compute exact UTC effective date of ICAO AIRAC (year, cycle_num) from 28-day epoch."""
+    if year < 1998 or year > 2099 or cycle_num < 1 or cycle_num > 14:
+        return None
+    # Find first 28-day cycle boundary falling inside `year`
+    jan1 = datetime(year, 1, 1, 0, 0, tzinfo=timezone.utc)
+    days_since_epoch = (jan1 - _AIRAC_EPOCH_UTC).days
+    rem = days_since_epoch % 28
+    first_in_year = jan1 if rem == 0 else jan1 + timedelta(days=(28 - rem))
+    eff_dt = first_in_year + timedelta(days=28 * (cycle_num - 1))
+    if eff_dt.year != year:
+        return None  # e.g., cycle 14 requested in a 13-cycle year
+    return eff_dt
 
 
 def evaluate_airac_cycle(cycle_id: str, reference_utc: datetime) -> Dict[str, Any]:
-    """Validate 28-day AIRAC cycle currency against reference_utc."""
+    """Validate 28-day AIRAC cycle currency against reference_utc using exact ICAO 28-day calendar."""
     cid = str(cycle_id or "").strip()
     if len(cid) != 4 or not cid.isdigit():
         return {"cycle": cid or "UNKNOWN", "is_current": False, "status": "INVALID_CYCLE", "days_remaining": -1}
 
     yr = 2000 + int(cid[:2])
     num = int(cid[2:])
-    if num < 1 or num > 14:
+    eff_dt = _airac_cycle_effective_utc(yr, num)
+    if eff_dt is None:
         return {"cycle": cid, "is_current": False, "status": "INVALID_CYCLE", "days_remaining": -1}
 
-    # Approximate exact 28-day cycle start relative to 2601 anchor
-    cycles_from_anchor = (yr - 2026) * 13 + (num - 1)
-    eff_dt = _AIRAC_ANCHOR_UTC + timedelta(days=28 * cycles_from_anchor)
     exp_dt = eff_dt + timedelta(days=28)
     days_rem = round((exp_dt - reference_utc).total_seconds() / 86400.0, 1)
     is_current = eff_dt <= reference_utc < exp_dt

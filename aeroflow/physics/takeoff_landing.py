@@ -117,7 +117,7 @@ def solve_runway_performance(
     oew = float(eff["oew_kg"])
 
     scap_mod = load_oem_scap_package(oem_scap_package)
-    perf_model_source = "OEM_SCAP" if scap_mod else "BADA4_TEM"
+    perf_model_source = "OEM_SCAP" if scap_mod else "OPEN_TEM_POLAR"
     perf_model_certified = bool(scap_mod is not None)
 
     ref_toda_m = float(perf.get("ref_toda_sl_m", 2450.0))
@@ -128,7 +128,8 @@ def solve_runway_performance(
     dep_grf = _resolve_rwycc(dep_surface, dep_rwycc, bool(dep_wx.get("is_wet_runway")), dep_snowtam)
     dest_grf = _resolve_rwycc(dest_surface, dest_rwycc, bool(dest_wx.get("is_wet_runway")), dest_snowtam)
 
-    dep_tora_m = float((dep_notam or {}).get("lda_override_m") or dep_apt["longest_rwy_m"])
+    # Strict TORA vs LDA separation: takeoff TORA uses tora_override_m (never landing lda_override_m!)
+    dep_tora_m = float((dep_notam or {}).get("tora_override_m") or dep_apt["longest_rwy_m"])
     dep_toda_m = dep_tora_m + max(0.0, float(clearway_m))
     dep_asda_m = dep_tora_m + max(0.0, float(stopway_m))
     eff_to_runway_m = min(dep_toda_m, dep_asda_m + 150.0)
@@ -159,7 +160,7 @@ def solve_runway_performance(
     dep_hw = float(dep_wc.get("headwind_kt", 0.0))
     dep_tw = float(dep_wc.get("tailwind_kt", 0.0))
 
-    # ICAO Annex 14 ACR/PCR Pavement Compatibility Check
+    # ICAO Annex 14 ACR/PCR Pavement Compatibility Check (Departure AND Destination)
     pcr_info = pcr_override or dep_survey["pcr"]
     ref_mass_for_pcr = float(actual_tow_kg) if (actual_tow_kg and actual_tow_kg > oew) else struct_mtow * 0.88
     acr_pcr = evaluate_acr_pcr_compatibility(
@@ -171,7 +172,7 @@ def solve_runway_performance(
     )
     pavement_mtow_kg = int(acr_pcr["pavement_mtow_kg"])
 
-    # Bleed air takeoff weight penalties for field length (BADA 4 also deducts bleed thrust directly for climb/obstacle)
+    # Bleed air takeoff weight penalties for field length
     bleed_penalty_kg = 0.0
     if packs_on:
         bleed_penalty_kg += struct_mtow * 0.008
@@ -201,10 +202,12 @@ def solve_runway_performance(
     for flp in cand_flaps:
         fp = FLAP_PROFILES[flp]
         req_toda_struct = ref_toda_m * fp["to_len_mult"] * da_factor * slope_factor * wind_factor * surf_to_f * mel_field_factor
-        len_ratio = max(0.45, eff_to_runway_m / max(req_toda_struct, 100.0))
-        fll_mtow = round(min(struct_mtow, struct_mtow * (len_ratio ** (1.0 / 1.65))) - bleed_penalty_kg)
+        len_ratio = max(0.15, eff_to_runway_m / max(req_toda_struct, 100.0))
+        fll_mtow = max(0, round(min(struct_mtow, struct_mtow * (len_ratio ** (1.0 / 1.65))) - bleed_penalty_kg))
+        if fll_mtow < oew:
+            fll_mtow = 0
 
-        # Exact BADA 4.x TEM OEI 2nd-Segment Climb & CCAR-121.189 eTOD Net Flight Path Binary Search
+        # Exact Open TEM Polar OEI 2nd-Segment Climb & CCAR-121.189 eTOD Net Flight Path Binary Search
         climb_mtow, obs_mtow, nfp = solve_bada4_etod_obstacle_rtow(
             aircraft_code=ac_code,
             oew_kg=oew,
@@ -242,8 +245,8 @@ def solve_runway_performance(
         if dep_grf["prohibited"]:
             to_cands.append(("RWYCC_0_PROHIBITED", 0))
         lim_fac, op_mtow = min(to_cands, key=lambda kv: kv[1])
-        if not dep_grf["prohibited"] and lim_fac != "PAVEMENT_ACR_PCR":
-            op_mtow = max(round(oew + 2000), op_mtow)
+        # FAIL-CLOSED (v5.0): NEVER clamp infeasible op_mtow upward to oew+2000!
+        op_mtow = max(0, op_mtow)
 
         grad_info = nfp["gradients"]
         crit_obs = nfp.get("critical_obstacle")
@@ -272,7 +275,7 @@ def solve_runway_performance(
     assert best_eval is not None
 
     # Takeoff V-Speeds (V1 / VR / V2) & Assumed Temp / Flex Thrust at actual_tow_kg
-    ref_tow = float(actual_tow_kg) if (actual_tow_kg and actual_tow_kg > oew) else min(best_eval["operational_mtow_kg"], struct_mtow * 0.84)
+    ref_tow = float(actual_tow_kg) if (actual_tow_kg and actual_tow_kg > oew) else min(max(oew, best_eval["operational_mtow_kg"]), struct_mtow * 0.84)
     wt_ratio = max(0.65, min(1.05, ref_tow / max(struct_mtow, 1.0)))
     base_v2_ref = float(perf.get("ref_v2_kt", 150.0 if struct_mtow < 120000 else 166.0))
     v2_kt = round(base_v2_ref * math.sqrt(wt_ratio) + best_eval["v_delta"] + max(0.0, dep_da_ft / 4000.0))
@@ -287,15 +290,24 @@ def solve_runway_performance(
         if cand_flex > round(dep_oat_c) + 2:
             flex_temp_c = cand_flex
 
-    # Destination Landing Field Length Limit (LFL-MLW) & Approach Climb Limit
-    # Directional displaced threshold reduces landing LDA ONLY (full runway remains available for takeoff TORA)
+    # Destination Landing Field Length Limit (CCAR-121.195 Dispatch 60%/115% vs Arrival GRF LDTA)
     base_dest_rwy_m = float((dest_notam or {}).get("lda_override_m") or dest_apt["longest_rwy_m"])
     disp_thr_m = max(0.0, float(dest_displaced_threshold_m or dest_apt.get("displaced_threshold_m", 0.0)))
     if (dest_notam or {}).get("lda_override_m"):
-        # NOTAM already declares exact revised LDA
         dest_lda_m = base_dest_rwy_m
     else:
         dest_lda_m = max(800.0, base_dest_rwy_m - disp_thr_m)
+
+    # Destination ACR/PCR pavement check (evaluated at MLW baseline)
+    dest_survey = get_airport_runway_survey(dest_apt["icao"], float(dest_apt.get("elev_ft", 0.0)), dest_lda_m)
+    dest_acr_pcr = evaluate_acr_pcr_compatibility(
+        aircraft_code=ac_code,
+        oew_kg=oew,
+        struct_mtow_kg=struct_mtow,
+        actual_mass_kg=min(struct_mlw, max(oew, ref_mass_for_pcr * 0.90)),
+        pcr_info=dest_survey["pcr"],
+    )
+
     dest_da_ft = float(dest_wx.get("density_alt_ft", dest_apt["elev_ft"]))
     dest_wc = dest_wx.get("wind_components", {})
     dest_hw = float(dest_wc.get("headwind_kt", 0.0))
@@ -303,11 +315,28 @@ def solve_runway_performance(
 
     dest_da_f = 1.0 + max(0.0, dest_da_ft) / 1000.0 * 0.032
     dest_wind_f = max(0.90, 1.0 - dest_hw * 0.004 + dest_tw * 0.016)
-    surf_ldg_f = float(dest_grf["ldg_factor"])
-    req_lda_at_struct_mlw = ref_lda_m * dest_da_f * dest_wind_f * surf_ldg_f * mel_field_factor
 
-    ldg_ratio = max(0.45, dest_lda_m / max(req_lda_at_struct_mlw, 100.0))
-    lfl_mlw_kg = round(min(struct_mlw, struct_mlw * (ldg_ratio ** (1.0 / 1.45))))
+    # CCAR-121.195 Dispatch Planning Landing Factor:
+    # ref_lda_m is already the 60% factored dry dispatch length (ALD / 0.60);
+    # Wet dispatch requires 115% of dry dispatch length; contaminated uses max(1.15, GRF LDTA * 1.15)
+    unfactored_dry_ald_m = ref_lda_m * 0.60 * dest_da_f * dest_wind_f * mel_field_factor
+    dispatch_dry_req_m = unfactored_dry_ald_m / 0.60
+    dispatch_wet_req_m = dispatch_dry_req_m * 1.15
+    grf_ldta_req_m = unfactored_dry_ald_m * float(dest_grf["ldg_factor"]) * 1.15
+    if dest_grf["code"] == 6:
+        req_lda_at_struct_mlw = dispatch_dry_req_m
+        ldg_basis = "CCAR-121.195_DRY_60PCT"
+    elif dest_grf["code"] == 5:
+        req_lda_at_struct_mlw = dispatch_wet_req_m
+        ldg_basis = "CCAR-121.195_WET_115PCT"
+    else:
+        req_lda_at_struct_mlw = max(dispatch_wet_req_m, grf_ldta_req_m)
+        ldg_basis = f"GRF_LDTA_RWYCC_{dest_grf['code']}_115PCT"
+
+    ldg_ratio = max(0.15, dest_lda_m / max(req_lda_at_struct_mlw, 100.0))
+    lfl_mlw_kg = max(0, round(min(struct_mlw, struct_mlw * (ldg_ratio ** (1.0 / 1.45)))))
+    if lfl_mlw_kg < oew:
+        lfl_mlw_kg = 0
 
     dest_excess_da = max(0.0, (dest_da_ft - 3000.0) / 1000.0)
     app_climb_mlw_kg = round(struct_mlw * (1.0 - min(0.20, dest_excess_da * 0.018)))
@@ -317,16 +346,18 @@ def solve_runway_performance(
         ("MEL", round(mel_mlw)),
         ("LANDING_FIELD", lfl_mlw_kg),
         ("APPROACH_CLIMB", app_climb_mlw_kg),
+        ("DEST_PAVEMENT_ACR_PCR", int(dest_acr_pcr["pavement_mtow_kg"])),
     ]
     if dest_grf["prohibited"]:
         ldg_candidates.append(("RWYCC_0_PROHIBITED", 0))
     ldg_limiting_factor, operational_mlw_kg = min(ldg_candidates, key=lambda kv: kv[1])
-    if not dest_grf["prohibited"]:
-        operational_mlw_kg = max(round(oew + 2000), operational_mlw_kg)
+    # FAIL-CLOSED (v5.0): NEVER clamp infeasible operational_mlw_kg upward to oew+2000!
+    operational_mlw_kg = max(0, operational_mlw_kg)
 
     contam_conflict = bool(eff.get("forbid_wet_runway")) and (dep_grf["code"] < 6 or dest_grf["code"] < 6)
     rwycc_prohibited = bool(dep_grf["prohibited"] or dest_grf["prohibited"])
     nfp_best = best_eval["nfp"]
+    both_pavements_ok = bool(acr_pcr["pavement_ok"]) and bool(dest_acr_pcr["pavement_ok"])
 
     return {
         "dep_icao": dep_apt["icao"],
@@ -359,6 +390,8 @@ def solve_runway_performance(
         "dest_displaced_threshold_m": round(disp_thr_m),
         "dest_lda_m": round(dest_lda_m),
         "req_lda_m": round(req_lda_at_struct_mlw),
+        "landing_factor_basis": ldg_basis,
+        "arrival_grf_ldta_m": round(grf_ldta_req_m),
         "dep_density_alt_ft": round(dep_da_ft),
         "dest_density_alt_ft": round(dest_da_ft),
         "fll_mtow_kg": best_eval["fll_mtow_kg"],
@@ -369,7 +402,8 @@ def solve_runway_performance(
         "tire_speed_mtow_kg": tire_mtow_kg,
         "pavement_mtow_kg": pavement_mtow_kg,
         "acr_pcr": acr_pcr,
-        "pavement_ok": bool(acr_pcr["pavement_ok"]),
+        "dest_acr_pcr": dest_acr_pcr,
+        "pavement_ok": both_pavements_ok,
         "est_2seg_grad_pct": best_eval["est_2seg_grad_pct"],
         "net_2seg_grad_pct": best_eval["net_2seg_grad_pct"],
         "req_obstacle_grad_pct": best_eval["req_obstacle_grad_pct"],

@@ -66,6 +66,11 @@ class FlightScheduleNode(DispatchNode):
             {"name": "isa_dev_c", "label": "默认 ISA 温差（无高空网格时）", "type": "number", "default": 0, "min": -20, "max": 25, "step": 1, "unit": "°C"},
             {"name": "wind_comp_kt", "label": "默认航路风（无高空网格时）", "type": "number", "default": -15, "min": -120, "max": 120, "step": 5, "unit": "kt"},
             {"name": "route_factor", "label": "航路非直线系数", "type": "number", "default": 1.07, "min": 1.0, "max": 1.35, "step": 0.01, "unit": "x"},
+            {"name": "crew_fdp_planned_hr", "label": "机组计划执勤期 FDP (CCAR-121 Part P)", "type": "number", "default": 6.0, "min": 1.0, "max": 24.0, "step": 0.5, "unit": "hr"},
+            {"name": "crew_fdp_limit_hr", "label": "机组最大允许执勤期限值", "type": "number", "default": 14.0, "min": 8.0, "max": 20.0, "step": 0.5, "unit": "hr"},
+            {"name": "crew_rest_hr", "label": "航前连续休息时长 (≥10h)", "type": "number", "default": 12.0, "min": 0.0, "max": 48.0, "step": 1.0, "unit": "hr"},
+            {"name": "pic_high_alt_qualified", "label": "机长具备高高原机场运行资质 (≥8000ft)", "type": "boolean", "default": True},
+            {"name": "pic_rnp_ar_qualified", "label": "机长具备 RNP AR 特殊批准资质", "type": "boolean", "default": True},
         ]
 
     def execute(
@@ -103,6 +108,14 @@ class FlightScheduleNode(DispatchNode):
         to_altn = airports[to_altn_code] if to_altn_code != "NONE" and to_altn_code in airports else None
         redisp_dest = airports[redisp_code] if redisp_code != "NONE" and redisp_code in airports else None
 
+        crew = {
+            "fdp_planned_hr": float(params.get("crew_fdp_planned_hr") if params.get("crew_fdp_planned_hr") is not None else 6.0),
+            "fdp_limit_hr": float(params.get("crew_fdp_limit_hr") if params.get("crew_fdp_limit_hr") is not None else 14.0),
+            "rest_hr": float(params.get("crew_rest_hr") if params.get("crew_rest_hr") is not None else 12.0),
+            "pic_high_alt_qualified": bool(params.get("pic_high_alt_qualified", True)),
+            "pic_rnp_ar_qualified": bool(params.get("pic_rnp_ar_qualified", True)),
+        }
+
         task = {
             "flight_no": str(params["flight_no"]).strip().upper() or "AFL000",
             "dep": airports[dep_code],
@@ -110,7 +123,7 @@ class FlightScheduleNode(DispatchNode):
             "altn": airports[altn_code],
             "altn2": altn2,
             "takeoff_altn": to_altn,
-            "redispatch_dest": redisp_dest,
+            "redispatch_dest1": redisp_dest,
             "cruise_fl": fl,
             "cruise_alt_ft": fl * 100,
             "cost_index": ci,
@@ -119,6 +132,7 @@ class FlightScheduleNode(DispatchNode):
             "isa_dev_c": isa_dev,
             "wind_comp_kt": wind_kt,
             "route_factor": route_factor,
+            "crew": crew,
             "airport_dataset_version": apt_meta.get("dataset_version", "LOCAL"),
         }
 

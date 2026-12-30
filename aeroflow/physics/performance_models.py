@@ -345,10 +345,14 @@ def load_oem_scap_package(scap_payload: Optional[Dict[str, Any]]) -> Optional[Di
 
 
 def _isa_density_ratio(press_alt_ft: float, oat_c: float) -> Tuple[float, float, float]:
-    """Compute air density rho (kg/m3), density ratio sigma, and dISA (C)."""
-    h_m = press_alt_ft * 0.3048
-    isa_t_k = 288.15 - 0.0065 * h_m
-    p_pa = 101325.0 * (max(0.1, isa_t_k / 288.15) ** 5.25588)
+    """Compute air density rho (kg/m3), density ratio sigma, and dISA (C) across troposphere & lower stratosphere."""
+    h_m = max(-500.0, float(press_alt_ft) * 0.3048)
+    if h_m <= 11000.0:
+        isa_t_k = 288.15 - 0.0065 * h_m
+        p_pa = 101325.0 * (max(0.1, isa_t_k / 288.15) ** 5.25588)
+    else:
+        isa_t_k = 216.65
+        p_pa = 22632.06 * math.exp(-9.80665 * (h_m - 11000.0) / (287.058 * 216.65))
     actual_t_k = oat_c + 273.15
     rho = p_pa / (287.058 * max(180.0, actual_t_k))
     sigma = rho / 1.225
@@ -367,8 +371,8 @@ def compute_bada4_oei_gradients(
     anti_ice: str = "OFF",
 ) -> Dict[str, Any]:
     """
-    EUROCONTROL BADA 4.x Total Energy Model OEI takeoff climb gradient calculation:
-    Computes exact aerodynamic CL, CD (induced + parasitic + flap + OEI windmilling),
+    Open Total Energy Model (TEM) OEI takeoff climb gradient calculation:
+    Computes aerodynamic CL, CD (induced + parasitic + flap + OEI windmilling),
     available single-engine thrust T_OEI(h, OAT, M, bleed), Gross Gradient (T-D)/W,
     and CCAR-121.189 Net Gradient (Gross - 0.8% for 2-engine, -0.9% 3-eng, -1.0% 4-eng).
     """
@@ -569,32 +573,51 @@ def solve_bada4_etod_obstacle_rtow(
     anti_ice: str = "OFF",
 ) -> Tuple[int, int, Dict[str, Any]]:
     """
-    Binary-search exact BADA 4.x 2nd-Segment Climb-Limited MTOW AND eTOD Obstacle-Limited MTOW
-    under CCAR-25.121 & CCAR-121.189 (eliminates linear approximation errors).
-    Returns: (climb_2seg_mtow_kg, obstacle_mtow_kg, nfp_at_limit)
+    Binary-search exact 2nd-Segment Climb-Limited MTOW AND eTOD Obstacle-Limited MTOW
+    under CCAR-25.121 & CCAR-121.189.
+
+    Fail-Closed Safety Invariant (v5.0):
+    Always evaluates lower bound `oew_kg` first. If even an empty aircraft at OEW fails
+    the required 2nd-segment climb gradient or eTOD obstacle clearance, returns `0` kg
+    (infeasible / NO-GO) instead of falsely clamping to OEW.
     """
     # 1. Binary search 2nd-segment gross climb >= required (2.4% for twin)
-    lo, hi = oew_kg, struct_mtow_kg
-    g_hi = compute_bada4_oei_gradients(
-        aircraft_code=aircraft_code, mass_kg=hi, flap=flap,
+    g_lo = compute_bada4_oei_gradients(
+        aircraft_code=aircraft_code, mass_kg=oew_kg, flap=flap,
         press_alt_ft=press_alt_ft, oat_c=oat_c, packs_on=packs_on, anti_ice=anti_ice,
     )
-    if g_hi["seg2_compliant"]:
-        climb_mtow = round(hi)
+    if not g_lo["seg2_compliant"]:
+        climb_mtow = 0
     else:
-        for _ in range(14):
-            mid = 0.5 * (lo + hi)
-            gm = compute_bada4_oei_gradients(
-                aircraft_code=aircraft_code, mass_kg=mid, flap=flap,
-                press_alt_ft=press_alt_ft, oat_c=oat_c, packs_on=packs_on, anti_ice=anti_ice,
-            )
-            if gm["seg2_compliant"]:
-                lo = mid
-            else:
-                hi = mid
-        climb_mtow = round(lo)
+        lo, hi = oew_kg, struct_mtow_kg
+        g_hi = compute_bada4_oei_gradients(
+            aircraft_code=aircraft_code, mass_kg=hi, flap=flap,
+            press_alt_ft=press_alt_ft, oat_c=oat_c, packs_on=packs_on, anti_ice=anti_ice,
+        )
+        if g_hi["seg2_compliant"]:
+            climb_mtow = round(hi)
+        else:
+            for _ in range(14):
+                mid = 0.5 * (lo + hi)
+                gm = compute_bada4_oei_gradients(
+                    aircraft_code=aircraft_code, mass_kg=mid, flap=flap,
+                    press_alt_ft=press_alt_ft, oat_c=oat_c, packs_on=packs_on, anti_ice=anti_ice,
+                )
+                if gm["seg2_compliant"]:
+                    lo = mid
+                else:
+                    hi = mid
+            climb_mtow = round(lo)
 
     # 2. Binary search eTOD Net Flight Path clearance >= 35 ft over all funnel obstacles
+    nfp_lo = evaluate_etod_net_flight_path(
+        aircraft_code=aircraft_code, mass_kg=oew_kg, flap=flap,
+        press_alt_ft=press_alt_ft, oat_c=oat_c, headwind_kt=headwind_kt,
+        tailwind_kt=tailwind_kt, obstacles=obstacles, packs_on=packs_on, anti_ice=anti_ice,
+    )
+    if not nfp_lo["all_obstacles_cleared"]:
+        return climb_mtow, 0, nfp_lo
+
     nfp_hi = evaluate_etod_net_flight_path(
         aircraft_code=aircraft_code, mass_kg=struct_mtow_kg, flap=flap,
         press_alt_ft=press_alt_ft, oat_c=oat_c, headwind_kt=headwind_kt,
@@ -604,7 +627,7 @@ def solve_bada4_etod_obstacle_rtow(
         return climb_mtow, round(struct_mtow_kg), nfp_hi
 
     lo, hi = oew_kg, struct_mtow_kg
-    best_nfp = nfp_hi
+    best_nfp = nfp_lo
     for _ in range(14):
         mid = 0.5 * (lo + hi)
         nfp_m = evaluate_etod_net_flight_path(

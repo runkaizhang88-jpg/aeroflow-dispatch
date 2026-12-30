@@ -27,7 +27,7 @@
       "params": {
         "aircraft_code": "B737-800",
         "registration": "B-5488",
-        "oew_adjust_kg": 0
+        "dow_delta_kg": 0
       }
     },
     {
@@ -39,8 +39,11 @@
         "max_age_min": 90,
         "dep_metar": "METAR ZBAA 241700Z 35010KT CAVOK 04/M06 Q1024 NOSIG",
         "dest_metar": "METAR ZSSS 241700Z 02012KT 6000 SCT030 12/07 Q1018 NOSIG",
+        "dest_taf": "TAF ZSSS 241500Z 2418/2518 02012KT 6000 SCT030",
         "altn_metar": "METAR ZSHC 241700Z 07008KT CAVOK 13/05 Q1019 NOSIG",
-        "altn2_metar": "METAR ZSPD 241700Z 04010KT 9999 FEW035 12/06 Q1018 NOSIG"
+        "altn_taf": "TAF ZSHC 241500Z 2418/2518 07008KT CAVOK",
+        "altn2_metar": "METAR ZSPD 241700Z 04010KT 9999 FEW035 12/06 Q1018 NOSIG",
+        "altn2_taf": "TAF ZSPD 241500Z 2418/2518 04010KT 9999 FEW035"
       }
     },
     {
@@ -98,7 +101,7 @@
       "type": "FuelPolicy",
       "position": { "x": 1180, "y": 260 },
       "params": {
-        "contingency_policy": "5pct",
+        "contingency_rule": "INTL_5PCT",
         "extra_fuel_kg": 500,
         "taxi_extra_min": 5
       }

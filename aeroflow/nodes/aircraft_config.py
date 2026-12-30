@@ -90,7 +90,67 @@ class AircraftConfigNode(DispatchNode):
         ac["expired_mels"] = []
         ac["unverified_om_mels"] = []
         ac["mel_procedures"] = []
+        ac["open_me_work_orders"] = []
         ac["notes"] = []
+
+        # OCC M&E Closed Loop: auto-ingest OPEN tail-specific MEL/CDL work orders from DispatchStore
+        try:
+            from aeroflow.data_store import load_mel_catalog
+            from aeroflow.storage.db import get_default_store
+
+            store = get_default_store()
+            if store is not None:
+                airline_id = str((context or {}).get("airline_id") or "DEFAULT")
+                open_wos = [
+                    wo
+                    for wo in store.list_me_work_orders(aircraft_reg=reg, airline_id=airline_id)
+                    if str(wo.get("status", "")).upper() == "OPEN"
+                ]
+                if open_wos:
+                    catalog = load_mel_catalog()
+                    ac["open_me_work_orders"] = open_wos
+                    for wo in open_wos:
+                        mcode = str(wo.get("mel_code", "")).upper()
+                        ac["active_mels"].append(
+                            {
+                                "id": mcode,
+                                "code": mcode,
+                                "title": wo.get("description") or catalog.get(mcode, {}).get("title") or mcode,
+                                "item_type": wo.get("item_type", "MEL"),
+                                "category": wo.get("category", "C"),
+                                "source": "OCC_ME_WORK_ORDER",
+                                "wo_id": wo.get("wo_id"),
+                                "due_at_utc": wo.get("due_at_utc"),
+                            }
+                        )
+                        spec = catalog.get(mcode)
+                        if spec:
+                            pen = spec.get("penalties") or {}
+                            if pen.get("max_cruise_fl"):
+                                ac["effective"]["max_cruise_fl"] = min(
+                                    int(ac["effective"]["max_cruise_fl"]), int(pen["max_cruise_fl"])
+                                )
+                            if pen.get("cruise_burn_multiplier"):
+                                ac["effective"]["cruise_burn_multiplier"] = round(
+                                    float(ac["effective"]["cruise_burn_multiplier"]) * float(pen["cruise_burn_multiplier"]), 4
+                                )
+                            if pen.get("field_length_factor"):
+                                ac["effective"]["field_length_factor"] = round(
+                                    float(ac["effective"]["field_length_factor"]) * float(pen["field_length_factor"]), 4
+                                )
+                            if pen.get("forbid_wet_runway"):
+                                ac["effective"]["forbid_wet_runway"] = True
+                            if pen.get("forbid_icing"):
+                                ac["effective"]["forbid_icing"] = True
+                            if pen.get("forbid_etops"):
+                                ac["effective"]["forbid_etops"] = True
+                            if pen.get("forbid_rvsm"):
+                                ac["effective"]["rvsm_capable"] = False
+                            if pen.get("taxi_fuel_add_kg"):
+                                ac["effective"]["taxi_fuel_add_kg"] = float(ac["effective"]["taxi_fuel_add_kg"]) + float(pen["taxi_fuel_add_kg"])
+                        ac["notes"].append(f"[M&E WO {wo.get('wo_id')}] {mcode} ({wo.get('item_type')}/{wo.get('category')}) OPEN")
+        except Exception:
+            pass
 
         prov = build_provenance(
             provider="aeroflow_aircraft_db",
@@ -98,7 +158,7 @@ class AircraftConfigNode(DispatchNode):
             status="OK",
             fetched_at_utc=(context or {}).get("reference_utc") or iso_utc(utc_now()),
             dataset_version=f"AC-{code}-{(context or {}).get('dataset_versions', {}).get(f'aircraft:{code}', '')[:8]}",
-            detail=f"{code} ({reg}) DOW {eff_oew}kg PF {pf_pct:+.1f}% RVSM={ac['effective']['rvsm_capable']}",
+            detail=f"{code} ({reg}) DOW {eff_oew}kg PF {pf_pct:+.1f}% RVSM={ac['effective']['rvsm_capable']} ME_WOs={len(ac['open_me_work_orders'])}",
         )
 
         return {

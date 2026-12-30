@@ -9,9 +9,11 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 from aeroflow.adapters.base import build_provenance, iso_utc, utc_now
+from aeroflow.adapters.open_meteo import project_wind_on_track
 from aeroflow.data_store import load_airports, load_navdata_with_meta
 from aeroflow.engine.types import DispatchNode
 from aeroflow.physics.airspace import (
+    convert_fl_for_fir,
     evaluate_airac_cycle,
     magnetic_variation_deg,
     resolve_cruise_flight_level,
@@ -33,10 +35,10 @@ class RouteNavlogNode(DispatchNode):
     SUBTITLE = "4D A* · RAD/ATFM · ARINC 424"
     CATEGORY = "Navigation & Policy"
     STANDARD_REF = "ARINC 424 / CAAC Metric RVSM / WMM-2025 / ETOPS CFS"
-    DESCRIPTION = "执行含风场与 FIR 飞越费的 4D 最小成本（MCT）寻路及 4D SIGMET 自动绕飞，支持中国大陆米制 RVSM（8900m–12500m）与公英制转换、WMM-2025 磁差（真/磁航迹）、28 天 AIRAC 周期核验、3 场景 ETOPS 临界油量与高高原供氧校验。"
+    DESCRIPTION = "执行含 2D 矢量风场与 FIR 飞越费的 4D 最小成本（MCT）寻路及 4D SIGMET/NOTAM 自动绕飞，支持中国大陆米制 RVSM（8900m–12500m）与跨境公英制高度转换、WMM-2025 磁差、28 天 AIRAC 周期核验、3 场景 ETOPS 临界油量与高高原供氧校验。"
     SPEC_NOTES = [
-        "4D MCT 寻路自动权衡顺风收益、时间成本（CI）与 FIR 飞越费，并在命中 4D SIGMET/禁航区时自动尝试平行走廊绕飞。",
-        "中国大陆起飞自动适配 CAAC 米制 RVSM（8900m–12500m，300m 间隔）并在出境边界标识公英制高度转换。",
+        "4D MCT 寻路按各航段真实大圆航迹投影 2D 矢量风，支持单向航路与 NOTAM 临时禁航区动态注入。",
+        "中国大陆起飞自动适配 CAAC 米制 RVSM（8900m–12500m），跨境进入国外 FIR 自动切换至英制 RVSM 高度层（如 FL351->FL350）。",
     ]
     WIDGET = "route_map"
 
@@ -44,6 +46,7 @@ class RouteNavlogNode(DispatchNode):
         {"name": "flight_task", "type": "FLIGHT_TASK", "label": "航班计划"},
         {"name": "aircraft", "type": "AIRCRAFT", "label": "航空器构型"},
         {"name": "upper_air", "type": "UPPER_AIR", "label": "高空风温", "optional": True},
+        {"name": "notam_data", "type": "NOTAM_DATA", "label": "航行通告", "optional": True},
     ]
     OUTPUTS = [{"name": "route_nav", "type": "ROUTE_NAV", "label": "航路领航"}]
     PARAMS = [
@@ -67,6 +70,7 @@ class RouteNavlogNode(DispatchNode):
         task = inputs["flight_task"]
         ac = inputs["aircraft"]
         upper_air = inputs.get("upper_air")
+        notam_data = inputs.get("notam_data")
         navdata, nav_meta = load_navdata_with_meta()
 
         perf = ac["performance"]
@@ -87,7 +91,8 @@ class RouteNavlogNode(DispatchNode):
         planned_fl = int(task["cruise_fl"])
         fl_exceeds_mel = planned_fl > eff["max_cruise_fl"]
         rvsm_capable = bool(eff.get("rvsm_capable", True))
-        if bool(params.get("use_metric_rvsm", True)):
+        use_metric = bool(params.get("use_metric_rvsm", True))
+        if use_metric:
             fl_assign = resolve_cruise_flight_level(
                 requested_fl=planned_fl,
                 magnetic_track_deg=mag_bearing,
@@ -112,7 +117,7 @@ class RouteNavlogNode(DispatchNode):
             }
         alt_ft = actual_fl * 100.0
 
-        # 2. Extract 4D Upper-Air Winds, Shear, Tropopause & Live SIGMETs
+        # 2. Extract 4D Upper-Air Winds (2D vectors!), Shear, Tropopause & Live SIGMETs + NOTAM Restricted Polygons
         upper_air_connected = upper_air is not None
         upper_air_valid = bool(upper_air["is_valid"]) if upper_air_connected else True
         if upper_air_connected and upper_air_valid:
@@ -123,6 +128,11 @@ class RouteNavlogNode(DispatchNode):
             wind_source = upper_air["provenance"]["provider"]
             ua_by_fix = {s["ident"]: s for s in upper_air.get("samples", [])}
             wind_by_ident = {k: float(v["wind_comp_kt"]) for k, v in ua_by_fix.items()}
+            wind_vec_by_ident = {
+                k: (float(v["wind_dir_deg"]), float(v["wind_speed_kt"]))
+                for k, v in ua_by_fix.items()
+                if v.get("wind_dir_deg") is not None and v.get("wind_speed_kt") is not None
+            }
             levels_by_fl = upper_air.get("levels_by_fl", {})
             active_sigmets = upper_air.get("sigmets", [])
         else:
@@ -133,8 +143,29 @@ class RouteNavlogNode(DispatchNode):
             wind_source = "schedule_default" if not upper_air_connected else "upper_air_unavailable"
             ua_by_fix = {}
             wind_by_ident = {}
+            wind_vec_by_ident = {}
             levels_by_fl = {}
             active_sigmets = []
+
+        # Convert active NOTAM airspace restrictions carrying polygons into 4D restricted zones
+        notam_restricted_zones: List[Dict[str, Any]] = []
+        for idx_n, an in enumerate((notam_data or {}).get("airspace_notams") or []):
+            poly_pts = an.get("polygon") or []
+            if len(poly_pts) >= 3:
+                poly_dicts = [
+                    {"lat": float(pt[0]), "lon": float(pt[1])} if isinstance(pt, (list, tuple)) else pt
+                    for pt in poly_pts
+                ]
+                notam_restricted_zones.append(
+                    {
+                        "id": f"NOTAM-{an.get('icao', 'R')}-{idx_n + 1}",
+                        "name": an.get("tag", "NOTAM RESTRICTED"),
+                        "min_fl": int(an.get("min_fl", 0)),
+                        "max_fl": int(an.get("max_fl", 999)),
+                        "polygon": poly_dicts,
+                    }
+                )
+        combined_restricted = list(navdata.get("restricted_airspace", [])) + notam_restricted_zones
 
         # 3. 4D Minimum-Cost Track (MCT) + Auto-Avoidance Routing
         cruise_mach, ci_fl_burn_mult = compute_cost_index_cruise(perf, task["cost_index"], actual_fl, lim["opt_cruise_fl"])
@@ -154,7 +185,9 @@ class RouteNavlogNode(DispatchNode):
             mtow_kg=float(eff["mtow_kg"]),
             reference_utc=ref_dt,
             wind_by_ident=wind_by_ident,
+            wind_vec_by_ident=wind_vec_by_ident,
             active_sigmets=active_sigmets,
+            extra_restricted_zones=notam_restricted_zones,
             auto_avoid_hazards=bool(params.get("auto_avoid_hazards", True)),
             max_cruise_fl=int(eff["max_cruise_fl"]),
         )
@@ -229,6 +262,7 @@ class RouteNavlogNode(DispatchNode):
         cum_min = 0.0
         step_frac = step_plan.get("step_at_frac")
         step_fl = int(step_plan.get("step_fl", actual_fl))
+        eastbound_route = fl_assign["direction"] == "EAST"
 
         for idx, fix in enumerate(fixes):
             mvar = float(fix.get("mag_var_deg", dep_mag_var))
@@ -239,7 +273,8 @@ class RouteNavlogNode(DispatchNode):
                         "path_terminator": fix.get("path_terminator", "IF"), "fir": fix.get("fir", "DEFAULT"),
                         "fl": round(dep["elev_ft"] / 100.0), "trk": round(bearing),
                         "mag_trk": true_to_magnetic_deg(bearing, mvar), "mag_var": mvar,
-                        "tas": 0, "gs": 0, "wind_comp": 0, "oat_c": round(oat_c(dep["elev_ft"], avg_isa_dev), 1),
+                        "tas": 0, "gs": 0, "wind_comp": 0, "wind_dir_deg": round(bearing), "wind_speed_kt": 0,
+                        "oat_c": round(oat_c(dep["elev_ft"], avg_isa_dev), 1),
                         "mora_ft": fix.get("mora_ft", 8000),
                         "leg_nm": 0.0, "cum_nm": 0.0, "rem_nm": round(route_nm, 1),
                         "leg_min": 0, "cum_min": 0, "lat": fix["lat"], "lon": fix["lon"],
@@ -255,9 +290,17 @@ class RouteNavlogNode(DispatchNode):
             leg_mag_trk = true_to_magnetic_deg(leg_trk, mvar)
 
             ua_sample = ua_by_fix.get(fix["ident"])
-            leg_wind = float(ua_sample["wind_comp_kt"]) if ua_sample else avg_wind_kt
+            if ua_sample and ua_sample.get("wind_dir_deg") is not None and ua_sample.get("wind_speed_kt") is not None:
+                leg_wind_dir = round(float(ua_sample["wind_dir_deg"])) % 360
+                leg_wind_spd = round(float(ua_sample["wind_speed_kt"]))
+                leg_wind = project_wind_on_track(leg_wind_dir, leg_wind_spd, leg_trk)
+            else:
+                leg_wind = float(ua_sample["wind_comp_kt"]) if ua_sample else avg_wind_kt
+                leg_wind_dir = (leg_trk if leg_wind < 0 else (leg_trk + 180) % 360) % 360
+                leg_wind_spd = round(abs(leg_wind))
             leg_isa_dev = float(ua_sample["isa_dev_c"]) if ua_sample else avg_isa_dev
 
+            fix_fir = str(fix.get("fir") or "DEFAULT")
             if fix["phase"] == "CLB":
                 leg_wind = climb_wind_kt if not ua_sample else leg_wind
                 leg_fl = actual_fl
@@ -271,7 +314,12 @@ class RouteNavlogNode(DispatchNode):
                 leg_gs = max(180, round(leg_tas + leg_wind * 0.5))
                 leg_min = max(4, round((leg_nm / max(leg_gs, 160)) * 60.0 + 3.0))
             else:
-                leg_fl = step_fl if (step_frac is not None and fix["frac"] >= step_frac and fix["phase"] != "DES") else actual_fl
+                raw_leg_fl = step_fl if (step_frac is not None and fix["frac"] >= step_frac and fix["phase"] != "DES") else actual_fl
+                # Cross-border Metric <-> Imperial RVSM level transition (e.g. FL351 -> FL350 exiting China FIR)
+                if use_metric and fix_fir != "DEFAULT":
+                    leg_fl = convert_fl_for_fir(raw_leg_fl, fix_fir, eastbound_route, int(eff["max_cruise_fl"]), rvsm_capable)
+                else:
+                    leg_fl = raw_leg_fl
                 leg_tas = round(mach_to_tas_kt(cruise_mach, leg_fl * 100.0, leg_isa_dev))
                 leg_gs = max(200, round(leg_tas + leg_wind))
                 leg_min = max(1, round((leg_nm / max(leg_gs, 150)) * 60.0))
@@ -280,10 +328,11 @@ class RouteNavlogNode(DispatchNode):
             navlog.append(
                 {
                     "fix": fix["ident"], "phase": fix["phase"], "airway": fix.get("airway", airway_str.split()[0]),
-                    "path_terminator": fix.get("path_terminator", "TF"), "fir": fix.get("fir", "DEFAULT"),
+                    "path_terminator": fix.get("path_terminator", "TF"), "fir": fix_fir,
                     "fl": leg_fl, "trk": leg_trk, "mag_trk": leg_mag_trk, "mag_var": mvar,
                     "tas": leg_tas, "gs": leg_gs,
-                    "wind_comp": round(leg_wind), "oat_c": round(oat_c(leg_fl * 100.0, leg_isa_dev), 1),
+                    "wind_comp": round(leg_wind), "wind_dir_deg": leg_wind_dir, "wind_speed_kt": leg_wind_spd,
+                    "oat_c": round(oat_c(leg_fl * 100.0, leg_isa_dev), 1),
                     "mora_ft": fix.get("mora_ft", 8000),
                     "leg_nm": leg_nm, "cum_nm": round(cum_dist, 1), "rem_nm": rem_nm,
                     "leg_min": leg_min, "cum_min": round(cum_min),
@@ -293,11 +342,11 @@ class RouteNavlogNode(DispatchNode):
 
         total_eet_min = max(15, int(navlog[-1]["cum_min"])) if navlog else round(climb_min + cruise_min + descent_min)
 
-        # 5. Full 4D Restricted Airspace & Live NOAA SIGMET Check (lat/lon + FL band + ETA window)
+        # 5. Full 4D Restricted Airspace (+ NOTAM polygons) & Live NOAA SIGMET Check
         hazard_check = check_airspace_and_sigmets(
             fixes=fixes,
             cruise_fl=actual_fl,
-            restricted_zones=navdata.get("restricted_airspace", []),
+            restricted_zones=combined_restricted,
             active_sigmets=active_sigmets,
             reference_utc=ref_dt,
             navlog=navlog,
@@ -356,6 +405,7 @@ class RouteNavlogNode(DispatchNode):
             "dest": dest,
             "altn": altn,
             "altn2": altn2,
+            "redispatch_dest1": task.get("redispatch_dest1"),
             "gc_dist_nm": round(gc_nm, 1),
             "route_dist_nm": round(route_nm, 1),
             "route_dist_km": round(route_nm * NM_TO_KM, 1),
@@ -390,7 +440,7 @@ class RouteNavlogNode(DispatchNode):
             "etp": etp_info,
             "hazards": hazard_check,
             "sigmets_for_map": active_sigmets[:25],
-            "restricted_for_map": navdata.get("restricted_airspace", []),
+            "restricted_for_map": combined_restricted,
             "fixes": fixes,
             "navlog": navlog,
         }

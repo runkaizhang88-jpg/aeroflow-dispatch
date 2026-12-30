@@ -46,7 +46,9 @@ _ITEM_B_RE = re.compile(r"\bB\)\s*(\d{10})\b")
 _ITEM_C_RE = re.compile(r"\bC\)\s*(\d{10}|PERM)\b")
 _ITEM_D_RE = re.compile(r"\bD\)\s*(.+?)(?=\s+E\))")
 _ITEM_E_RE = re.compile(r"\bE\)\s*(.+)$")
-_LDA_RE = re.compile(r"\b(?:LDA|TORA)\s*(?:REDUCED\s+TO\s+)?(\d{4})\s*M?\b")
+_LDA_RE = re.compile(r"\bLDA\s*(?:REDUCED\s+TO\s+)?(\d{4})\s*M?\b")
+_TORA_RE = re.compile(r"\bTORA\s*(?:REDUCED\s+TO\s+)?(\d{4})\s*M?\b")
+_RWY_DESIG_RE = re.compile(r"\b(?:RWY|RUNWAY)\s+(\d{2}[LCR]?(?:/\d{2}[LCR]?)?)\b")
 _DAILY_SCHED_RE = re.compile(r"\b(?:DAILY|DLY|BTN)?\s*(\d{2})(\d{2})\s*[-–]\s*(\d{2})(\d{2})(?:\s*UTC)?\b")
 _EXEMPT_RE = re.compile(r"\b(?:EXC|EXCEPT|NOT\s+APPL\s+TO)\s+([A-Z0-9/\- ]{3,20})")
 
@@ -92,21 +94,64 @@ def split_notam_bulletins(raw_text: str) -> List[str]:
     return [" ".join(b.split()) for b in blocks if b.strip()]
 
 
+def parse_notam_items(
+    raw_item: str,
+    reference_utc: Optional[datetime] = None,
+    aircraft_code: Optional[str] = None,
+    window_start_utc: Optional[datetime] = None,
+    window_end_utc: Optional[datetime] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Expand a single NOTAM bulletin or multi-feature AIXM 5.1 XML document into ALL
+    parsed NOTAM state items (never truncates multi-feature AIXM messages to items[0]).
+    """
+    ref_dt = reference_utc or datetime.now(timezone.utc)
+    stripped = (raw_item or "").strip()
+    if is_aixm51_xml(stripped):
+        items = parse_aixm51_digital_notams(
+            stripped,
+            reference_utc=ref_dt,
+            window_start_utc=window_start_utc,
+            window_end_utc=window_end_utc,
+        )
+        if items:
+            return items
+    return [
+        parse_single_notam(
+            stripped,
+            reference_utc=ref_dt,
+            aircraft_code=aircraft_code,
+            window_start_utc=window_start_utc,
+            window_end_utc=window_end_utc,
+        )
+    ]
+
+
 def parse_single_notam(
     raw_item: str,
     reference_utc: Optional[datetime] = None,
     aircraft_code: Optional[str] = None,
+    window_start_utc: Optional[datetime] = None,
+    window_end_utc: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     """
     Deterministic multi-format NOTAM / AIXM 5.1 / SNOWTAM RCR parser.
-    Guarantees zero silent false-negative passes on ambiguous free-text E-items.
+    Guarantees zero silent false-negative passes on ambiguous free-text E-items
+    and evaluates validity over `[window_start_utc, window_end_utc]` when provided.
     """
     ref_dt = reference_utc or datetime.now(timezone.utc)
+    win_start = window_start_utc or ref_dt
+    win_end = window_end_utc or ref_dt
     stripped = (raw_item or "").strip()
 
     # 1. AIXM 5.1 XML Digital NOTAM State Machine (deterministic, structured)
     if is_aixm51_xml(stripped):
-        items = parse_aixm51_digital_notams(stripped, reference_utc=ref_dt)
+        items = parse_aixm51_digital_notams(
+            stripped,
+            reference_utc=ref_dt,
+            window_start_utc=win_start,
+            window_end_utc=win_end,
+        )
         if items:
             return items[0]
 
@@ -132,9 +177,12 @@ def parse_single_notam(
                 "schedule_inactive": False,
                 "exempted_aircraft": False,
                 "runway_closed": prohibited,
+                "all_runways_closed": prohibited,
+                "closed_runways": [rcr["runway"]] if (prohibited and rcr.get("runway")) else [],
                 "ils_unserviceable": False,
                 "airspace_restricted": False,
                 "lda_override_m": None,
+                "tora_override_m": None,
                 "snowtam_rcr": rcr,
                 "severity": "CRITICAL" if prohibited else ("HIGH" if rcr["governing_rwycc"] <= 3 else "MEDIUM"),
                 "tag": f"GRF RWYCC {'/'.join(str(x) for x in rcr['rwycc_thirds'])}",
@@ -163,8 +211,9 @@ def parse_single_notam(
     valid_from = _parse_yymmddhhmm(b_m.group(1)) if b_m else None
     valid_to = _parse_yymmddhhmm(c_m.group(1)) if (c_m and c_m.group(1) != "PERM") else None
 
-    is_expired = bool(valid_to and ref_dt > valid_to)
-    is_future = bool(valid_from and ref_dt < valid_from)
+    # Active whenever [valid_from, valid_to] overlaps flight exposure window [win_start, win_end]
+    is_expired = bool(valid_to and win_start > valid_to)
+    is_future = bool(valid_from and win_end < valid_from)
 
     e_m = _ITEM_E_RE.search(up)
     e_text = e_m.group(1).strip() if e_m else up
@@ -188,11 +237,20 @@ def parse_single_notam(
     if not requires_manual and len(all_time_spans) == 1 and ("DAILY" in f"{d_text} {e_text}" or "DLY" in f"{d_text} {e_text}" or "BTN" in f"{d_text} {e_text}"):
         sh, sm, eh, em = [int(x) for x in all_time_spans[0]]
         if 0 <= sh <= 23 and 0 <= eh <= 24:
-            cur_min = ref_dt.hour * 60 + ref_dt.minute
+            # Check if ANY point in [win_start, win_end] falls inside the daily schedule window
             s_min = sh * 60 + sm
             e_min = eh * 60 + em
-            in_win = (s_min <= cur_min <= e_min) if s_min <= e_min else (cur_min >= s_min or cur_min <= e_min)
-            if not in_win:
+            span_mins = max(1, int((win_end - win_start).total_seconds() // 60))
+            step_m = max(1, min(15, span_mins))
+            any_overlap = False
+            for off in range(0, span_mins + 1, step_m):
+                dt_chk = win_start + (win_end - win_start) * (off / max(span_mins, 1))
+                c_min = dt_chk.hour * 60 + dt_chk.minute
+                in_w = (s_min <= c_min <= e_min) if s_min <= e_min else (c_min >= s_min or c_min <= e_min)
+                if in_w:
+                    any_overlap = True
+                    break
+            if not any_overlap:
                 schedule_inactive = True
 
     # Aircraft-type exemption check
@@ -205,6 +263,8 @@ def parse_single_notam(
 
     meta = QCODE_MAP.get(qcode or "", {})
     rwy_closed = bool(meta.get("runway_closed", False))
+    all_rwy_closed = qcode == "QFALC"
+    closed_runways: List[str] = []
     ils_us = bool(meta.get("ils_unserviceable", False))
     airspace_res = bool(meta.get("airspace_restricted", False))
     severity = str(meta.get("severity", "LOW"))
@@ -214,6 +274,19 @@ def parse_single_notam(
         rwy_closed = True
         severity = "CRITICAL"
         tag = "RWY CLSD"
+        rwys = _RWY_DESIG_RE.findall(e_text)
+        if rwys:
+            closed_runways = list(dict.fromkeys(rwys))
+            if "ALL RWY" in e_text or "ALL RUNWAYS" in e_text:
+                all_rwy_closed = True
+        else:
+            all_rwy_closed = True
+    elif rwy_closed and not closed_runways:
+        rwys = _RWY_DESIG_RE.findall(e_text)
+        if rwys:
+            closed_runways = list(dict.fromkeys(rwys))
+        else:
+            all_rwy_closed = True
     elif "ILS" in e_text and ("U/S" in e_text or "UNSERVICEABLE" in e_text or "OUT OF SERVICE" in e_text or "CLSD" in e_text):
         ils_us = True
         severity = "HIGH" if severity != "CRITICAL" else severity
@@ -228,23 +301,32 @@ def parse_single_notam(
     elif qcode is None and not (rwy_closed or ils_us or airspace_res) and any(
         k in e_text for k in ("RESTRICT", "PROHIBIT", "NOT AVBL", "LIMIT", "UNUSABLE", "SUSPEND", "CONGEST")
     ):
-        # Operational restriction without structured Q-code -> fail closed instead of silent INFO pass!
         requires_manual = True
         ambiguity_reasons.append("Unstructured operational restriction without valid ICAO Q-code or AIXM 5.1 schema")
 
     lda_override: Optional[int] = None
+    tora_override: Optional[int] = None
     m_lda = _LDA_RE.search(e_text)
     if m_lda:
         lda_override = int(m_lda.group(1))
         if severity == "LOW":
             severity = "MEDIUM"
             tag = f"LDA {lda_override}M"
+    m_tora = _TORA_RE.search(e_text)
+    if m_tora:
+        tora_override = int(m_tora.group(1))
+        if severity == "LOW":
+            severity = "MEDIUM"
+            tag = f"TORA {tora_override}M"
 
     if (schedule_inactive or exempted_aircraft) and not requires_manual:
         rwy_closed = False
+        all_rwy_closed = False
+        closed_runways = []
         ils_us = False
         airspace_res = False
         lda_override = None
+        tora_override = None
         severity = "EXEMPT" if exempted_aircraft else "OUT_OF_WINDOW"
         tag = "ACFT EXEMPT" if exempted_aircraft else "SCHED INACT"
 
@@ -271,9 +353,12 @@ def parse_single_notam(
         "schedule_inactive": schedule_inactive,
         "exempted_aircraft": exempted_aircraft,
         "runway_closed": rwy_closed,
+        "all_runways_closed": all_rwy_closed,
+        "closed_runways": closed_runways,
         "ils_unserviceable": ils_us,
         "airspace_restricted": airspace_res,
         "lda_override_m": lda_override,
+        "tora_override_m": tora_override,
         "snowtam_rcr": None,
         "severity": severity,
         "tag": tag,

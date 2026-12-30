@@ -144,8 +144,24 @@ def optimize_redispatch_decision_point(
     navlog = route.get("navlog") or []
     total_dist_nm = max(1.0, float(route.get("route_dist_nm", 1.0)))
     base_burn_hr = float(aircraft["performance"]["cruise_fuel_burn_kg_hr"])
-    gs_kt = max(320.0, float(route.get("avg_gs_kt", 450.0)))
+    gs_kt = max(320.0, float(route.get("cruise_gs_kt", route.get("avg_gs_kt", 450.0))))
     cont_rate = max(0.05, float(contingency_pct))
+
+    # Standard non-redispatch baseline takeoff fuel
+    std_total_req = std_trip_kg + std_trip_kg * cont_rate + altn2_fuel_kg + final_reserve_kg
+
+    if not dest1_apt or "lat" not in dest1_apt or "lon" not in dest1_apt or not dest1_apt.get("icao"):
+        return {
+            "optimized": False,
+            "reason": "CCAR-121.631 / B044 requires an explicit legal initial destination (DEST_1); redispatch rejected",
+            "optimal_dp_fix": None,
+            "optimal_dp_frac": 1.0,
+            "dp_dist_from_dep_nm": 0.0,
+            "effective_contingency_frac": 1.0,
+            "required_takeoff_fuel_kg": round(std_total_req),
+            "fuel_saved_kg": 0,
+            "candidates_evaluated": 0,
+        }
 
     if len(navlog) < 3 or total_dist_nm < 1200.0:
         return {
@@ -153,20 +169,19 @@ def optimize_redispatch_decision_point(
             "reason": "Route too short or insufficient waypoints for B044 Redispatch DP optimization",
             "optimal_dp_fix": None,
             "optimal_dp_frac": 1.0,
+            "dp_dist_from_dep_nm": 0.0,
             "effective_contingency_frac": 1.0,
-            "required_takeoff_fuel_kg": round(std_trip_kg * (1.0 + cont_rate) + altn2_fuel_kg + final_reserve_kg),
+            "required_takeoff_fuel_kg": round(std_total_req),
             "fuel_saved_kg": 0,
             "candidates_evaluated": 0,
         }
 
-    # Standard non-redispatch baseline takeoff fuel
-    std_total_req = std_trip_kg + std_trip_kg * cont_rate + altn2_fuel_kg + final_reserve_kg
-
+    dest1_icao = str(dest1_apt["icao"]).upper()
     best: Optional[Dict[str, Any]] = None
     candidates: List[Dict[str, Any]] = []
 
     for wp in navlog[1:-1]:
-        cum_nm = float(wp.get("cum_dist_nm", 0.0))
+        cum_nm = float(wp.get("cum_nm", wp.get("cum_dist_nm", 0.0)))
         frac = cum_nm / total_dist_nm
         if frac < 0.42 or frac > 0.90:
             continue
@@ -177,17 +192,11 @@ def optimize_redispatch_decision_point(
         cont_dp_dest2 = max(350.0, trip_dp_to_dest2 * cont_rate)
         req_to_dest2 = trip_to_dp + trip_dp_to_dest2 + cont_dp_dest2 + altn2_fuel_kg + final_reserve_kg
 
-        # Compute diversion fuel from DP to intermediate Redispatch Destination (DEST_1)
-        if dest1_apt and "lat" in dest1_apt and "lon" in dest1_apt:
-            d_dp_dest1_nm = haversine_nm(
-                float(wp["lat"]), float(wp["lon"]),
-                float(dest1_apt["lat"]), float(dest1_apt["lon"]),
-            ) * 1.04
-            dest1_icao = str(dest1_apt["icao"])
-        else:
-            # Synthesize an enroute intermediate diversion airport ~180 NM off-track if none explicitly selected
-            d_dp_dest1_nm = 180.0
-            dest1_icao = "ENRT-DEST1"
+        # Exact diversion fuel from candidate DP to legal intermediate Redispatch Destination (DEST_1)
+        d_dp_dest1_nm = haversine_nm(
+            float(wp["lat"]), float(wp["lon"]),
+            float(dest1_apt["lat"]), float(dest1_apt["lon"]),
+        ) * 1.04
 
         trip_dp_dest1 = (d_dp_dest1_nm / gs_kt) * base_burn_hr + 240.0
         cont_to_dest1 = max(350.0, (trip_to_dp + trip_dp_dest1) * min(cont_rate, 0.05))
@@ -205,6 +214,7 @@ def optimize_redispatch_decision_point(
         cand = {
             "dp_fix": str(wp["fix"]),
             "dp_frac": round(frac, 3),
+            "cum_nm": round(cum_nm, 1),
             "cum_dist_nm": round(cum_nm, 1),
             "dist_dp_to_dest1_nm": round(d_dp_dest1_nm, 1),
             "dest1_icao": dest1_icao,
@@ -221,12 +231,14 @@ def optimize_redispatch_decision_point(
             best = cand
 
     if not best:
+        # Fail-closed: NEVER reduce contingency fuel when no feasible DP exists!
         return {
             "optimized": False,
-            "reason": "No enroute waypoint fell in 42%..90% DP search window",
+            "reason": "No enroute waypoint fell in 42%..90% DP search window; full 100% contingency retained",
             "optimal_dp_fix": None,
             "optimal_dp_frac": 1.0,
-            "effective_contingency_frac": 0.55,
+            "dp_dist_from_dep_nm": 0.0,
+            "effective_contingency_frac": 1.0,
             "required_takeoff_fuel_kg": round(std_total_req),
             "fuel_saved_kg": 0,
             "candidates_evaluated": 0,
@@ -237,6 +249,7 @@ def optimize_redispatch_decision_point(
         "standard_ref": "CCAR-121.631 / OpSpec B044 Dynamic DP Sweep",
         "optimal_dp_fix": best["dp_fix"],
         "optimal_dp_frac": best["dp_frac"],
+        "dp_dist_from_dep_nm": best["cum_nm"],
         "dest1_icao": best["dest1_icao"],
         "dist_dp_to_dest1_nm": best["dist_dp_to_dest1_nm"],
         "min_fob_at_dp_kg": best["min_fob_at_dp_kg"],
@@ -362,20 +375,89 @@ def solve_iterative_fuel_plan(
 
     min_contingency = hold_burn_hr * (5.0 / 60.0)
 
+    navlog = route.get("navlog") or []
+    opt_fl = int(lim.get("opt_cruise_fl", 350))
+    fl_pen_per_kft = float(perf.get("fl_burn_penalty_per_1000ft", 0.015))
+    ci_frac = max(0.0, min(1.0, float(route.get("cost_index", 35)) / 100.0))
+    # Transonic drag-rise specific-range law: above LRC, hourly fuel flow rises faster than TAS
+    ci_only_mult = 1.0 + 0.095 * (ci_frac ** 1.35)
+
+    def _integrate_4d_trip_fuel(init_tow_kg: float) -> Tuple[float, List[int], float]:
+        """
+        True 4D leg-by-leg variable-mass numerical fuel integration (RK2 midpoint step)
+        along RouteNavlog waypoints, keeping FuelPolicy duration 100% consistent with RouteNavlog EET.
+        """
+        if len(navlog) < 2:
+            mid_mass = init_tow_kg - 0.5 * (climb_fuel + base_burn_hr * cruise_hr * ci_fl_mult * mel_burn_mult + descent_fuel)
+            w_mult = max(0.82, min(1.30, 1.0 + ((mid_mass - ref_mass) / 1000.0) * sens))
+            total = max(400.0, climb_fuel + base_burn_hr * cruise_hr * ci_fl_mult * mel_burn_mult * w_mult + descent_fuel - max(0.0, step_climb_saving_kg))
+            return total, [], w_mult
+
+        m_cur = init_tow_kg
+        total_burn = 0.0
+        leg_burns: List[int] = [0]  # DEP fix = 0 burn
+        w_mult_sum = 0.0
+        w_mult_hrs = 0.0
+
+        for lg in navlog[1:]:
+            phase = str(lg.get("phase", "CRZ")).upper()
+            leg_hr = max(0.0, float(lg.get("leg_min", 0.0)) / 60.0)
+            leg_fl = int(lg.get("fl", route.get("effective_fl", opt_fl)))
+
+            # Instantaneous mass sensitivity factor at leg start
+            w_mult_0 = max(0.82, min(1.30, 1.0 + ((m_cur - ref_mass) / 1000.0) * sens))
+            if phase == "CLB":
+                # Mass-adjusted climb phase fuel (scales with leg duration vs nominal climb_time_min)
+                nom_clb_hr = max(0.15, float(perf.get("climb_time_min", 21)) / 60.0)
+                clb_scale = max(0.65, min(1.65, leg_hr / nom_clb_hr)) if leg_hr > 0 else 1.0
+                # Blend fixed climb energy + excess cruise portion if CLB fix is far from DEP
+                if leg_hr <= nom_clb_hr * 1.15:
+                    b0 = climb_fuel * w_mult_0 * max(0.75, clb_scale ** 0.5)
+                else:
+                    extra_hr = leg_hr - nom_clb_hr
+                    fl_mult = 1.0 + fl_pen_per_kft * (abs(leg_fl - opt_fl) / 10.0)
+                    b0 = climb_fuel * w_mult_0 + base_burn_hr * extra_hr * ci_only_mult * fl_mult * mel_burn_mult * w_mult_0
+                b_leg = b0
+            elif phase == "DEST":
+                # Descent + approach phase fuel
+                nom_des_hr = max(0.15, float(perf.get("descent_time_min", 19)) / 60.0)
+                if leg_hr <= nom_des_hr * 1.25:
+                    b_leg = descent_fuel * max(0.85, w_mult_0 ** 0.5)
+                else:
+                    extra_hr = leg_hr - nom_des_hr
+                    fl_mult = 1.0 + fl_pen_per_kft * (abs(int(route.get("effective_fl", opt_fl)) - opt_fl) / 10.0)
+                    b_leg = descent_fuel + base_burn_hr * extra_hr * ci_only_mult * fl_mult * mel_burn_mult * w_mult_0
+            else:
+                # Cruise / Step-Climb / DES segment: RK2 midpoint variable-mass integration
+                fl_mult = 1.0 + fl_pen_per_kft * (abs(leg_fl - opt_fl) / 10.0)
+                rate_0 = base_burn_hr * ci_only_mult * fl_mult * mel_burn_mult * w_mult_0
+                b_est = rate_0 * leg_hr
+                m_mid = max(ref_mass * 0.55, m_cur - 0.5 * b_est)
+                w_mult_mid = max(0.82, min(1.30, 1.0 + ((m_mid - ref_mass) / 1000.0) * sens))
+                rate_mid = base_burn_hr * ci_only_mult * fl_mult * mel_burn_mult * w_mult_mid
+                b_leg = rate_mid * leg_hr
+                w_mult_sum += w_mult_mid * leg_hr
+                w_mult_hrs += leg_hr
+
+            m_cur = max(est_zfw_kg, m_cur - b_leg)
+            total_burn += b_leg
+            leg_burns.append(round(b_leg))
+
+        avg_wm = (w_mult_sum / w_mult_hrs) if w_mult_hrs > 0 else max(0.82, min(1.30, 1.0 + ((init_tow_kg - ref_mass) / 1000.0) * sens))
+        return max(400.0, total_burn), leg_burns, avg_wm
+
     trip_kg = climb_fuel + base_burn_hr * cruise_hr * ci_fl_mult * mel_burn_mult + descent_fuel - max(0.0, step_climb_saving_kg)
     altn_kg = (base_burn_hr * 0.92 * altn_hr + 220.0) if (alternate_required and not isolated_aerodrome) else 0.0
     contingency_kg = max(min_contingency, trip_kg * contingency_pct * max(0.25, min(1.0, redispatch_contingency_frac)))
 
     iterations = 0
     weight_burn_mult = 1.0
+    leg_burns_kg: List[int] = []
     for iterations in range(1, 10):
         takeoff_fuel = trip_kg + contingency_kg + altn_kg + final_reserve + extra_fuel_kg
-        mid_cruise_mass = est_zfw_kg + takeoff_fuel - 0.5 * trip_kg
-        delta_tons = (mid_cruise_mass - ref_mass) / 1000.0
-        weight_burn_mult = max(0.82, min(1.30, 1.0 + delta_tons * sens))
+        init_tow = est_zfw_kg + takeoff_fuel
 
-        new_cruise_fuel = base_burn_hr * cruise_hr * ci_fl_mult * mel_burn_mult * weight_burn_mult
-        new_trip = max(400.0, climb_fuel + new_cruise_fuel + descent_fuel - max(0.0, step_climb_saving_kg))
+        new_trip, leg_burns_kg, weight_burn_mult = _integrate_4d_trip_fuel(init_tow)
         new_altn = (base_burn_hr * 0.92 * weight_burn_mult * altn_hr + 220.0) if (alternate_required and not isolated_aerodrome) else 0.0
         new_cont = max(min_contingency, new_trip * contingency_pct * max(0.25, min(1.0, redispatch_contingency_frac)))
 
@@ -427,5 +509,7 @@ def solve_iterative_fuel_plan(
         "weight_burn_multiplier": round(weight_burn_mult, 4),
         "total_burn_multiplier": round(ci_fl_mult * mel_burn_mult * weight_burn_mult, 4),
         "step_climb_saving_kg": round(step_climb_saving_kg),
+        "fuel_integration_mode": "4D_LEG_VARIABLE_MASS" if len(navlog) >= 2 else "CRUISE_BULK",
+        "leg_burns_kg": leg_burns_kg,
         "convergence_iterations": iterations,
     }

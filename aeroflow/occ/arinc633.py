@@ -14,13 +14,30 @@ Implements:
 
 from __future__ import annotations
 
+import re
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 from xml.dom import minidom
 
+try:
+    from defusedxml import ElementTree as _SafeET  # type: ignore
+except ImportError:  # pragma: no cover - fallback with strict DTD/ENTITY guard
+    _SafeET = None
 
 ARINC633_NS = "http://aeec.aviation-ia.net/633"
+_XXE_PATTERN = re.compile(r"<!\s*(DOCTYPE|ENTITY)\b", re.IGNORECASE)
+
+
+def _safe_parse_xml(raw_xml: str) -> ET.Element:
+    cleaned = (raw_xml or "").strip()
+    if not cleaned:
+        raise ValueError("Empty ARINC 633 XML payload.")
+    if _XXE_PATTERN.search(cleaned):
+        raise ValueError("Rejected XML containing forbidden DOCTYPE/ENTITY declaration (XXE protection).")
+    if _SafeET is not None:
+        return _SafeET.fromstring(cleaned)
+    return ET.fromstring(cleaned)
 
 
 def _sub(parent: ET.Element, tag: str, text: Optional[Any] = None, attrib: Optional[Dict[str, str]] = None) -> ET.Element:
@@ -75,7 +92,7 @@ def export_arinc633_xml(
     ac = _sub(root, "AircraftInfo")
     _sub(ac, "AircraftType", ofp_release.get("aircraft_code", ""))
     _sub(ac, "Registration", ofp_release.get("registration", ""))
-    _sub(ac, "PerformanceModel", ofp_release.get("perf_model_source", "BADA4_TEM"))
+    _sub(ac, "PerformanceModel", ofp_release.get("perf_model_source", "OPEN_TEM_POLAR"))
 
     # 4. FuelSummary (kg & L)
     fs = _sub(root, "FuelSummary", {"unit": "kg"})
@@ -122,7 +139,12 @@ def export_arinc633_xml(
         _sub(wp, "FlightLevel", lg.get("fl", ofp_release.get("cruise_fl", 350)))
         _sub(wp, "LegDistNM", lg.get("leg_nm", 0.0))
         _sub(wp, "CumTimeMin", lg.get("cum_min", 0))
-        _sub(wp, "WindComponentKt", lg.get("wind_comp_kt", 0.0))
+        wind_val = lg.get("wind_comp") if lg.get("wind_comp") is not None else lg.get("wind_comp_kt", 0.0)
+        _sub(wp, "WindComponentKt", wind_val)
+        if lg.get("wind_dir_deg") is not None:
+            _sub(wp, "WindDirDeg", lg["wind_dir_deg"])
+        if lg.get("wind_speed_kt") is not None:
+            _sub(wp, "WindSpeedKt", lg["wind_speed_kt"])
         _sub(wp, "EstimatedFuelOnBoardKg", lg.get("efob_kg", 0))
         _sub(wp, "MORAFeet", lg.get("mora_ft", 0))
 
@@ -160,7 +182,7 @@ def parse_arinc633_xml(raw_xml: str) -> Dict[str, Any]:
     Parse and structurally validate an inbound ARINC 633-3 FlightPlan XML payload
     into canonical AeroFlow dispatch fields for bidirectional OCC/EFB synchronization.
     """
-    root = ET.fromstring(raw_xml.strip())
+    root = _safe_parse_xml(raw_xml)
     if _local(root.tag) != "FlightPlan":
         raise ValueError(f"Expected ARINC 633 root element <FlightPlan>, got <{_local(root.tag)}>")
 

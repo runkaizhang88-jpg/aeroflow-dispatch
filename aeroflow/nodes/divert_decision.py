@@ -122,7 +122,9 @@ class DivertDecisionNode(DispatchNode):
             perf = ac["performance"]
             lim = ac["limits"]
             eff = ac["effective"]
-            cruise_burn_kgh = float(perf.get("cruise_burn_kg_hr", 2500.0)) * float(eff.get("cruise_burn_multiplier", 1.0))
+            cruise_burn_kgh = float(perf.get("cruise_fuel_burn_kg_hr", perf.get("cruise_burn_kg_hr", 2500.0))) * float(
+                eff.get("cruise_burn_multiplier", 1.0)
+            )
             base_tas_kt = float(route.get("cruise_tas_kt", perf.get("cruise_tas_kt", 450.0)))
             min_rwy_m = float(eff.get("min_runway_m", lim.get("min_runway_m", 2200)))
             oew_kg = float(eff.get("oew_kg", lim.get("oew_kg", 41413)))
@@ -130,7 +132,7 @@ class DivertDecisionNode(DispatchNode):
             est_ldg_mass_kg = min(float(lim.get("mlw_kg", 66360)), oew_kg + 15000.0 + actual_fob_kg * 0.65)
             go_around_kg = round(cruise_burn_kgh * 0.12)
         else:
-            cruise_burn_kgh = 2600.0 if ac_code != "B787-9" else 5400.0
+            cruise_burn_kgh = 2600.0 if ac_code != "B787-9" else 5450.0
             base_tas_kt = float(route.get("cruise_tas_kt", 450.0))
             min_rwy_m = 2200.0 if ac_code != "B787-9" else 2800.0
             oew_kg = 41413.0 if ac_code != "B787-9" else 128850.0
@@ -156,8 +158,8 @@ class DivertDecisionNode(DispatchNode):
         _add_cand(task.get("altn", {}).get("icao"))
         if task.get("altn2"):
             _add_cand(task["altn2"].get("icao"))
-        if task.get("dest1"):
-            _add_cand(task["dest1"].get("icao"))
+        if task.get("redispatch_dest1"):
+            _add_cand(task["redispatch_dest1"].get("icao"))
         if task.get("takeoff_altn"):
             _add_cand(task["takeoff_altn"].get("icao"))
 
@@ -202,6 +204,8 @@ class DivertDecisionNode(DispatchNode):
                         "icao": code,
                         "name": "UNKNOWN",
                         "feasible": False,
+                        "wx_verified": False,
+                        "wx_unverified": True,
                         "score": -100,
                         "disqualify_reason": "机场代码不在运行数据库中",
                     }
@@ -224,7 +228,7 @@ class DivertDecisionNode(DispatchNode):
             eff_lda = float(ntm_apt.get("lda_override_m") or rwy_m)
             rwy_ok = eff_lda >= min_rwy_m
             rwy_closed = bool(ntm_apt.get("runway_closed", False))
-            ils_us = bool(ntm_apt.get("ils_us", False))
+            ils_us = bool(ntm_apt.get("ils_unserviceable", ntm_apt.get("ils_us", False)))
 
             survey = get_airport_runway_survey(code, float(apt.get("elev_ft", 0.0)), eff_lda)
             pcr_eval = evaluate_acr_pcr_compatibility(
@@ -239,9 +243,10 @@ class DivertDecisionNode(DispatchNode):
             # Weather check (if airport weather exists in wx_data)
             w = wx_by_icao.get(code)
             wx_verified = bool(w and w.get("is_valid"))
+            wx_unverified = not wx_verified
             wx_ok = True
-            wx_summary = "参考航路气象(未实况拉取)"
-            wx_penalty = 8  # Slight preference for verified live/METAR alternates
+            wx_summary = "未核实实况气象(WX_UNVERIFIED)"
+            wx_penalty = 18  # Verified live/METAR alternates strictly preferred in routine diversions
             if w:
                 if not w.get("is_valid"):
                     wx_ok = False
@@ -270,7 +275,7 @@ class DivertDecisionNode(DispatchNode):
             if not rwy_ok:
                 disqualifiers.append(f"跑道 {round(eff_lda)}m < 需用 {round(min_rwy_m)}m")
             if not pavement_ok:
-                disqualifiers.append(f"ACR {pcr_eval['aircraft_acr']} > PCR {pcr_eval['pavement_pcr']}")
+                disqualifiers.append(f"ACR {pcr_eval['aircraft_acr']} > PCR {pcr_eval['runway_pcr']}")
             if w and not wx_ok:
                 disqualifiers.append(f"天气低于备降标准({wx_summary})")
 
@@ -302,6 +307,7 @@ class DivertDecisionNode(DispatchNode):
                     "pavement_ok": pavement_ok,
                     "ils_us": ils_us,
                     "wx_verified": wx_verified,
+                    "wx_unverified": wx_unverified,
                     "wx_summary": wx_summary,
                     "feasible": feasible,
                     "score": score,
@@ -309,7 +315,19 @@ class DivertDecisionNode(DispatchNode):
                 }
             )
 
-        evaluated.sort(key=lambda x: (0 if x["feasible"] else 1, -x["score"], x.get("dist_nm", 9999)))
+        # In routine diversion (em_mode == NONE), verified-weather feasible alternates strictly outrank unverified ones!
+        if em_mode == "NONE":
+            evaluated.sort(
+                key=lambda x: (
+                    0 if x["feasible"] else 1,
+                    0 if x.get("wx_verified") else 1,
+                    -x["score"],
+                    x.get("dist_nm", 9999),
+                )
+            )
+        else:
+            # In time-critical emergencies (MEDICAL / OEI / DEPRESS), prioritize feasibility -> shortest distance -> score
+            evaluated.sort(key=lambda x: (0 if x["feasible"] else 1, x.get("dist_nm", 9999), -x["score"]))
         feasible_list = [c for c in evaluated if c["feasible"]]
 
         # Determine diversion trigger (100% consistent with FlightWatch!)

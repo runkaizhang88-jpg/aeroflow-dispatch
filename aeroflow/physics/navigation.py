@@ -213,6 +213,7 @@ def _astar_4d_label_setting(
     mtow_kg: float,
     reference_utc: datetime,
     wind_by_ident: Optional[Dict[str, float]] = None,
+    wind_vec_by_ident: Optional[Dict[str, Tuple[float, float]]] = None,
     rad_rules: Optional[List[Dict[str, Any]]] = None,
     atfm_sectors: Optional[List[Dict[str, Any]]] = None,
     restricted_zones: Optional[List[Dict[str, Any]]] = None,
@@ -226,8 +227,14 @@ def _astar_4d_label_setting(
     Minimizes Total Trip Economic Cost ($):
       Fuel Cost ($0.85/kg) + Time Cost (CI) + FIR Overflight Fee ($) + ATFM/CTOT Delay Cost ($)
       + Vertical Step-Climb Transition Penalty + 4D Hazard Avoidance (lateral OR vertical!).
+    Honors directed (`one_way`) airways and projects true 2D upper-air wind vectors onto each edge's
+    local great-circle bearing (eliminating departure-bearing projection errors on curved/polar tracks).
     """
+    from aeroflow.adapters.open_meteo import project_wind_on_track
+    from aeroflow.physics.geodesy import initial_bearing_deg
+
     wind_map = wind_by_ident or {}
+    wind_vec_map = wind_vec_by_ident or {}
     rads = rad_rules or []
     atfm = atfm_sectors or []
     rzones = restricted_zones or []
@@ -239,7 +246,7 @@ def _astar_4d_label_setting(
         fl_levels.append(cruise_fl)
         fl_levels.sort()
 
-    # Build undirected adjacency list with precomputed great-circle leg distances
+    # Build directed/bidirectional adjacency list with precomputed great-circle distances & bearings
     adj: Dict[str, List[Tuple[str, float, Dict[str, Any]]]] = {}
     for seg in airways:
         u, v = seg["from"], seg["to"]
@@ -248,9 +255,11 @@ def _astar_4d_label_setting(
         d_nm = haversine_nm(waypoints[u]["lat"], waypoints[u]["lon"], waypoints[v]["lat"], waypoints[v]["lon"])
         fir = seg.get("fir") or waypoints[v].get("fir") or "DEFAULT"
         fee_usd = estimate_segment_overflight_fee_usd(fir, d_nm, mtow_kg)
+        one_way = bool(seg.get("one_way", False)) or str(seg.get("direction", "")).upper() in ("ONE_WAY", "FORWARD")
         meta = {**seg, "dist_nm": d_nm, "fir": fir, "fee_usd": fee_usd}
         adj.setdefault(u, []).append((v, d_nm, meta))
-        adj.setdefault(v, []).append((u, d_nm, meta))
+        if not one_way:
+            adj.setdefault(v, []).append((u, d_nm, meta))
 
     if dep_icao not in adj or dest_icao not in waypoints:
         return None, {"expanded_states": 0, "rad_blocked": [], "cdr_closed": 0, "atfm_alerts": [], "avoided_hazards": []}
@@ -309,6 +318,7 @@ def _astar_4d_label_setting(
                         next_fls.append(fl_c)
 
             wu, wv = waypoints[curr], waypoints[nxt]
+            seg_trk = initial_bearing_deg(wu["lat"], wu["lon"], wv["lat"], wv["lon"])
             for nxt_fl in next_fls:
                 # Airway FL band constraint
                 if not (int(meta.get("min_fl", 0)) <= nxt_fl <= int(meta.get("max_fl", 600))):
@@ -322,8 +332,12 @@ def _astar_4d_label_setting(
                         rad_blocked.add(rad_id)
                     continue
 
-                # 4D wind-adjusted groundspeed & leg time
-                w_comp = wind_map.get(nxt, wind_map.get(curr, 0.0))
+                # True 2D wind projection along this specific edge bearing (not initial departure bearing!)
+                wvec = wind_vec_map.get(nxt) or wind_vec_map.get(curr)
+                if wvec is not None:
+                    w_comp = project_wind_on_track(wvec[0], wvec[1], seg_trk)
+                else:
+                    w_comp = wind_map.get(nxt, wind_map.get(curr, 0.0))
                 gs_kt = max(240.0, cruise_tas_kt + w_comp)
                 leg_hr = d_nm / gs_kt
                 leg_min = leg_hr * 60.0
@@ -391,20 +405,22 @@ def build_ats_route(
     mtow_kg: float = 79015.0,
     reference_utc: Optional[datetime] = None,
     wind_by_ident: Optional[Dict[str, float]] = None,
+    wind_vec_by_ident: Optional[Dict[str, Tuple[float, float]]] = None,
     active_sigmets: Optional[List[Dict[str, Any]]] = None,
+    extra_restricted_zones: Optional[List[Dict[str, Any]]] = None,
     auto_avoid_hazards: bool = True,
     max_cruise_fl: int = 410,
 ) -> Dict[str, Any]:
     """
     Build a Time-Dependent 4D A* / Label-Setting ATS Airway Route with:
-    - Full multi-mesh graph search + RAD (Route Availability Document) + ETA-dependent CDR
-    - ATFM/CTOT sector delay cost trade-off
-    - Joint 4D lateral + vertical SIGMET/restricted airspace avoidance
+    - Directed/bidirectional multi-mesh graph search + RAD + ETA-dependent CDR
+    - True per-edge 2D wind projection + ATFM/CTOT sector delay cost trade-off
+    - Joint 4D lateral + vertical SIGMET/NOTAM/restricted airspace avoidance
     - ARINC 424 PF approach & missed-approach geometry evaluation
     """
     waypoints = navdata.get("waypoints", {})
     airways = navdata.get("airways", [])
-    restricted_zones = navdata.get("restricted_airspace", [])
+    restricted_zones = list(navdata.get("restricted_airspace", [])) + list(extra_restricted_zones or [])
     rad_rules = navdata.get("rad_rules", [])
     atfm_sectors = navdata.get("atfm_sectors", [])
     sigmets = active_sigmets or []
@@ -431,6 +447,7 @@ def build_ats_route(
         dep_icao, dest_icao, waypoints, airways,
         cruise_fl=cruise_fl, cruise_tas_kt=cruise_tas_kt, cost_index=cost_index,
         mtow_kg=mtow_kg, reference_utc=ref_dt, wind_by_ident=wind_by_ident,
+        wind_vec_by_ident=wind_vec_by_ident,
         rad_rules=rad_rules, atfm_sectors=atfm_sectors,
         restricted_zones=restricted_zones, active_sigmets=sigmets,
         auto_avoid_hazards=auto_avoid_hazards, candidate_fls=cand_fls,

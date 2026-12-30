@@ -30,13 +30,13 @@ from aeroflow.engine.types import DispatchNode
 class ReleaseGateNode(DispatchNode):
     NODE_TYPE = "ReleaseGate"
     TITLE = "放行合规门禁"
-    SUBTITLE = "16-Point Fail-Closed Gate"
+    SUBTITLE = "18-Point Fail-Closed Gate"
     CATEGORY = "Release & Analysis"
-    STANDARD_REF = "CCAR-121 Subpart U / ICAO Annex 6 / GRF"
-    DESCRIPTION = "执行 16 项确定性放行门禁：数据有效性与油载单源核验、米制/英制 RVSM 与 PBN、4D 危险空域、非对称 TAF/RVR、双备降、3 场景 ETOPS CFS 与高高原供氧、MEL 期限/互斥/(O)(M)、GRF RWYCC 0 禁止起降、货舱承重与全程空中 CG 包线、VAA/TCA/AIRAC 全链路审定。"
+    STANDARD_REF = "CCAR-121 Subpart P & U / ICAO Annex 6 / GRF"
+    DESCRIPTION = "执行 18 项确定性硬门禁：数据有效性与油载单源核验、起飞 LVTO 红线、目的地主体 TAF 门禁、米制/英制 RVSM 与 PBN、4D 危险空域、双备降、3 场景 ETOPS CFS 与高高原供氧、MEL 期限/互斥/(O)(M)、GRF RWYCC 0 与 eTOD 越障、货舱弯矩与动态 CG、VAA/TCA、AIRAC 失效拦截及机组 Part P FDTL/资质审定。"
     SPEC_NOTES = [
-        "16 项硬门禁任一 FAIL 即强制 NO-GO；主任签派员仅可对数据源/特情类门禁（DATA-VAL/SIG-AIR/WX-ADV 等）施加 Ed25519 留痕豁免。",
-        "所有结构/性能/重心/跑道关闭/RWYCC 0/MEL 冲突等物理安全硬门禁严格禁止人工豁免。",
+        "notam_data 与 rwy_perf 为强制必需输入（禁止拆线绕过安全门禁）；18 项硬门禁任一 FAIL 即强制 NO-GO。",
+        "严格禁止豁免任何物理安全、空域侵入、火山灰、过期数据或跑道/越障红线。",
     ]
     WIDGET = "compliance_matrix"
 
@@ -44,10 +44,10 @@ class ReleaseGateNode(DispatchNode):
         {"name": "flight_task", "type": "FLIGHT_TASK", "label": "航班计划"},
         {"name": "aircraft", "type": "AIRCRAFT", "label": "航空器构型"},
         {"name": "wx_data", "type": "WX_DATA", "label": "航空气象"},
-        {"name": "notam_data", "type": "NOTAM_DATA", "label": "航行通告", "optional": True},
+        {"name": "notam_data", "type": "NOTAM_DATA", "label": "航行通告"},
         {"name": "route_nav", "type": "ROUTE_NAV", "label": "航路领航"},
         {"name": "altn_policy", "type": "ALTN_POLICY", "label": "备降政策"},
-        {"name": "rwy_perf", "type": "RWY_PERF", "label": "起降性能", "optional": True},
+        {"name": "rwy_perf", "type": "RWY_PERF", "label": "起降性能"},
         {"name": "fuel_plan", "type": "FUEL_PLAN", "label": "燃油解算"},
         {"name": "loadsheet", "type": "LOADSHEET", "label": "载重平衡"},
     ]
@@ -67,10 +67,10 @@ class ReleaseGateNode(DispatchNode):
         task = inputs["flight_task"]
         ac = inputs["aircraft"]
         wx = inputs["wx_data"]
-        notam = inputs.get("notam_data")
+        notam = inputs["notam_data"]
         route = inputs["route_nav"]
         altn = inputs["altn_policy"]
-        rwy_perf = inputs.get("rwy_perf")
+        rwy_perf = inputs["rwy_perf"]
         fuel = inputs["fuel_plan"]
         wb = inputs["loadsheet"]
         eff = ac["effective"]
@@ -97,9 +97,11 @@ class ReleaseGateNode(DispatchNode):
                 err_txt = ", ".join(st.get("validation_errors") or [st.get("data_status", "INVALID")])
                 data_failures.append(f"{st.get('role', k.upper())}({st.get('icao')}): {err_txt}")
 
+        if wx["dest"].get("taf_missing_for_long_leg"):
+            data_failures.append(f"远程航段（预计 EET > 3h）目的地 {task['dest']['icao']} 缺少覆盖 ETA 的有效 TAF 预报")
         if bool(params.get("require_live_weather", False)) and wx_meta.get("mode") != "LIVE_NOAA":
             data_failures.append("已开启严苛模式，拒绝非 LIVE 外部气象数据")
-        if notam is not None and not notam.get("is_valid", True):
+        if not notam.get("is_valid", False):
             data_failures.append(f"NOTAM 数据源异常 ({notam.get('data_status')})")
         if route.get("upper_air_connected") and not route.get("upper_air_valid", True):
             data_failures.append("高空风温网格不可用 (UPPER_AIR UNAVAILABLE)")
@@ -163,19 +165,19 @@ class ReleaseGateNode(DispatchNode):
         # 4. NTM-OPS / NTM-AMB: Deterministic AIXM 5.1 / SNOWTAM / Fail-Closed Ambiguous NOTAM Gate
         dep_n = by_apt.get(task["dep"]["icao"], {})
         dest_n = by_apt.get(task["dest"]["icao"], {})
-        dep_rwy_len = dep_n.get("lda_override_m") or task["dep"]["longest_rwy_m"]
+        dep_rwy_len = dep_n.get("tora_override_m") or task["dep"]["longest_rwy_m"]
         dest_rwy_len = dest_n.get("lda_override_m") or task["dest"]["longest_rwy_m"]
         amb_items = (notam or {}).get("ambiguous_items") or []
         if dep_n.get("runway_closed") or dest_n.get("runway_closed"):
             checks.append({
                 "code": "NTM-RWY", "clause": "CCAR-121.189 / AIXM 5.1", "status": "FAIL",
-                "title": "NOTAM 跑道关闭拦截", "detail": "起飞或目的地机场主跑道关闭，禁止放行。",
+                "title": "NOTAM 跑道关闭拦截", "detail": "起飞或目的地机场无可用开放跑道（全跑道/机场关闭），禁止放行。",
             })
         elif dep_rwy_len < eff["min_runway_m"] or dest_rwy_len < eff["min_runway_m"]:
             checks.append({
                 "code": "NTM-LDA", "clause": "CCAR-121.189 / MEL", "status": "FAIL",
                 "title": "可用跑道长度不足",
-                "detail": f"DEP {dep_rwy_len}m / DEST {dest_rwy_len}m < 最小要求 {eff['min_runway_m']}m。",
+                "detail": f"DEP TORA {dep_rwy_len}m / DEST LDA {dest_rwy_len}m < 最小要求 {eff['min_runway_m']}m。",
             })
         elif amb_items:
             reasons = "; ".join(f"{a['icao']}: {a['reason']}" for a in amb_items[:2])
@@ -183,6 +185,13 @@ class ReleaseGateNode(DispatchNode):
                 "code": "NTM-AMB", "clause": "Deterministic AIS / AIXM 5.1 Gate", "status": "FAIL",
                 "title": "非结构化/复合时段 NOTAM 需人工核实阻断",
                 "detail": f"拒绝基于自由文本猜测放行（零漏判原则）：{reasons}。请切换 AIXM 5.1 或由主任签派员核对原报后签批豁免。",
+            })
+        elif dep_n.get("partial_runway_closed") or dest_n.get("partial_runway_closed"):
+            closed_list = list(dep_n.get("closed_runways") or []) + list(dest_n.get("closed_runways") or [])
+            checks.append({
+                "code": "NTM-ILS", "clause": "ICAO Annex 15 / Multi-RWY Hub", "status": "WARN",
+                "title": "多跑道枢纽局部跑道关闭提醒",
+                "detail": f"局部跑道关闭 ({', '.join(closed_list)})，其余平行跑道开放；请核对滑行/起降跑道构型。",
             })
         elif altn["dest_ils_degraded"] or altn["altn_ils_degraded"]:
             checks.append({
@@ -193,10 +202,10 @@ class ReleaseGateNode(DispatchNode):
             checks.append({
                 "code": "NTM-OPS", "clause": "ICAO Annex 15 / AIXM 5.1", "status": "PASS",
                 "title": "确定性 NOTAM / SNOWTAM 审定",
-                "detail": f"起降跑道开放（DEP {dep_rwy_len}m / DEST {dest_rwy_len}m），无模糊非标通告。",
+                "detail": f"起降跑道开放（DEP TORA {dep_rwy_len}m / DEST LDA {dest_rwy_len}m），无模糊非标通告。",
             })
 
-        # 5. SIG-AIR: 4D Restricted Airspace & Live NOAA SIGMET Check (with Auto-Avoidance status)
+        # 5. SIG-AIR: 4D Restricted Airspace & Live NOAA SIGMET Check
         haz = route.get("hazards") or {"restricted_hits": [], "sigmet_hits": [], "airspace_clear": True, "sigmet_clear": True}
         if not haz["airspace_clear"]:
             znames = ", ".join(f"{h['id']}({h['segment']})" for h in haz["restricted_hits"])
@@ -224,15 +233,16 @@ class ReleaseGateNode(DispatchNode):
                 "title": "4D 受限空域与 SIGMET 净空", "detail": "计划航路在各点高度层与飞越时间窗内均未侵入受限空域或 SIGMET。",
             })
 
-        # 6. WND-LIM: Surface Crosswind, Tailwind & VRB Variable Wind Envelope
+        # 6. WND-LIM: Surface + TAF Forecast Crosswind, Tailwind & VRB Variable Wind Envelope
         wind_fails: List[str] = []
         wind_warns: List[str] = []
         for role_key, label in (("dep", task["dep"]["icao"]), ("dest", task["dest"]["icao"])):
             w = wx[role_key]
-            wc = w["wind_components"]
-            xw_lim = eff["max_crosswind_wet_kt"] if w["is_wet_runway"] else eff["max_crosswind_dry_kt"]
+            wc = w.get("eta_wind_components") if role_key == "dest" else w["wind_components"]
+            is_wet_eff = w.get("eta_is_wet", w["is_wet_runway"]) if role_key == "dest" else w["is_wet_runway"]
+            xw_lim = eff["max_crosswind_wet_kt"] if is_wet_eff else eff["max_crosswind_dry_kt"]
             if wc["peak_crosswind_kt"] > xw_lim:
-                wind_fails.append(f"{label} 侧风 {wc['peak_crosswind_kt']}kt > 限值 {xw_lim:.0f}kt")
+                wind_fails.append(f"{label} 峰值侧风 {wc['peak_crosswind_kt']}kt > 限值 {xw_lim:.0f}kt")
             if wc["tailwind_kt"] > eff["max_tailwind_kt"]:
                 wind_fails.append(f"{label} 顺风 {wc['tailwind_kt']}kt > 限值 {eff['max_tailwind_kt']:.0f}kt")
             if w.get("wind_variable") and float(wc.get("variable_uncertainty_kt", w.get("wind_kt", 0))) >= 6.0:
@@ -240,7 +250,7 @@ class ReleaseGateNode(DispatchNode):
                 wind_warns.append(f"{label} VRB 变向风 {vrb_spd}kt（风向不确定，侧风/顺风按保守零顶风评估）")
         if wind_fails:
             checks.append({
-                "code": "WND-LIM", "clause": "AFM Wind Envelope", "status": "FAIL",
+                "code": "WND-LIM", "clause": "AFM Wind Envelope (METAR+TAF)", "status": "FAIL",
                 "title": "跑道风分量超限", "detail": "；".join(wind_fails),
             })
         elif wind_warns:
@@ -249,13 +259,27 @@ class ReleaseGateNode(DispatchNode):
                 "title": "跑道变向风 (VRB) 不确定性提示", "detail": "；".join(wind_warns),
             })
         else:
-            dxw = wx["dest"]["wind_components"]["peak_crosswind_kt"]
+            dxw = wx["dest"].get("eta_wind_components", wx["dest"]["wind_components"])["peak_crosswind_kt"]
             checks.append({
                 "code": "WND-LIM", "clause": "AFM Wind Envelope", "status": "PASS",
-                "title": "跑道侧风/顺风包线", "detail": f"目的地峰值侧风 {dxw:.1f}kt，在安全包线内。",
+                "title": "跑道侧风/顺风包线", "detail": f"目的地预计峰值侧风 {dxw:.1f}kt，在安全包线内。",
             })
 
-        # 7. TO-ALTN: CCAR-121.617 Takeoff Alternate Hard Gate
+        # 7. WX-DEP-LVTO: CCAR-121.617 / OpsSpecs C056 Departure Takeoff Minima (HARD GATE)
+        if altn.get("dep_meets_takeoff", True):
+            checks.append({
+                "code": "WX-DEP-LVTO", "clause": "CCAR-121.617 / OpsSpecs C056", "status": "PASS",
+                "title": "起飞最低标准 (LVTO) 合规",
+                "detail": altn.get("dep_takeoff_reason") or f"{task['dep']['icao']} 满足起飞最低 RVR/VIS 标准。",
+            })
+        else:
+            checks.append({
+                "code": "WX-DEP-LVTO", "clause": "CCAR-121.617 / OpsSpecs C056", "status": "FAIL",
+                "title": "起飞场低于起飞最低标准 (LVTO) 禁止起飞",
+                "detail": altn.get("dep_takeoff_reason") or f"{task['dep']['icao']} 能见度/RVR 低于起飞最低标准，严禁放行。",
+            })
+
+        # 8. TO-ALTN: CCAR-121.617 Takeoff Alternate Hard Gate
         if altn.get("takeoff_altn_required"):
             if altn.get("takeoff_altn_legal"):
                 checks.append({
@@ -273,7 +297,7 @@ class ReleaseGateNode(DispatchNode):
                 "title": "起飞返航/起飞备降", "detail": f"{task['dep']['icao']} 满足本场返航着陆标准，免选起飞备降场。",
             })
 
-        # 8. WX-DEST: Destination Landing Minima (METAR/RVR + Asymmetric TAF ETA±1h)
+        # 9. WX-DEST: CCAR-121.619 / 121.623 Destination Landing Minima (Body FAIL vs TEMPO Conditional WARN)
         taf_tag = " (含非对称TAF)" if altn.get("dest_taf_evaluated") else ""
         rvr_val = wx["dest"].get("lowest_rvr_m")
         rvr_tag = f" [RVR {rvr_val}m]" if rvr_val is not None else ""
@@ -283,14 +307,27 @@ class ReleaseGateNode(DispatchNode):
                 "title": f"目的地着陆天气标准{taf_tag}",
                 "detail": f"{task['dest']['icao']} {altn['dest_eff_ceiling_m']}m/{altn['dest_eff_vis_m']}m{rvr_tag} >= {altn['dest_min_ceiling_m']}m/{altn['dest_min_vis_m']}m。",
             })
+        elif altn.get("dest_conditional_temp") and altn.get("dest_dispatch_legal"):
+            checks.append({
+                "code": "WX-DEST", "clause": "CCAR-121.623 (Conditional TEMPO)", "status": "WARN",
+                "title": f"目的地 TEMPO 临界条件放行{taf_tag}",
+                "detail": (
+                    f"{task['dest']['icao']} 主体预报 {altn.get('dest_body_ceiling_m')}m/{altn.get('dest_body_vis_m')}m 达标，"
+                    f"间歇 TEMPO/PROB40 {altn['dest_eff_ceiling_m']}m/{altn['dest_eff_vis_m']}m{rvr_tag} >= 50% 标准，已强制激活双备降。"
+                ),
+            })
         else:
             checks.append({
-                "code": "WX-DEST", "clause": "CCAR-121.619", "status": "WARN",
-                "title": f"目的地低于着陆标准{taf_tag}",
-                "detail": f"{task['dest']['icao']} ETA±1h 最劣 {altn['dest_eff_ceiling_m']}m/{altn['dest_eff_vis_m']}m{rvr_tag} < {altn['dest_min_ceiling_m']}m/{altn['dest_min_vis_m']}m，已激活双备降。",
+                "code": "WX-DEST", "clause": "CCAR-121.619", "status": "FAIL",
+                "title": f"目的地主体天气低于着陆标准阻断放行{taf_tag}",
+                "detail": (
+                    f"{task['dest']['icao']} 主体预报 {altn.get('dest_body_ceiling_m', altn['dest_eff_ceiling_m'])}m/"
+                    f"{altn.get('dest_body_vis_m', altn['dest_eff_vis_m'])}m（最劣 {altn['dest_eff_vis_m']}m{rvr_tag}）"
+                    f" < 着陆标准 {altn['dest_min_ceiling_m']}m/{altn['dest_min_vis_m']}m，CCAR-121.619 禁止放行。"
+                ),
             })
 
-        # 9. ALTN-GATE: Single / Dual Destination Alternate Hard Gate
+        # 10. ALTN-GATE: Single / Dual Destination Alternate Hard Gate
         if altn["policy_legal"]:
             checks.append({
                 "code": "ALTN-GATE", "clause": "CCAR-121.621 / 121.625", "status": "PASS",
@@ -304,7 +341,7 @@ class ReleaseGateNode(DispatchNode):
                 "detail": altn["policy_reason"],
             })
 
-        # 10. ETP-DRFT: ETP / 3-Scenario ETOPS CFS / Dynamic OEI Drift-Down / High-Altitude Oxygen Escape
+        # 11. ETP-DRFT: ETP / 3-Scenario ETOPS CFS / Dynamic OEI Drift-Down / High-Altitude Oxygen Escape
         etp = route.get("etp") or {}
         etp_fails: List[str] = []
         if not etp.get("driftdown_terrain_ok", True):
@@ -337,8 +374,8 @@ class ReleaseGateNode(DispatchNode):
                 "detail": f"ETP {etp.get('etp_divert_min', 0)}m · 飘降 FL{etp.get('oei_driftdown_ceiling_ft', 22000)//100} >= MORA {etp.get('max_enroute_mora_ft', 0)}ft+2000ft{cfs_lbl}。",
             })
 
-        # 11. MEL-ENV: Calendar Expiry, Conflict Matrix, (O)/(M) Procedures & Environmental Compatibility
-        any_wet = wx["dep"]["eta_is_wet"] or wx["dest"]["eta_is_wet"] or (rwy_perf is not None and rwy_perf.get("contam_conflict", False))
+        # 12. MEL-ENV: Calendar Expiry, Conflict Matrix, (O)/(M) Procedures & Environmental Compatibility
+        any_wet = wx["dep"]["eta_is_wet"] or wx["dest"]["eta_is_wet"] or rwy_perf.get("contam_conflict", False)
         any_ice = wx["dep"]["has_icing_risk"] or wx["dest"]["has_icing_risk"]
         any_ts = wx["dep"]["eta_has_ts"] or wx["dest"]["eta_has_ts"]
         expired_mels = ac.get("expired_mels") or []
@@ -394,7 +431,7 @@ class ReleaseGateNode(DispatchNode):
                 ),
             })
 
-        # 12. FUEL-CAP (Mass AND Temperature-Dependent Jet A-1 Volumetric Tank Limit)
+        # 13. FUEL-CAP (Mass AND Temperature-Dependent Jet A-1 Volumetric Tank Limit)
         if fuel["within_tank_limit"]:
             tnk = fuel.get("tankering") or {}
             tnk_note = f" · 经济背油 +${tnk['net_savings_usd']:.0f}" if tnk.get("recommended") else ""
@@ -412,7 +449,7 @@ class ReleaseGateNode(DispatchNode):
                 "detail": f"所需总油 {fuel['block_fuel_kg']}kg ({fuel.get('block_fuel_volume_l', 0)}L) > 上限 {fuel['max_fuel_kg']}kg ({fuel.get('max_tank_volume_l', 0)}L)。",
             })
 
-        # 13. WB-MASS (Structural + MEL + Operational RunwayPerf + Combined Hold & Fuselage Running-Load/Bending)
+        # 14. WB-MASS (Structural + MEL + Operational RunwayPerf + Combined Hold & Fuselage Running-Load/Bending)
         holds_ok = bool(wb.get("hold_limits_ok", True))
         if wb["zfw_ok"] and wb["tow_ok"] and wb["lw_ok"] and wb["seats_ok"] and holds_ok:
             perf_note = f" [起降性能:{wb['to_limit_source']}]" if wb.get("rwy_perf_applied") else ""
@@ -446,13 +483,13 @@ class ReleaseGateNode(DispatchNode):
                 "title": "超出允许起降/结构/货舱/弯矩限重", "detail": " / ".join(errs),
             })
 
-        # 14. WB-CG (Continuous ZFW -> TOW -> TOC/MID/TOD Trim Tank -> LW CG Envelope)
+        # 15. WB-CG (Continuous ZFW -> TOW -> TOC/MID/TOD -> LW CG Envelope)
         mid_mac = wb.get("mid_cruise_mac", wb["tow_mac"])
         if wb["cg_ok"]:
             trim_note = f" · TrimTank {wb.get('trim_tank_max_transfer_kg', 0)}kg" if wb.get("trim_tank_equipped") else ""
             checks.append({
                 "code": "WB-CG", "clause": "CCAR-121.693 / Dynamic CG", "status": "PASS",
-                "title": "全程动态重心与配平油箱包线",
+                "title": "全程动态重心包线",
                 "detail": f"ZFW {wb['zfw_mac']}% -> TOW {wb['tow_mac']}% -> MID {mid_mac}% -> LW {wb['lw_mac']}%{trim_note} 全部在包线内。",
             })
         else:
@@ -462,40 +499,52 @@ class ReleaseGateNode(DispatchNode):
                 "detail": f"ZFW {wb['zfw_mac']}% / TOW {wb['tow_mac']}% / MID {mid_mac}% / LW {wb['lw_mac']}% 越界。",
             })
 
-        # 15. RWY-PERF: ICAO GRF RWYCC 0, BADA 4 / OEM SCAP eTOD Net Flight Path & Annex 14 ACR/PCR Pavement
-        if rwy_perf is not None:
-            acr_pcr = rwy_perf.get("acr_pcr") or {}
-            if rwy_perf.get("rwycc_prohibited"):
-                checks.append({
-                    "code": "RWY-PERF", "clause": "ICAO GRF / CCAR-121.189", "status": "FAIL",
-                    "title": "GRF RWYCC 0 湿冰跑道禁止起降",
-                    "detail": f"起飞/着陆道面评估为 RWYCC {rwy_perf['dep_rwycc']}/{rwy_perf['dest_rwycc']}（刹车效应 NIL），严格禁止起降放行。",
-                })
-            elif acr_pcr and not acr_pcr.get("pavement_ok", True):
-                checks.append({
-                    "code": "PCR-PAV", "clause": "ICAO Annex 14 ACR/PCR", "status": "FAIL",
-                    "title": "道面承载强度 ACR 超出跑道 PCR 限值",
-                    "detail": f"航空器 ACR {acr_pcr['aircraft_acr']} > 跑道 PCR {acr_pcr['pcr_code']}（超载比 {acr_pcr['overload_ratio']}x > 允许 {acr_pcr['concession_limit']}x）。",
-                })
-            else:
-                flx_txt = f"FLX {rwy_perf['flex_temp_c']}°C" if rwy_perf.get("flex_temp_c") is not None else "TOGA"
-                pcr_txt = f" · ACR {acr_pcr.get('aircraft_acr', '-')}/PCR {acr_pcr.get('runway_pcr', '-')}" if acr_pcr else ""
-                checks.append({
-                    "code": "RWY-PERF", "clause": "ICAO GRF / BADA 4 eTOD / ACR-PCR", "status": "PASS",
-                    "title": "起降性能、eTOD 越障与道面承载",
-                    "detail": (
-                        f"[{rwy_perf.get('perf_model_source', 'BADA4_TEM')}] RWYCC {rwy_perf['dep_rwycc']}/{rwy_perf['dest_rwycc']} · "
-                        f"{rwy_perf['selected_flap']} ({flx_txt}) · V {rwy_perf['v1_kt']}/{rwy_perf['vr_kt']}/{rwy_perf['v2_kt']}kt{pcr_txt}。"
-                    ),
-                })
-        else:
+        # 16. RWY-PERF: Fail-Closed eTOD Obstacle Clearance, GRF RWYCC 0, and DEP+DEST ACR/PCR Pavement
+        acr_pcr = rwy_perf.get("acr_pcr") or {}
+        dest_acr_pcr = rwy_perf.get("dest_acr_pcr") or {}
+        nfp_info = rwy_perf.get("oei_net_flight_path") or {}
+        if rwy_perf.get("rwycc_prohibited"):
             checks.append({
-                "code": "RWY-PERF", "clause": "CCAR-121.189", "status": "PASS",
-                "title": "起降性能（结构基线模式）",
-                "detail": "未挂载独立 RunwayPerf 节点，采用机型结构/MEL 限重基线。",
+                "code": "RWY-PERF", "clause": "ICAO GRF / CCAR-121.189", "status": "FAIL",
+                "title": "GRF RWYCC 0 湿冰跑道禁止起降",
+                "detail": f"起飞/着陆道面评估为 RWYCC {rwy_perf['dep_rwycc']}/{rwy_perf['dest_rwycc']}（刹车效应 NIL），严格禁止起降放行。",
+            })
+        elif rwy_perf.get("operational_mtow_kg", 0) <= 0 or not nfp_info.get("all_obstacles_cleared", True):
+            min_clr = rwy_perf.get("etod_min_clearance_ft")
+            checks.append({
+                "code": "RWY-PERF", "clause": "CCAR-121.189 / eTOD Net Path", "status": "FAIL",
+                "title": f"起飞性能/eTOD 越障无可行解 ({rwy_perf.get('to_limiting_factor')})",
+                "detail": (
+                    f"空机 OEW 亦无法满足起飞限重或越障净空要求（最小净空 {min_clr}ft < 35ft，限制项 {rwy_perf.get('to_limiting_factor')}），强制 NO-GO。"
+                ),
+            })
+        elif rwy_perf.get("operational_mlw_kg", 0) <= 0:
+            checks.append({
+                "code": "RWY-PERF", "clause": "CCAR-121.195 / Landing Field", "status": "FAIL",
+                "title": f"着陆跑道性能无可行解 ({rwy_perf.get('ldg_limiting_factor')})",
+                "detail": f"目的地 {task['dest']['icao']} 可用着陆距离 {rwy_perf.get('dest_lda_m')}m 无法满足空机着陆需求，强制 NO-GO。",
+            })
+        elif not rwy_perf.get("pavement_ok", True):
+            bad_pcr = acr_pcr if not acr_pcr.get("pavement_ok", True) else dest_acr_pcr
+            apt_lbl = task["dep"]["icao"] if bad_pcr is acr_pcr else task["dest"]["icao"]
+            checks.append({
+                "code": "PCR-PAV", "clause": "ICAO Annex 14 ACR/PCR", "status": "FAIL",
+                "title": f"{apt_lbl} 道面承载强度 ACR 超出 PCR 限值",
+                "detail": f"航空器 ACR {bad_pcr.get('aircraft_acr')} > 跑道 PCR {bad_pcr.get('pcr_code')}（超载比 {bad_pcr.get('overload_ratio')}x > 允许 {bad_pcr.get('concession_limit')}x）。",
+            })
+        else:
+            flx_txt = f"FLX {rwy_perf['flex_temp_c']}°C" if rwy_perf.get("flex_temp_c") is not None else "TOGA"
+            pcr_txt = f" · ACR {acr_pcr.get('aircraft_acr', '-')}/PCR {acr_pcr.get('runway_pcr', '-')}" if acr_pcr else ""
+            checks.append({
+                "code": "RWY-PERF", "clause": "ICAO GRF / eTOD / ACR-PCR", "status": "PASS",
+                "title": "起降性能、eTOD 越障与道面承载",
+                "detail": (
+                    f"[{rwy_perf.get('perf_model_source', 'OPEN_TEM_POLAR')}] RWYCC {rwy_perf['dep_rwycc']}/{rwy_perf['dest_rwycc']} · "
+                    f"{rwy_perf['selected_flap']} ({flx_txt}) · V {rwy_perf['v1_kt']}/{rwy_perf['vr_kt']}/{rwy_perf['v2_kt']}kt{pcr_txt}。"
+                ),
             })
 
-        # 16. WX-ADV: VAA / TCA / SWXA Special Advisories & 28-Day AIRAC Currency
+        # 17. WX-ADV: VAA / TCA / SWXA Special Advisories & Mandatory 28-Day AIRAC Currency (Expired AIRAC = HARD FAIL!)
         adv = wx_meta.get("advisories") or {"vaa_active": False, "tca_active": False, "swxa_active": False, "alerts": []}
         airac = route.get("airac") or {"cycle": "2613", "is_current": True, "status": "CURRENT"}
         if adv.get("vaa_active") or adv.get("tca_active"):
@@ -504,20 +553,52 @@ class ReleaseGateNode(DispatchNode):
                 "title": "火山灰 (VAA) 或热带气旋 (TCA) 预警阻断",
                 "detail": "；".join(adv.get("alerts") or ["检测到有效 VAA/TCA 危险通告"]),
             })
-        elif adv.get("swxa_active") or not airac.get("is_current", True):
-            notes = list(adv.get("alerts") or [])
-            if not airac.get("is_current", True):
-                notes.append(f"导航数据库 AIRAC {airac['cycle']} 状态为 {airac['status']}")
+        elif not airac.get("is_current", True):
             checks.append({
-                "code": "WX-ADV", "clause": "ICAO Annex 3 & 15 / AIRAC", "status": "WARN",
-                "title": "空间天气或 AIRAC 周期提醒",
-                "detail": "；".join(notes),
+                "code": "WX-ADV", "clause": "ICAO Annex 15 / AIRAC 28-Day", "status": "FAIL",
+                "title": "导航数据库 AIRAC 周期过期阻断放行",
+                "detail": f"导航数据库 AIRAC {airac['cycle']} 状态为 {airac['status']}（禁止使用过期导航数据放行 IFR 航班）。",
+            })
+        elif adv.get("swxa_active"):
+            checks.append({
+                "code": "WX-ADV", "clause": "ICAO Annex 3 / SWXA", "status": "WARN",
+                "title": "空间天气 (SWXA) 通告提醒",
+                "detail": "；".join(adv.get("alerts") or ["检测到空间天气通信/GNSS 扰动"]),
             })
         else:
             checks.append({
                 "code": "WX-ADV", "clause": "ICAO Annex 3 & 15 / AIRAC", "status": "PASS",
                 "title": "特情通告 (VAA/TCA/SWXA) 与 AIRAC",
                 "detail": f"无火山灰/台风/空间天气告警 · AIRAC {airac['cycle']} 有效（剩余 {airac.get('days_remaining', 0)} 天）。",
+            })
+
+        # 18. CREW-LEG: CCAR-121 Part P Flight Duty Period (FDTL) & Special Airport / RNP AR Qualification
+        crew = task.get("crew") or {}
+        crew_fails: List[str] = []
+        fdp_planned = float(crew.get("fdp_planned_hr", 6.0))
+        fdp_limit = float(crew.get("fdp_limit_hr", 14.0))
+        rest_hr = float(crew.get("rest_hr", 12.0))
+        max_apt_elev = max(float(task["dep"].get("elev_ft", 0.0)), float(task["dest"].get("elev_ft", 0.0)))
+        if fdp_planned > fdp_limit:
+            crew_fails.append(f"计划执勤期 FDP {fdp_planned:.1f}h > CCAR-121 Part P 限值 {fdp_limit:.1f}h")
+        if rest_hr < 10.0:
+            crew_fails.append(f"航前连续休息 {rest_hr:.1f}h < 法规最低 10.0h")
+        if max_apt_elev >= 8000.0 and not bool(crew.get("pic_high_alt_qualified", True)):
+            crew_fails.append(f"起降场标高 {round(max_apt_elev)}ft ≥ 8000ft（高高原机场），但机长无高高原运行资质")
+        if str(task.get("pbn_spec", "")).upper() == "RNP_AR" and not bool(crew.get("pic_rnp_ar_qualified", True)):
+            crew_fails.append("航路/进近要求 RNP AR，但机长缺少 RNP AR 特殊批准资质")
+
+        if crew_fails:
+            checks.append({
+                "code": "CREW-LEG", "clause": "CCAR-121 Part P / FDTL & Qual", "status": "FAIL",
+                "title": "机组执勤期 (FDTL) 或特殊运行资质不合规",
+                "detail": "；".join(crew_fails),
+            })
+        else:
+            checks.append({
+                "code": "CREW-LEG", "clause": "CCAR-121 Part P / FDTL & Qual", "status": "PASS",
+                "title": "机组执勤期 (FDTL) 与资质审定",
+                "detail": f"FDP {fdp_planned:.1f}h / {fdp_limit:.1f}h · 航前休息 {rest_hr:.1f}h · 机长资质满足本航段运行要求。",
             })
 
         fails = sum(1 for c in checks if c["status"] == "FAIL")

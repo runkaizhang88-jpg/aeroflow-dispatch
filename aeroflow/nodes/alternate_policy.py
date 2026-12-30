@@ -102,6 +102,7 @@ class AlternatePolicyNode(DispatchNode):
         {"name": "company_always_altn", "label": "公司规范：至少指定 1 个备降场", "type": "boolean", "default": True},
         {"name": "force_two_alternates", "label": "运行政策：强制启用双备降门禁", "type": "boolean", "default": False},
         {"name": "high_minima_pic", "label": "高标准机长（着陆标准 +30m/+800m）", "type": "boolean", "default": False},
+        {"name": "dep_takeoff_min_vis_m", "label": "起飞最低标准 RVR/VIS (CCAR-121.617 LVTO)", "type": "number", "default": 400, "min": 125, "max": 1600, "step": 50, "unit": "m"},
     ]
 
     def execute(
@@ -130,14 +131,24 @@ class AlternatePolicyNode(DispatchNode):
         high_pic = bool(params.get("high_minima_pic", False))
         always_altn = bool(params.get("company_always_altn", True))
         force_dual = bool(params.get("force_two_alternates", False))
+        dep_to_min_vis = int(params.get("dep_takeoff_min_vis_m") or 400)
 
-        # 1. CCAR-121.617 Takeoff Alternate Check
+        # 1a. CCAR-121.617 / OpsSpecs C056 Departure Takeoff Minima (LVTO HARD GATE)
         dep_notam = by_apt.get(dep_apt["icao"], {})
         dep_ils_out = bool(dep_notam.get("ils_unserviceable", False))
+        dep_wx_valid = bool(dep_wx.get("is_valid", False))
+        dep_eff_vis = int(dep_wx["lowest_rvr_m"]) if (dep_wx.get("lowest_rvr_m") is not None and dep_wx_valid) else int(dep_wx["vis_m"])
+        dep_meets_takeoff = dep_wx_valid and (dep_eff_vis >= dep_to_min_vis)
+        dep_takeoff_reason = (
+            f"DEP {dep_apt['icao']} RVR/VIS {dep_eff_vis}m >= 起飞最低标准 {dep_to_min_vis}m"
+            if dep_meets_takeoff
+            else f"DEP {dep_apt['icao']} 实况 RVR/VIS {dep_eff_vis}m < 起飞最低标准 {dep_to_min_vis}m（低于 LVTO 起飞红线，禁止起飞）"
+        )
+
+        # 1b. CCAR-121.617 Takeoff Alternate Check (Departure below return landing minima)
         dep_min_ceil = int(dep_apt["landing_min_ceiling_m"]) + (30 if high_pic else 0) + (60 if dep_ils_out else 0)
         dep_min_vis = int(dep_apt["landing_min_vis_m"]) + (800 if high_pic else 0) + (800 if dep_ils_out else 0)
-        dep_wx_valid = bool(dep_wx.get("is_valid", False))
-        dep_meets_return_ldg = dep_wx_valid and (dep_wx["ceiling_m"] >= dep_min_ceil) and (dep_wx["vis_m"] >= dep_min_vis)
+        dep_meets_return_ldg = dep_wx_valid and (dep_wx["ceiling_m"] >= dep_min_ceil) and (dep_eff_vis >= dep_min_vis)
         takeoff_altn_required = not dep_meets_return_ldg
 
         to_altn_legal = True
@@ -162,7 +173,7 @@ class AlternatePolicyNode(DispatchNode):
                         errs.append(to_eval["reason"])
                     to_altn_reason = f"T/O ALTN {to_altn_apt['icao']} 违规: {'; '.join(errs)}"
 
-        # 2. Destination & Single/Dual Alternate Check (incorporating TAF ETA±1h worst-case)
+        # 2. CCAR-121.619 / 121.623 Destination Minima & Single/Dual Alternate Check
         dest_notam = by_apt.get(dest_apt["icao"], {})
         dest_ils_out = bool(dest_notam.get("ils_unserviceable", False))
         dest_min_ceil = int(dest_apt["landing_min_ceiling_m"]) + (30 if high_pic else 0) + (60 if dest_ils_out else 0)
@@ -171,8 +182,16 @@ class AlternatePolicyNode(DispatchNode):
         dest_wx_valid = bool(dest_wx.get("is_valid", False))
         dest_eff_ceil = int(dest_wx.get("eta_ceiling_m", dest_wx["ceiling_m"]))
         dest_eff_vis = int(dest_wx.get("eta_vis_m", dest_wx["vis_m"]))
+        dest_body_ceil = int(dest_wx.get("eta_body_ceiling_m", dest_eff_ceil))
+        dest_body_vis = int(dest_wx.get("eta_body_vis_m", dest_eff_vis))
         dest_eff_ts = bool(dest_wx.get("eta_has_ts", dest_wx["has_thunderstorm"]))
+
+        dest_body_meets_landing = dest_wx_valid and (dest_body_ceil >= dest_min_ceil) and (dest_body_vis >= dest_min_vis)
         dest_meets_landing = dest_wx_valid and (dest_eff_ceil >= dest_min_ceil) and (dest_eff_vis >= dest_min_vis)
+        # CCAR-121.623: Conditional dispatch permitted ONLY when BODY >= minima AND TEMPO/PROB40 >= 50% of minima + dual alternates
+        dest_temp_meets_half = dest_wx_valid and (dest_eff_vis >= dest_min_vis * 0.5) and (dest_eff_ceil >= dest_min_ceil * 0.5)
+        dest_conditional_temp = dest_body_meets_landing and (not dest_meets_landing) and dest_temp_meets_half
+        dest_dispatch_legal = dest_body_meets_landing and (dest_meets_landing or dest_temp_meets_half)
 
         exempt_123 = (
             dest_wx_valid
@@ -243,6 +262,10 @@ class AlternatePolicyNode(DispatchNode):
             "altn_icao": altn1_apt["icao"],
             "altn2_icao": altn2_apt["icao"] if altn2_apt else None,
             "takeoff_altn_icao": to_altn_apt["icao"] if to_altn_apt else None,
+            "dep_takeoff_min_vis_m": dep_to_min_vis,
+            "dep_eff_vis_m": dep_eff_vis,
+            "dep_meets_takeoff": dep_meets_takeoff,
+            "dep_takeoff_reason": dep_takeoff_reason,
             "takeoff_altn_required": takeoff_altn_required,
             "takeoff_altn_legal": to_altn_legal,
             "takeoff_altn_dist_nm": to_altn_dist_nm,
@@ -251,10 +274,15 @@ class AlternatePolicyNode(DispatchNode):
             "altn_ils_degraded": altn1_eval["ils_degraded"] or altn2_eval["ils_degraded"],
             "dest_min_ceiling_m": dest_min_ceil,
             "dest_min_vis_m": dest_min_vis,
+            "dest_body_ceiling_m": dest_body_ceil,
+            "dest_body_vis_m": dest_body_vis,
             "dest_eff_ceiling_m": dest_eff_ceil,
             "dest_eff_vis_m": dest_eff_vis,
             "dest_taf_evaluated": bool(dest_wx.get("taf_eval", {}).get("valid_for_eta")),
+            "dest_body_meets_landing": dest_body_meets_landing,
             "dest_meets_landing": dest_meets_landing,
+            "dest_conditional_temp": dest_conditional_temp,
+            "dest_dispatch_legal": dest_dispatch_legal,
             "exempt_123": exempt_123,
             "alternate_required": alternate_required,
             "two_alternates_required": two_alternates_required,
@@ -272,13 +300,14 @@ class AlternatePolicyNode(DispatchNode):
             "policy_reason": policy_reason,
         }
 
+        all_legal = policy_legal and to_altn_legal and dep_meets_takeoff and dest_dispatch_legal
         return {
             "altn_policy": policy,
             "_kpi": [
                 {"k": "DEST ALTN", "v": "2x ALTN" if two_alternates_required else ("1x ALTN" if alternate_required else "EXEMPT")},
                 {"k": "FUEL ALTN", "v": governing_icao},
-                {"k": "T/O ALTN", "v": ("LEGAL" if to_altn_legal else "FAIL") if takeoff_altn_required else "NOT REQ"},
-                {"k": "GATE", "v": "LEGAL" if (policy_legal and to_altn_legal) else "FAIL"},
+                {"k": "DEP LVTO", "v": "OK" if dep_meets_takeoff else "FAIL"},
+                {"k": "GATE", "v": "LEGAL" if all_legal else "FAIL"},
             ],
             "_summary": f"{policy_reason}" + (f" | {to_altn_reason}" if takeoff_altn_required else ""),
         }

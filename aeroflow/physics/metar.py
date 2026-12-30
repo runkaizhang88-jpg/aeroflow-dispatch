@@ -166,7 +166,9 @@ def parse_metar(
     """
     ref = (reference_utc or utc_now()).astimezone(timezone.utc)
     text = " ".join((raw_text or "").strip().upper().split())
-    tokens = text.split(" ") if text else []
+    # Strip RMK / TEMPO / BECMG tail before scanning core METAR observation groups
+    main_text = re.split(r"\bRMK\b", text, maxsplit=1)[0].strip() if text else ""
+    tokens = main_text.split(" ") if main_text else []
     errors: List[str] = []
 
     if not text:
@@ -216,7 +218,7 @@ def parse_metar(
     wind_dir_str = "MISSING"
     wind_kt = 0
     gust_kt: Optional[int] = None
-    wm = re.search(r"\b(\d{3}|VRB)(\d{2,3})(?:G(\d{2,3}))?(KT|MPS)\b", text)
+    wm = re.search(r"\b(\d{3}|VRB)(\d{2,3})(?:G(\d{2,3}))?(KT|MPS)\b", main_text)
     if wm:
         wdir, wspd, wgust, unit = wm.groups()
         wind_dir_str = wdir
@@ -229,9 +231,9 @@ def parse_metar(
     else:
         errors.append("MISSING_WIND_GROUP")
 
-    # 4. Visibility & CAVOK (required — NO silent fallback to 9999m!)
+    # 4. Visibility & CAVOK (required — NO silent fallback to 9999m! Parsed strictly from pre-RMK body)
     cavok = "CAVOK" in tokens
-    parsed_vis = _parse_visibility_m(tokens, text)
+    parsed_vis = _parse_visibility_m(tokens, main_text)
     if parsed_vis is None:
         errors.append("MISSING_VISIBILITY")
         vis_m = 0  # Fail-closed conservative value
@@ -244,7 +246,7 @@ def parse_metar(
     if cavok:
         clouds.append("CAVOK")
     else:
-        for m in re.finditer(r"\b(FEW|SCT|BKN|OVC|VV)(\d{3})(CB|TCU)?\b", text):
+        for m in re.finditer(r"\b(FEW|SCT|BKN|OVC|VV)(\d{3})(CB|TCU)?\b", main_text):
             cov, h_str, cb = m.groups()
             h_ft = int(h_str) * 100
             clouds.append(f"{cov}{h_str}{cb or ''}")
@@ -275,38 +277,60 @@ def parse_metar(
     # 6. Temperature / Dewpoint & QNH
     temp_c = 15
     dew_c = 8
-    td = re.search(r"\b(M?\d{2})/(M?\d{2})\b", text)
+    td = re.search(r"\b(M?\d{2})/(M?\d{2})\b", main_text)
     if td:
         t_s, d_s = td.groups()
         temp_c = -int(t_s[1:]) if t_s.startswith("M") else int(t_s)
         dew_c = -int(d_s[1:]) if d_s.startswith("M") else int(d_s)
 
     qnh_hpa = 1013
-    qm = re.search(r"\bQ(\d{4})\b", text)
-    am = re.search(r"\bA(\d{4})\b", text)
+    qm = re.search(r"\bQ(\d{4})\b", main_text)
+    am = re.search(r"\bA(\d{4})\b", main_text)
     if qm:
         qnh_hpa = int(qm.group(1))
     elif am:
         qnh_hpa = round((int(am.group(1)) / 100.0) * 33.8639)
 
-    # 7. Weather phenomena
+    # 7. ICAO Annex 3 Compound Weather Phenomena Grammar (+FZRA, +TSGR, -RASN, +SHRASN, VCTS, etc.)
+    _icao_wx_re = re.compile(
+        r"^([+-]|VC)?(MI|PR|BC|DR|BL|SH|TS|FZ)?((?:DZ|RA|SN|SG|IC|PL|GR|GS|UP|BR|FG|FU|VA|DU|SA|HZ|PY|PO|SQ|FC|SS|DS)+)$"
+    )
     phenomena: List[str] = []
     is_wet = False
     has_ts = False
     has_icing = False
     for tok in tokens:
+        if tok in skip_words or tok == icao or tok in ("CAVOK", "NOSIG", "NSC", "NCD", "SKC", "CLR"):
+            continue
         if tok in WX_CODES:
             info = WX_CODES[tok]
             phenomena.append(tok)
             is_wet = is_wet or info["wet"]
             has_ts = has_ts or info["ts"]
             has_icing = has_icing or info["icing"]
+            continue
+        m_wx = _icao_wx_re.fullmatch(tok)
+        if m_wx:
+            inten, desc, body_wx = m_wx.group(1) or "", m_wx.group(2) or "", m_wx.group(3) or ""
+            # Avoid matching plain 4-letter ICAO/words with no weather semantics
+            parts = [body_wx[i : i + 2] for i in range(0, len(body_wx), 2)]
+            if not inten and not desc and len(parts) == 1 and parts[0] not in ("RA", "DZ", "SN", "SG", "PL", "GR", "GS", "FG", "BR", "HZ", "SQ", "FC", "SS", "DS", "VA"):
+                continue
+            phenomena.append(tok)
+            if desc == "TS" or "SQ" in parts or "FC" in parts:
+                has_ts = True
+            if inten != "VC" and any(p in ("RA", "DZ", "SN", "SG", "PL", "GR", "GS", "UP") for p in parts):
+                is_wet = True
+            if desc == "FZ" or any(p in ("SN", "SG", "PL", "IC", "GR", "GS") for p in parts):
+                has_icing = True
+    if any("CB" in c for c in clouds):
+        has_ts = True
     if is_wet and temp_c <= 2:
         has_icing = True
 
     # 7b. Multi-segment Runway Visual Range (RVR: e.g., R36L/0550N, R18R/0400V0800U, R04R/2400FT)
     rvr_reports: List[Dict[str, Any]] = []
-    for rm in re.finditer(r"\bR(\d{2}[LRC]?)/([MP]?)(\d{4})(?:V([MP]?)(\d{4}))?(FT)?([UDN]?)\b", text):
+    for rm in re.finditer(r"\bR(\d{2}[LRC]?)/([MP]?)(\d{4})(?:V([MP]?)(\d{4}))?(FT)?([UDN]?)\b", main_text):
         rwy_id = rm.group(1)
         val1 = int(rm.group(3))
         is_ft = bool(rm.group(6))

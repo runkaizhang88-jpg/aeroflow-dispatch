@@ -61,15 +61,56 @@ def generate_icao_fpl(ofp: Dict[str, Any]) -> Dict[str, Any]:
     eobt = dt.strftime("%H%M")
     dof = dt.strftime("%y%m%d")
 
-    # Item 15 Speed & Initial Level (Metric S1070 for CAAC Metric RVSM, F350 for Imperial)
+    # Item 15 Speed & Initial Level:
+    # China ATMB Metric RVSM uses km/h + 10m level (e.g. K0852S1070); Imperial uses kt + FL (e.g. N0460F350)
     tas_kt = int(ofp.get("cruise_tas_kt") or 450)
+    tas_kmh = round(tas_kt * 1.852)
     airspace_sys = str(ofp.get("airspace_system") or "")
-    if airspace_sys == "CAAC_METRIC_RVSM" and ofp.get("assigned_meters"):
+    is_metric = airspace_sys == "CAAC_METRIC_RVSM" and bool(ofp.get("assigned_meters"))
+    if is_metric:
         lvl_str = f"S{int(ofp['assigned_meters']) // 10:04d}"
+        spd_lvl_init = f"K{tas_kmh:04d}{lvl_str}"
     else:
         lvl_str = f"F{int(ofp.get('effective_fl', 350)):03d}"
-    route_str = str(ofp.get("airway_spec") or "DCT")
-    item15 = f"N{tas_kt:04d}{lvl_str} {route_str}"
+        spd_lvl_init = f"N{tas_kt:04d}{lvl_str}"
+
+    # Build ICAO Doc 4444 / ATMB Item 15: [SID] FIX AWY FIX[/NEW_SPD_LVL] AWY FIX [STAR]
+    navlog = ofp.get("navlog") or []
+    route_tokens: List[str] = []
+    if len(navlog) >= 3:
+        enr_legs = navlog[1:-1]
+        prev_awy: str = ""
+        prev_fl = int(enr_legs[0].get("fl", ofp.get("effective_fl", 350)))
+        for idx, lg in enumerate(enr_legs):
+            fix = str(lg.get("fix", "")).upper()
+            awy = str(lg.get("airway") or "DCT").upper()
+            cur_fl = int(lg.get("fl", prev_fl))
+            cur_fir = str(lg.get("fir") or "")
+            if idx == 0:
+                route_tokens.append(fix)
+                prev_awy = awy
+                continue
+            if awy != prev_awy:
+                # Emit connecting waypoint before airway switch, or DCT
+                route_tokens.append(awy)
+                prev_awy = awy
+            # Emit speed/level change group on step climb or metric->imperial border change
+            fix_tok = fix
+            if cur_fl != prev_fl:
+                leg_tas = int(lg.get("tas") or tas_kt)
+                if cur_fir[:2] in ("ZB", "ZG", "ZH", "ZJ", "ZL", "ZP", "ZS", "ZU", "ZW", "ZY"):
+                    m_lvl = round(cur_fl * 30.48 / 100.0) * 10
+                    fix_tok = f"{fix}/K{round(leg_tas * 1.852):04d}S{m_lvl:04d}"
+                else:
+                    fix_tok = f"{fix}/N{leg_tas:04d}F{cur_fl:03d}"
+                prev_fl = cur_fl
+            if idx == len(enr_legs) - 1 or (idx + 1 < len(enr_legs) and str(enr_legs[idx + 1].get("airway") or "DCT").upper() != awy) or fix_tok != fix:
+                route_tokens.append(fix_tok)
+        route_str = " ".join(route_tokens) or str(ofp.get("airway_spec") or "DCT")
+    else:
+        route_str = str(ofp.get("airway_spec") or "DCT")
+
+    item15 = f"{spd_lvl_init} {route_str}"
 
     # Item 16 EET & Alternates
     eh, em = divmod(int(ofp.get("eet_min", 90)), 60)
@@ -79,7 +120,7 @@ def generate_icao_fpl(ofp: Dict[str, Any]) -> Dict[str, Any]:
     # Item 18 FIR EETs & Remarks
     firs_eet: List[str] = []
     seen_firs = set()
-    for lg in ofp.get("navlog") or []:
+    for lg in navlog:
         fir = str(lg.get("fir") or "")
         if fir and fir != "DEFAULT" and fir not in seen_firs:
             seen_firs.add(fir)
@@ -91,12 +132,13 @@ def generate_icao_fpl(ofp: Dict[str, Any]) -> Dict[str, Any]:
     step_rmk = f" STEP/FL{step['step_fl']}" if step.get("step_climb_recommended") else ""
     item18 = f"PBN/{pbn_str} NAV/RNVD1E2A1 DOF/{dof} REG/{reg} {eet_field} OPR/AEROFLOW{to_altn_rmk}{step_rmk} RMK/TCAS EQUIPPED".strip()
 
-    # Item 19 Endurance & POB
+    # Item 19 Supplementary Info (held by dispatch/ATS for SAR RQS queries — NOT transmitted in routine AFTN FPL!)
     end_min = int(ofp.get("endurance_min") or (int(ofp.get("eet_min", 90)) + 90))
     end_h, end_m = divmod(end_min, 60)
     pob = int(ofp.get("total_pax") or 150) + 6
     item19 = f"E/{end_h:02d}{end_m:02d} P/{pob:03d} R/UVE S/M J/L D/02 100 C ORANGE A/WHITE BLUE"
 
+    # Routine ICAO Doc 4444 FPL message (Items 3-18 ONLY)
     fpl_text = "\n".join(
         [
             f"(FPL-{flight_no}-IS",
@@ -104,8 +146,7 @@ def generate_icao_fpl(ofp: Dict[str, Any]) -> Dict[str, Any]:
             f"-{dep}{eobt}",
             f"-{item15}",
             f"-{item16}",
-            f"-{item18}",
-            f"-{item19})",
+            f"-{item18})",
         ]
     )
 
@@ -133,6 +174,7 @@ def generate_icao_fpl(ofp: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "icao_fpl": fpl_text,
         "aftn_message": aftn_msg,
+        "supplementary_item19": item19,
         "acars_uplink": acars_uplink,
         "items": {
             "item7": flight_no,
@@ -146,3 +188,19 @@ def generate_icao_fpl(ofp: Dict[str, Any]) -> Dict[str, Any]:
             "item19": item19,
         },
     }
+
+
+def generate_aftn_dla(flight_no: str, dep_icao: str, new_eobt_hhmm: str, dest_icao: str, dof_yymmdd: str) -> str:
+    """Generate ICAO Doc 4444 Delay (DLA) ATS message."""
+    return f"(DLA-{flight_no.upper()}-{dep_icao.upper()}{new_eobt_hhmm}-{dest_icao.upper()}-DOF/{dof_yymmdd})"
+
+
+def generate_aftn_cnl(flight_no: str, dep_icao: str, eobt_hhmm: str, dest_icao: str, dof_yymmdd: str) -> str:
+    """Generate ICAO Doc 4444 Cancellation (CNL) ATS message."""
+    return f"(CNL-{flight_no.upper()}-{dep_icao.upper()}{eobt_hhmm}-{dest_icao.upper()}-DOF/{dof_yymmdd})"
+
+
+def generate_aftn_chg(flight_no: str, dep_icao: str, eobt_hhmm: str, dest_icao: str, dof_yymmdd: str, changes: Dict[str, str]) -> str:
+    """Generate ICAO Doc 4444 Modification (CHG) ATS message (e.g., {'15': 'K0852S1130 ...'})."""
+    chg_parts = "".join(f"-{k}/{v}" for k, v in changes.items())
+    return f"(CHG-{flight_no.upper()}-{dep_icao.upper()}{eobt_hhmm}-{dest_icao.upper()}-DOF/{dof_yymmdd}{chg_parts})"

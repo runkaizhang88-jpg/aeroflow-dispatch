@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -14,6 +15,7 @@ from aeroflow.storage.db import get_default_store
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
+_AIRCRAFT_CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9\-]{1,23}$")
 
 
 def _file_digest(path: Path) -> str:
@@ -22,10 +24,18 @@ def _file_digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
 
 
+def _store_ready(store: Any) -> bool:
+    if store is None:
+        return False
+    if hasattr(store, "is_ready"):
+        return bool(store.is_ready())
+    return bool(getattr(store, "db_path", None) and store.db_path.exists())
+
+
 def load_airports_with_meta() -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Any]]:
-    # Prefer concurrency-safe SQLite WAL synced snapshot if present
+    # Prefer concurrency-safe database synced snapshot (PostgreSQL or SQLite WAL) if present
     store = get_default_store()
-    if store is not None and store.db_path.exists():
+    if _store_ready(store):
         snap = store.get_dataset_snapshot("airports")
         if snap is not None:
             return snap
@@ -64,9 +74,9 @@ def load_navdata_with_meta() -> Tuple[Dict[str, Any], Dict[str, Any]]:
     meta.setdefault("content_sha256", digest)
     meta.setdefault("dataset_version", f"NAVDB-{digest[:8]}")
 
-    # Merge live-synced OurAirports navaids & imported ARINC 424 records from SQLite WAL if available
+    # Merge live-synced OurAirports navaids & imported ARINC 424 records from PostgreSQL / SQLite WAL
     store = get_default_store()
-    if store is not None and store.db_path.exists():
+    if _store_ready(store):
         arinc_snap = store.get_dataset_snapshot("navdata")
         if arinc_snap is not None:
             arinc_nav, arinc_meta = arinc_snap
@@ -104,16 +114,20 @@ def list_aircraft_codes() -> List[str]:
 
 
 def load_aircraft_with_meta(code: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    path = DATA_DIR / "aircraft" / f"{code}.json"
-    if not path.exists():
-        raise FileNotFoundError(f"Aircraft profile not found: {code}")
+    clean_code = str(code or "").strip().upper()
+    if not _AIRCRAFT_CODE_RE.fullmatch(clean_code):
+        raise ValueError(f"Invalid aircraft code format (path traversal rejected): {code!r}")
+    ac_dir = (DATA_DIR / "aircraft").resolve()
+    path = (ac_dir / f"{clean_code}.json").resolve()
+    if path.parent != ac_dir or not path.exists():
+        raise FileNotFoundError(f"Aircraft profile not found: {clean_code}")
     with path.open("r", encoding="utf-8") as f:
         data = json.load(f)
     digest = _file_digest(path)
     meta = {
         "provider": "airframe_registry",
         "mode": "CERTIFIED_BASELINE",
-        "dataset_version": f"{code}-{digest[:8]}",
+        "dataset_version": f"{clean_code}-{digest[:8]}",
         "content_sha256": digest,
     }
     return data, meta
@@ -147,9 +161,9 @@ load_mel_catalog = load_mel_items
 
 
 def get_registry_versions() -> Dict[str, str]:
-    """Return deterministic SHA-256 versions of all active datasets (SQLite WAL snapshots + baseline JSON)."""
+    """Return deterministic SHA-256 versions of all active datasets (PostgreSQL/SQLite snapshots + baseline JSON)."""
     store = get_default_store()
-    has_db = store is not None and store.db_path.exists()
+    has_db = _store_ready(store)
     apt_ver = (store.get_dataset_version("airports") if has_db else None) or _file_digest(DATA_DIR / "airports" / "airports.json")
     arinc_ver = (store.get_dataset_version("navdata") if has_db else None) or "BASE"
     navaid_ver = (store.get_dataset_version("navaids") if has_db else None) or "BASELINE"

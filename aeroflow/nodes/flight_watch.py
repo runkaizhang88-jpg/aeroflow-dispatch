@@ -71,6 +71,12 @@ class FlightWatchNode(DispatchNode):
                 {"value": "RWY_CLOSED", "label": "DRILL · 模拟目的地跑道突发关闭"},
             ],
         },
+        {
+            "name": "release_id",
+            "label": "关联归档放行单 ID (可选·拉取实况遥测)",
+            "type": "string",
+            "default": "",
+        },
     ]
 
     def execute(
@@ -88,6 +94,23 @@ class FlightWatchNode(DispatchNode):
         elapsed_min = max(0.0, float(params.get("elapsed_min", 55)))
         burn_delta_kg = float(params.get("actual_burn_delta_kg", 0.0))
         dest_drill = str(params.get("dest_wx_drill", "AUTO")).upper()
+        release_id = str(params.get("release_id") or "").strip()
+
+        live_telemetry_source = "PARAM_SIMULATION"
+        live_ff_override: Optional[Dict[str, Any]] = None
+        if release_id:
+            try:
+                from aeroflow.storage.db import get_default_store
+
+                store = get_default_store()
+                if store is not None:
+                    rel = store.get_release(release_id, airline_id=(context or {}).get("airline_id"))
+                    if rel and rel.get("flight_following"):
+                        live_ff_override = rel["flight_following"][0]
+                        live_telemetry_source = "OCC_LIVE_TELEMETRY"
+                        burn_delta_kg = float(-live_ff_override.get("fuel_delta_kg", 0.0))
+            except Exception:
+                live_ff_override = None
 
         taxi_kg = float(fuel.get("taxi_kg", 220))
         trip_kg = float(fuel.get("trip_kg", 4000))
@@ -253,11 +276,18 @@ class FlightWatchNode(DispatchNode):
             "CRITICAL" if (fuel_state == "MAYDAY_FUEL" or dest_weather_bad) else ("WARN" if fuel_state == "MINIMUM_FUEL" else "NOMINAL")
         )
 
+        if live_ff_override is not None:
+            nearest_fix = str(live_ff_override.get("fix_ident") or nearest_fix)
+            cur_fl = int(live_ff_override.get("actual_fl") or cur_fl)
+            actual_fob_kg = int(live_ff_override.get("actual_efob_kg") or actual_fob_kg)
+
         watch_obj: Dict[str, Any] = {
             "flight_no": task["flight_no"],
             "dep_icao": task["dep"]["icao"],
             "dest_icao": task["dest"]["icao"],
             "aircraft_code": ac["code"] if ac else task.get("aircraft_code", "B737-800"),
+            "telemetry_source": live_telemetry_source,
+            "release_id": release_id or None,
             "flight_phase": flight_phase,
             "elapsed_min": round(elapsed_min, 1),
             "airborne_min": round(airborne_min, 1),
