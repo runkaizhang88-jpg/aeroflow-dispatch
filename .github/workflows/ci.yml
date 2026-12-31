@@ -94,7 +94,7 @@ jobs:
               assert rls_status["enforced"] is True, f"RLS must be enforced for app role: {rls_status}"
               versions = store.schema_versions()
               assert "007_v8_child_rls_lmc_worm_airac_cms" in versions
-              assert "008_v9_flight_legs_notam_state_and_indexes" in versions
+              assert "008_v9_child_rls_backfill_and_flight_legs" in versions
 
               # Save release + dual-sign + WORM + cumulative LMC + M&E WO close/reopen + EFB + OpsSpecs + CMS + AIRAC under TENANT_A
               ofp = {

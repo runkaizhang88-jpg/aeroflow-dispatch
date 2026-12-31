@@ -2051,21 +2051,21 @@ class DispatchStore:
                     }
                     conn.execute(
                         """
-                        INSERT INTO dataset_snapshots (dataset_name, dataset_version, content_sha256, meta_json, payload_json, updated_at_utc)
+                        INSERT INTO dataset_snapshots (dataset_name, dataset_version, content_sha256, synced_at_utc, meta_json, payload_json)
                         VALUES ('navdata', ?, ?, ?, ?, ?)
                         ON CONFLICT(dataset_name) DO UPDATE SET
                             dataset_version = excluded.dataset_version,
                             content_sha256 = excluded.content_sha256,
+                            synced_at_utc = excluded.synced_at_utc,
                             meta_json = excluded.meta_json,
-                            payload_json = excluded.payload_json,
-                            updated_at_utc = excluded.updated_at_utc
+                            payload_json = excluded.payload_json
                         """,
                         (
                             snap_meta["dataset_version"],
                             snap_meta["content_sha256"],
+                            now,
                             json.dumps(snap_meta, ensure_ascii=False),
                             raw_str,
-                            now,
                         ),
                     )
                     crc32_hex = str(row["crc32_hex"])
@@ -2080,7 +2080,7 @@ class DispatchStore:
             summary=f"Atomically activated AIRAC {cid} (CRC32={crc32_hex})",
             metadata={"cycle_id": cid, "crc32_hex": crc32_hex, "activated_at_utc": now},
         )
-        return {"cycle_id": cid, "state": "ACTIVE", "crc32_hex": crc32_hex, "activated_at_utc": now}
+        return {"cycle_id": cid, "state": "ACTIVE", "status": "ACTIVE", "crc32_hex": crc32_hex, "activated_at_utc": now}
 
     def list_airac_cycles(self) -> List[Dict[str, Any]]:
         with self._lock:
