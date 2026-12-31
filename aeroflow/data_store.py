@@ -178,32 +178,56 @@ def get_registry_versions() -> Dict[str, str]:
 
 
 _RUNTIME_DO200B_MANIFEST = None
+_DO200B_REFERENCE_PATH = DATA_DIR / "do200b_reference_manifest.json"
+
+
+def reset_runtime_do200b_manifest_cache() -> None:
+    """Clear cached DO-200B manifest (used in tests after altering reference path)."""
+    global _RUNTIME_DO200B_MANIFEST
+    _RUNTIME_DO200B_MANIFEST = None
 
 
 def get_runtime_do200b_manifest():
-    """Lazily initialize & return the runtime RTCA DO-200B DataChainManifest for all baseline datasets."""
+    """
+    Initialize & return the RTCA DO-200B DataChainManifest loaded from the external committed
+    reference manifest (`data/do200b_reference_manifest.json`).
+    Breaking circular self-verification ensures even pre-startup disk tampering of baseline
+    airports/navdata/MEL/aircraft JSON files is immediately caught fail-closed.
+    """
     global _RUNTIME_DO200B_MANIFEST
     if _RUNTIME_DO200B_MANIFEST is None:
         from aeroflow.integrity.do200b import DataChainManifest
 
-        manifest = DataChainManifest(source_authority="AEROFLOW_RUNTIME_DQR")
-        for ds_id, rel in (
-            ("airports", DATA_DIR / "airports" / "airports.json"),
-            ("navdata", DATA_DIR / "navdata" / "airways.json"),
-            ("mel", DATA_DIR / "mel" / "mel_items.json"),
-        ):
-            if rel.exists():
-                manifest.register_file(ds_id, rel, version=f"{ds_id.upper()}-{_file_digest(rel)[:8]}")
-        for code in list_aircraft_codes():
-            p = DATA_DIR / "aircraft" / f"{code}.json"
-            if p.exists():
-                manifest.register_file(f"aircraft:{code}", p, version=f"{code}-{_file_digest(p)[:8]}")
+        if _DO200B_REFERENCE_PATH.exists():
+            ref_doc = json.loads(_DO200B_REFERENCE_PATH.read_text(encoding="utf-8"))
+            manifest = DataChainManifest(
+                source_authority=str(ref_doc.get("source_authority") or "AEROFLOW_COMMITTED_DQR_MANIFEST")
+            )
+            for ds_id, rec in (ref_doc.get("entries") or {}).items():
+                manifest.entries[str(ds_id)] = dict(rec)
+            manifest.reference_manifest_loaded = True  # type: ignore[attr-defined]
+        else:
+            manifest = DataChainManifest(source_authority="AEROFLOW_RUNTIME_DQR_FALLBACK")
+            manifest.reference_manifest_loaded = False  # type: ignore[attr-defined]
+            for ds_id, rel in (
+                ("airports", DATA_DIR / "airports" / "airports.json"),
+                ("navdata", DATA_DIR / "navdata" / "airways.json"),
+                ("mel", DATA_DIR / "mel" / "mel_items.json"),
+            ):
+                if rel.exists():
+                    manifest.register_file(ds_id, rel, version=f"{ds_id.upper()}-{_file_digest(rel)[:8]}")
+            for code in list_aircraft_codes():
+                p = DATA_DIR / "aircraft" / f"{code}.json"
+                if p.exists():
+                    manifest.register_file(f"aircraft:{code}", p, version=f"{code}-{_file_digest(p)[:8]}")
         _RUNTIME_DO200B_MANIFEST = manifest
     return _RUNTIME_DO200B_MANIFEST
 
 
 def verify_runtime_data_chain(*, fail_closed: bool = True) -> Dict[str, Any]:
-    """Re-verify every registered baseline aeronautical dataset against its DO-200B CRC32/SHA-256 manifest."""
+    """Re-verify every registered baseline aeronautical dataset against its external DO-200B CRC32/SHA-256 reference manifest."""
+    from aeroflow.integrity.do200b import DataIntegrityError
+
     manifest = get_runtime_do200b_manifest()
     checks: Dict[str, Any] = {}
     all_ok = True
@@ -214,26 +238,39 @@ def verify_runtime_data_chain(*, fail_closed: bool = True) -> Dict[str, Any]:
     }
     for code in list_aircraft_codes():
         file_map[f"aircraft:{code}"] = DATA_DIR / "aircraft" / f"{code}.json"
-    for ds_id, path in file_map.items():
-        if ds_id in manifest.entries and path.exists():
-            res = manifest.verify(ds_id, path.read_bytes(), fail_closed=fail_closed)
-            checks[ds_id] = res
-            if not res.get("verified"):
-                all_ok = False
+
+    # Verify every dataset declared in the external reference manifest (including missing files!)
+    for ds_id in sorted(set(manifest.entries.keys()) | set(file_map.keys())):
+        path = file_map.get(ds_id)
+        if path is None or not path.exists():
+            all_ok = False
+            checks[ds_id] = {"verified": False, "dataset_id": ds_id, "reason": "FILE_MISSING"}
+            if fail_closed:
+                raise DataIntegrityError(f"DO-200B Fail-Closed: required baseline dataset '{ds_id}' missing from disk.")
+            continue
+        res = manifest.verify(ds_id, path.read_bytes(), fail_closed=fail_closed)
+        checks[ds_id] = res
+        if not res.get("verified"):
+            all_ok = False
     return {
         "verified": all_ok,
+        "all_valid": all_ok,
+        "reference_manifest_loaded": bool(getattr(manifest, "reference_manifest_loaded", False)),
         "dataset_count": len(checks),
         "checks": checks,
     }
 
 
 def get_data_chain_manifest() -> Dict[str, Any]:
-    """Export verified RTCA DO-200B runtime data chain summary for audit & /api/system/integrity."""
+    """Export verified RTCA DO-200B external reference data chain summary for audit, /readyz & /api/system/integrity."""
     manifest = get_runtime_do200b_manifest()
     verification = verify_runtime_data_chain(fail_closed=False)
     return {
         **manifest.export_summary(),
+        "reference_manifest_loaded": verification["reference_manifest_loaded"],
         "runtime_verified": verification["verified"],
+        "all_valid": verification["verified"],
         "verified_dataset_count": verification["dataset_count"],
+        "checks": verification["checks"],
     }
 

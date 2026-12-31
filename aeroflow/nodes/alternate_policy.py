@@ -96,6 +96,7 @@ class AlternatePolicyNode(DispatchNode):
         {"name": "flight_task", "type": "FLIGHT_TASK", "label": "航班计划"},
         {"name": "wx_data", "type": "WX_DATA", "label": "航空气象"},
         {"name": "notam_data", "type": "NOTAM_DATA", "label": "航行通告", "optional": True},
+        {"name": "aircraft", "type": "AIRCRAFT", "label": "航空器构型", "optional": True},
     ]
     OUTPUTS = [{"name": "altn_policy", "type": "ALTN_POLICY", "label": "备降政策"}]
     PARAMS = [
@@ -105,15 +106,25 @@ class AlternatePolicyNode(DispatchNode):
         {"name": "dep_takeoff_min_vis_m", "label": "起飞最低标准 RVR/VIS (CCAR-121.617 LVTO)", "type": "number", "default": 400, "min": 125, "max": 1600, "step": 50, "unit": "m"},
     ]
 
+    def cache_key_extras(self, params: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any]:
+        from aeroflow.rules.opsspecs import get_default_opsspecs_engine
+
+        aid = str((context or {}).get("airline_id") or "DEFAULT")
+        ops = get_default_opsspecs_engine().resolve(airline_id=aid)
+        return {"opsspecs_sha": ops["ruleset_sha256"]}
+
     def execute(
         self,
         inputs: Dict[str, Any],
         params: Dict[str, Any],
         context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        from aeroflow.rules.opsspecs import get_default_opsspecs_engine
+
         task = inputs["flight_task"]
         wx = inputs["wx_data"]
         notam = inputs.get("notam_data") or {"by_airport": {}}
+        ac = inputs.get("aircraft") or {}
         by_apt = notam.get("by_airport", {})
 
         dep_apt = task["dep"]
@@ -128,10 +139,21 @@ class AlternatePolicyNode(DispatchNode):
         altn2_wx = wx.get("altn2")
         to_altn_wx = wx.get("to_altn")
 
+        airline_id = str((context or {}).get("airline_id") or "DEFAULT")
+        ops_bundle = get_default_opsspecs_engine().resolve(
+            airline_id=airline_id,
+            aircraft_code=str(ac.get("code") or "B737-800"),
+            aircraft_reg=str(ac.get("registration") or ""),
+            airport_icao=str(dest_apt["icao"]),
+        )
+        ops_rules = ops_bundle["rules"]
+
         high_pic = bool(params.get("high_minima_pic", False))
         always_altn = bool(params.get("company_always_altn", True))
         force_dual = bool(params.get("force_two_alternates", False))
-        dep_to_min_vis = int(params.get("dep_takeoff_min_vis_m") or 400)
+        param_lvto = int(params.get("dep_takeoff_min_vis_m") or 400)
+        ops_lvto = int(ops_rules.get("lvto_min_rvr_m", 400))
+        dep_to_min_vis = max(param_lvto, ops_lvto)
 
         # 1a. CCAR-121.617 / OpsSpecs C056 Departure Takeoff Minima (LVTO HARD GATE)
         dep_notam = by_apt.get(dep_apt["icao"], {})
@@ -140,12 +162,18 @@ class AlternatePolicyNode(DispatchNode):
         dep_eff_vis = int(dep_wx["lowest_rvr_m"]) if (dep_wx.get("lowest_rvr_m") is not None and dep_wx_valid) else int(dep_wx["vis_m"])
         dep_meets_takeoff = dep_wx_valid and (dep_eff_vis >= dep_to_min_vis)
         dep_takeoff_reason = (
-            f"DEP {dep_apt['icao']} RVR/VIS {dep_eff_vis}m >= 起飞最低标准 {dep_to_min_vis}m"
+            f"DEP {dep_apt['icao']} RVR/VIS {dep_eff_vis}m >= 起飞最低标准 {dep_to_min_vis}m (OpsSpecs {ops_lvto}m)"
             if dep_meets_takeoff
             else f"DEP {dep_apt['icao']} 实况 RVR/VIS {dep_eff_vis}m < 起飞最低标准 {dep_to_min_vis}m（低于 LVTO 起飞红线，禁止起飞）"
         )
 
         # 1b. CCAR-121.617 Takeoff Alternate Check (Departure below return landing minima)
+        # Airframe-specific 1h still-air OEI cruise radius (2h for 3/4-engine aircraft)
+        perf = ac.get("performance") or {}
+        engines = int((ac.get("limits") or {}).get("engines", 2))
+        oei_tas_kt = float(perf.get("oei_tas_kt") or perf.get("cruise_tas_kt", 435.0) * 0.88)
+        oei_radius_nm = round(oei_tas_kt * (2.0 if engines >= 3 else 1.0), 1)
+
         dep_min_ceil = int(dep_apt["landing_min_ceiling_m"]) + (30 if high_pic else 0) + (60 if dep_ils_out else 0)
         dep_min_vis = int(dep_apt["landing_min_vis_m"]) + (800 if high_pic else 0) + (800 if dep_ils_out else 0)
         dep_meets_return_ldg = dep_wx_valid and (dep_wx["ceiling_m"] >= dep_min_ceil) and (dep_eff_vis >= dep_min_vis)
@@ -161,19 +189,19 @@ class AlternatePolicyNode(DispatchNode):
             else:
                 to_altn_dist_nm = round(haversine_nm(dep_apt["lat"], dep_apt["lon"], to_altn_apt["lat"], to_altn_apt["lon"]), 1)
                 to_eval = _evaluate_alternate_station(to_altn_apt, to_altn_wx, by_apt.get(to_altn_apt["icao"], {}))
-                within_1hr_oei = to_altn_dist_nm <= 400.0
+                within_1hr_oei = to_altn_dist_nm <= oei_radius_nm
                 to_altn_legal = to_eval["legal"] and within_1hr_oei
                 if to_altn_legal:
-                    to_altn_reason = f"T/O ALTN {to_altn_apt['icao']} LEGAL ({to_altn_dist_nm} NM <= 400 NM)"
+                    to_altn_reason = f"T/O ALTN {to_altn_apt['icao']} LEGAL ({to_altn_dist_nm} NM <= {oei_radius_nm} NM 1h OEI)"
                 else:
                     errs = []
                     if not within_1hr_oei:
-                        errs.append(f"距离 {to_altn_dist_nm}NM > 1h单发航程 400NM")
+                        errs.append(f"距离 {to_altn_dist_nm}NM > 1h单发航程 {oei_radius_nm}NM")
                     if not to_eval["legal"]:
                         errs.append(to_eval["reason"])
                     to_altn_reason = f"T/O ALTN {to_altn_apt['icao']} 违规: {'; '.join(errs)}"
 
-        # 2. CCAR-121.619 / 121.623 Destination Minima & Single/Dual Alternate Check
+        # 2. CCAR-121.619 / 121.623 Destination Minima & Single/Dual Alternate Check (OpsSpecs 1-2-3 thresholds)
         dest_notam = by_apt.get(dest_apt["icao"], {})
         dest_ils_out = bool(dest_notam.get("ils_unserviceable", False))
         dest_min_ceil = int(dest_apt["landing_min_ceiling_m"]) + (30 if high_pic else 0) + (60 if dest_ils_out else 0)
@@ -188,21 +216,40 @@ class AlternatePolicyNode(DispatchNode):
 
         dest_body_meets_landing = dest_wx_valid and (dest_body_ceil >= dest_min_ceil) and (dest_body_vis >= dest_min_vis)
         dest_meets_landing = dest_wx_valid and (dest_eff_ceil >= dest_min_ceil) and (dest_eff_vis >= dest_min_vis)
-        # CCAR-121.623: Conditional dispatch permitted ONLY when BODY >= minima AND TEMPO/PROB40 >= 50% of minima + dual alternates
         dest_temp_meets_half = dest_wx_valid and (dest_eff_vis >= dest_min_vis * 0.5) and (dest_eff_ceil >= dest_min_ceil * 0.5)
         dest_conditional_temp = dest_body_meets_landing and (not dest_meets_landing) and dest_temp_meets_half
         dest_dispatch_legal = dest_body_meets_landing and (dest_meets_landing or dest_temp_meets_half)
 
+        req_123_ceil_m = round(float(ops_rules.get("dest_123_ceiling_ft", 2000)) * 0.3048)
+        req_123_vis_m = int(ops_rules.get("dest_123_vis_m", 5000))
         exempt_123 = (
             dest_wx_valid
-            and dest_eff_ceil >= 600
-            and dest_eff_vis >= 4800
+            and dest_eff_ceil >= max(600, req_123_ceil_m)
+            and dest_eff_vis >= max(4800, req_123_vis_m)
             and not dest_eff_ts
             and not dest_ils_out
         )
         marginal_ts = dest_eff_ts and (dest_eff_vis < max(2400, dest_min_vis * 2) or dest_ils_out)
         two_alternates_required = bool(force_dual or (not dest_meets_landing) or marginal_ts)
         alternate_required = True if (two_alternates_required or always_altn or not exempt_123) else False
+
+        # Evaluate optional B044 Redispatch DEST_1 weather/NOTAM suitability so FuelPolicy can gate it truthfully
+        dest1_apt = task.get("redispatch_dest1")
+        dest1_wx_ok = True
+        dest1_wx_reason = "N/A"
+        if dest1_apt is not None:
+            d1_icao = str(dest1_apt["icao"]).upper()
+            d1_notam = by_apt.get(d1_icao, {})
+            d1_wx = wx.get("dest1") or (wx.get("altn") if str(altn1_apt["icao"]).upper() == d1_icao else None)
+            if d1_notam.get("runway_closed"):
+                dest1_wx_ok = False
+                dest1_wx_reason = f"DEST1 {d1_icao} 跑道关闭"
+            elif d1_wx is not None:
+                d1_eval = _evaluate_alternate_station(dest1_apt, d1_wx, d1_notam)
+                dest1_wx_ok = bool(d1_eval["legal"])
+                dest1_wx_reason = d1_eval["reason"]
+            else:
+                dest1_wx_reason = f"DEST1 {d1_icao} 无独立报时按航路备降基线"
 
         altn1_eval = _evaluate_alternate_station(altn1_apt, altn1_wx, by_apt.get(altn1_apt["icao"], {}))
         if altn2_apt is not None:
@@ -296,6 +343,9 @@ class AlternatePolicyNode(DispatchNode):
             "altn_actual_ceiling_m": altn1_eval["actual_ceiling_m"],
             "altn_actual_vis_m": altn1_eval["actual_vis_m"],
             "altn_weather_ok": altn1_eval["weather_ok"],
+            "oei_1hr_radius_nm": oei_radius_nm,
+            "dest1_wx_ok": dest1_wx_ok,
+            "dest1_wx_reason": dest1_wx_reason,
             "policy_legal": policy_legal,
             "policy_reason": policy_reason,
         }

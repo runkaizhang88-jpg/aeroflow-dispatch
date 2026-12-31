@@ -122,7 +122,8 @@ class AppSettings:
 
     @property
     def is_production(self) -> bool:
-        return self.env.lower() == "production"
+        # Fail-closed: only explicit development/dev/test relax production security guardrails
+        return self.env.strip().lower() not in ("development", "dev", "test")
 
     @property
     def hot_reload_permitted(self) -> bool:
@@ -164,7 +165,7 @@ class AppSettings:
             return True
         if mode == "disabled":
             return False
-        return self.is_production or bool(self.effective_users)
+        return self.is_production or bool(self.effective_users) or bool(self.oidc_issuer or self.oidc_jwks_json)
 
     @property
     def db_path(self) -> Path:
@@ -192,7 +193,7 @@ class AppSettings:
                 "OIDC authentication requires AEROFLOW_OIDC_AUDIENCE to prevent cross-audience token confusion."
             )
         if self.is_production:
-            if not users and not self.oidc_issuer:
+            if not users and not self.oidc_issuer and not self.oidc_jwks_json:
                 raise RuntimeError(
                     "Refusing to start in production without credentials: set AEROFLOW_USERS_JSON, AEROFLOW_API_KEY, or AEROFLOW_OIDC_ISSUER."
                 )
@@ -228,6 +229,7 @@ class AppSettings:
 
 def load_settings() -> AppSettings:
     env = os.environ.get("AEROFLOW_ENV", "development").strip().lower()
+    is_dev_like = env in ("development", "dev", "test")
     host = os.environ.get("AEROFLOW_HOST", "127.0.0.1").strip()
     port = int(os.environ.get("AEROFLOW_PORT", "8765"))
     default_origins = [f"http://127.0.0.1:{port}", f"http://localhost:{port}"]
@@ -235,11 +237,16 @@ def load_settings() -> AppSettings:
     api_key = os.environ.get("AEROFLOW_API_KEY", "").strip()
     users_file = os.environ.get("AEROFLOW_USERS_FILE", "").strip()
     raw_users_json = os.environ.get("AEROFLOW_USERS_JSON")
-    if users_file and Path(users_file).is_file():
-        raw_users_json = Path(users_file).read_text(encoding="utf-8")
+    if users_file:
+        uf_path = Path(users_file)
+        if not uf_path.is_file():
+            raise RuntimeError(
+                f"Configured AEROFLOW_USERS_FILE does not exist or is unreadable: {users_file} (refusing silent auth downgrade)."
+            )
+        raw_users_json = uf_path.read_text(encoding="utf-8")
     users = _parse_users(raw_users_json, api_key)
     session_secret = os.environ.get("AEROFLOW_SESSION_SECRET", "").strip()
-    if not session_secret and env != "production":
+    if not session_secret and is_dev_like:
         session_secret = secrets.token_hex(24)
 
     return AppSettings(

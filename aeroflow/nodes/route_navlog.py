@@ -26,7 +26,11 @@ from aeroflow.physics.navigation import (
     check_airspace_and_sigmets,
     compute_etp_and_driftdown,
 )
-from aeroflow.physics.performance import compute_cost_index_cruise, optimize_step_climb
+from aeroflow.physics.performance import (
+    compute_1_3g_buffet_ceiling,
+    compute_cost_index_cruise,
+    optimize_step_climb,
+)
 
 
 class RouteNavlogNode(DispatchNode):
@@ -352,7 +356,7 @@ class RouteNavlogNode(DispatchNode):
             navlog=navlog,
         )
 
-        # 6. ETP, 3-Scenario ETOPS CFS, Dynamic Energy OEI Drift-Down & High-Altitude Oxygen Check
+        # 6. ETP, 3-Scenario ETOPS CFS (using actual coupled mass), Dynamic Energy OEI Drift-Down & High-Altitude Oxygen Check
         etp_info = compute_etp_and_driftdown(
             fixes=fixes,
             total_dist_nm=route_nm,
@@ -362,7 +366,12 @@ class RouteNavlogNode(DispatchNode):
             max_mora_ft=int(ats["max_mora_ft"]),
             etops_rule_min=int(task.get("etops_rule_min", 0)),
             adequate_airports=load_airports(),
+            est_tow_kg=est_tow_kg,
         )
+
+        # 6b. Aerodynamic 1.3g Buffet-Onset Ceiling at initial cruise mass (TOC)
+        est_toc_mass_kg = max(float(eff["oew_kg"]), est_tow_kg - float(perf.get("climb_fuel_kg", 1500.0)))
+        buffet_info = compute_1_3g_buffet_ceiling(ac, est_toc_mass_kg, cruise_mach)
 
         # 7. 28-Day AIRAC Currency Validation
         airac_info = evaluate_airac_cycle(str(nav_meta.get("airac_cycle", "2613")), ref_dt)
@@ -381,6 +390,8 @@ class RouteNavlogNode(DispatchNode):
             "routing_algorithm": ats.get("routing_algorithm", "4D_TIME_DEPENDENT_ASTAR"),
             "routing_mode": ats["routing_mode"],
             "airway_spec": airway_str,
+            "company_route": ats.get("company_route"),
+            "corridor_pruned_count": int(ats.get("corridor_pruned_count", 0)),
             "sid": ats["sid"],
             "star": ats["star"],
             "approach": ats.get("approach"),
@@ -415,6 +426,7 @@ class RouteNavlogNode(DispatchNode):
             "planned_fl": planned_fl,
             "effective_fl": actual_fl,
             "fl_exceeds_mel": fl_exceeds_mel,
+            "buffet_ceiling": buffet_info,
             "step_climb": step_plan,
             "cost_index": task["cost_index"],
             "cruise_mach": cruise_mach,

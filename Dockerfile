@@ -30,7 +30,7 @@ RUN addgroup --system --gid 10001 aeroflow \
     && chown -R aeroflow:aeroflow /var/lib/aeroflow
 
 COPY pyproject.toml requirements.txt requirements.lock ./
-RUN pip install --no-cache-dir -r requirements.txt "psycopg[binary]>=3.1.0,<4.0.0" "psycopg-pool>=3.2.0,<4.0.0"
+RUN pip install --no-cache-dir -r requirements.lock "psycopg[binary]>=3.1.0,<4.0.0" "psycopg-pool>=3.2.0,<4.0.0"
 
 COPY aeroflow ./aeroflow
 COPY data ./data
@@ -46,6 +46,6 @@ VOLUME ["/var/lib/aeroflow"]
 EXPOSE 8765
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/api/health', timeout=3)" || exit 1
+  CMD python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/healthz', timeout=3)" || exit 1
 
 CMD ["python3", "run.py"]

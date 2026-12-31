@@ -64,19 +64,19 @@ class TestGoldenMasterVVBenchmarks(unittest.TestCase):
         eet_min = float(ofp["eet_min"])
         kg_per_nm = trip_kg / max(dist_nm, 1.0)
 
-        # Published B737-800 FCOM short-sector (600 NM incl. climb/terminal) specific trip burn envelope
-        self.assertGreaterEqual(kg_per_nm, 5.4, f"B737-800 specific burn too low: {kg_per_nm:.2f} kg/NM")
-        self.assertLessEqual(kg_per_nm, 7.4, f"B737-800 specific burn too high: {kg_per_nm:.2f} kg/NM")
+        # Published B737-800W FCOM short-sector (~586 NM incl. climb/terminal) specific trip burn envelope
+        self.assertGreaterEqual(kg_per_nm, 5.8, f"B737-800 specific burn too low: {kg_per_nm:.2f} kg/NM")
+        self.assertLessEqual(kg_per_nm, 6.9, f"B737-800 specific burn too high: {kg_per_nm:.2f} kg/NM")
 
-        # Published B737-800 groundspeed-implied EET envelope (~360-440 kt block-air avg on 600 NM leg)
+        # Published B737-800 groundspeed-implied EET envelope (~360-425 kt block-air avg on 586 NM leg)
         avg_gs_kt = dist_nm / max(eet_min / 60.0, 0.1)
-        self.assertGreaterEqual(avg_gs_kt, 330.0)
-        self.assertLessEqual(avg_gs_kt, 470.0)
+        self.assertGreaterEqual(avg_gs_kt, 360.0)
+        self.assertLessEqual(avg_gs_kt, 425.0)
 
     def test_external_fcom_reference_validation_b787_longhaul_etops_and_redispatch(self) -> None:
         """
-        External FCOM/FPPM reference check for B787-9 ZBAA->KLAX (~5,400-5,800 NM trans-Pacific):
-        Published B787-9 nominal specific burn is ~10.0-12.8 kg/NM and EET ~630-750 min,
+        External FCOM/FPPM reference check for B787-9 ZBAA->KLAX (~6,075 NM trans-Pacific):
+        Published B787-9 nominal specific burn is ~9.8-11.6 kg/NM and EET ~680-770 min,
         with leg-by-leg 4D wind ETP CFS and positive B044 Redispatch fuel savings.
         """
         res = self._run_preset("04_longhaul_b787_stepclimb_redispatch.json")
@@ -90,15 +90,15 @@ class TestGoldenMasterVVBenchmarks(unittest.TestCase):
         eet_min = float(ofp["eet_min"])
         kg_per_nm = trip_kg / max(dist_nm, 1.0)
 
-        self.assertGreaterEqual(kg_per_nm, 8.8, f"B787-9 specific burn too low: {kg_per_nm:.2f} kg/NM")
-        self.assertLessEqual(kg_per_nm, 13.5, f"B787-9 specific burn too high: {kg_per_nm:.2f} kg/NM")
-        self.assertGreaterEqual(eet_min, 580.0)
-        self.assertLessEqual(eet_min, 780.0)
+        self.assertGreaterEqual(kg_per_nm, 9.8, f"B787-9 specific burn too low: {kg_per_nm:.2f} kg/NM")
+        self.assertLessEqual(kg_per_nm, 11.6, f"B787-9 specific burn too high: {kg_per_nm:.2f} kg/NM")
+        self.assertGreaterEqual(eet_min, 680.0)
+        self.assertLessEqual(eet_min, 770.0)
         self.assertEqual(route["etp"]["cfs_method"], "LEG_BY_LEG_4D_WIND_INTEGRATION")
         self.assertGreater(fuel.get("redispatch_saved_kg", 0), 0)
 
     def test_golden_master_rtow_and_cg_envelope_stability(self) -> None:
-        """Verify dry>=wet RTOW monotonicity, V1 bounds, and 3-envelope CG stability across all 4 airframes."""
+        """Verify dry>=wet RTOW monotonicity, V1 bounds, Fuel Hook H-Curve, Operational Curtailment & CG sensitivity."""
         for ac_code in ("B737-800", "A320-214", "C919-STD", "B787-9"):
             ac = load_aircraft(ac_code)
             ac["effective"] = {
@@ -123,17 +123,25 @@ class TestGoldenMasterVVBenchmarks(unittest.TestCase):
             self.assertGreaterEqual(r_dry["operational_mtow_kg"], r_wet["operational_mtow_kg"])
             self.assertLessEqual(r_dry["v1_min_kt"], r_dry["v1_max_kt"])
 
-            # W&B 3-envelope check & LDM generation
+            # W&B 3-envelope + Fuel Hook + Operational Curtailment + distinct-load CG sensitivity
             pax = 120 if ac_code != "B787-9" else 220
             man = solve_payload_manifest(aircraft=ac, pax_fwd=pax // 3, pax_mid=pax // 3, pax_aft=pax - 2 * (pax // 3), cargo_fwd_kg=1800, cargo_aft_kg=1600)
+            man_aft = solve_payload_manifest(aircraft=ac, pax_fwd=pax // 3, pax_mid=pax // 3, pax_aft=pax - 2 * (pax // 3), cargo_fwd_kg=400, cargo_aft_kg=3000)
             tf = 9000 if ac_code != "B787-9" else 55000
             tr = 5000 if ac_code != "B787-9" else 44000
             ls1 = solve_flight_loadsheet(aircraft=ac, manifest=man, takeoff_fuel_kg=tf, trip_fuel_kg=tr)
             ls2 = solve_flight_loadsheet(aircraft=ac, manifest=man, takeoff_fuel_kg=tf, trip_fuel_kg=tr)
+            ls_aft = solve_flight_loadsheet(aircraft=ac, manifest=man_aft, takeoff_fuel_kg=tf, trip_fuel_kg=tr)
+
             self.assertTrue(ls1["three_envelope_verified"])
-            self.assertLessEqual(abs(ls1["tow_mac"] - ls2["tow_mac"]), 0.3)
+            self.assertEqual(ls1["tow_mac"], ls2["tow_mac"], "Deterministic loadsheet must match identically")
+            self.assertGreater(ls_aft["tow_mac"], ls1["tow_mac"] + 0.5, f"{ac_code}: shifting cargo aft must measurably move CG aft")
+            self.assertEqual(ls1["fuel_hook_model"], "SWEPT_WING_NONLINEAR_H_CURVE")
+            self.assertIn("operational_curtailment_ok", ls1)
             self.assertIn("LDM", ls1["iata_ldm"])
             self.assertIn("MACTOW", ls1["iata_ldm"])
+            self.assertIn("1/1800", ls1["iata_ldm"])
+            self.assertIn("4/1600", ls1["iata_ldm"])
 
 
 if __name__ == "__main__":

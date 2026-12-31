@@ -220,24 +220,64 @@ def parse_single_notam(
     d_text = d_m.group(1).strip() if d_m else ""
 
     # Detect multi-window / non-standard compound schedule masks or conditional exemptions -> FAIL CLOSED!
-    all_time_spans = _DAILY_SCHED_RE.findall(f"{d_text} {e_text}")
+    # v8.0: First run deterministic ICAO Item D parser when Item D is present (eliminating false NTM-AMB on
+    # valid structured schedules like `MON-FRI 0200-0600 1400-1800` or `SR-SS`!).
     requires_manual = False
     ambiguity_reasons: List[str] = []
+    schedule_inactive = False
+    item_d_eval: Optional[Dict[str, Any]] = None
 
-    if len(all_time_spans) > 1:
+    apt_lat: Optional[float] = None
+    apt_lon: Optional[float] = None
+    if d_text and ("SR-SS" in d_text or "SS-SR" in d_text):
+        try:
+            from aeroflow.data_store import load_airports
+            apt_rec = load_airports().get(icao)
+            if apt_rec:
+                apt_lat = float(apt_rec["lat"])
+                apt_lon = float(apt_rec["lon"])
+        except Exception:
+            pass
+
+    if d_text:
+        # Evaluate Item D across the flight exposure window [win_start, win_end]
+        span_mins = max(1, int((win_end - win_start).total_seconds() // 60))
+        step_m = max(1, min(15, span_mins))
+        any_active = False
+        all_deterministic = True
+        last_eval: Optional[Dict[str, Any]] = None
+        for off in range(0, span_mins + 1, step_m):
+            dt_chk = win_start + (win_end - win_start) * (off / max(span_mins, 1))
+            ev_d = parse_icao_item_d_schedule(d_text, dt_chk, lat=apt_lat, lon=apt_lon)
+            last_eval = ev_d
+            if not ev_d["deterministic"]:
+                all_deterministic = False
+            if ev_d["active_at_reference"]:
+                any_active = True
+                break
+        item_d_eval = last_eval
+        if not all_deterministic:
+            requires_manual = True
+            ambiguity_reasons.append(f"Ambiguous ICAO Item D schedule '{d_text}' requires manual verification")
+        elif not any_active:
+            schedule_inactive = True
+
+    e_time_spans = _DAILY_SCHED_RE.findall(e_text)
+    if len(e_time_spans) > 1:
         requires_manual = True
-        ambiguity_reasons.append(f"Multiple compound time-schedule masks detected ({len(all_time_spans)} windows) in free-text NOTAM")
+        ambiguity_reasons.append(f"Multiple compound time-schedule masks detected ({len(e_time_spans)} windows) in Item E free-text NOTAM")
     for trig in _AMBIGUOUS_TRIGGERS:
-        if trig in e_text or trig in d_text:
+        # Allow structured MON WED in Item D if already deterministically resolved by parse_icao_item_d_schedule
+        if trig in ("MON WED", "TUE THU") and item_d_eval and item_d_eval.get("deterministic") and trig not in e_text:
+            continue
+        if trig in e_text or (trig in d_text and not (item_d_eval and item_d_eval.get("deterministic"))):
             requires_manual = True
             ambiguity_reasons.append(f"Unstructured conditional clause '{trig}' requires dispatcher manual verification")
 
-    # Simple single-window daily schedule check (only when unambiguous!)
-    schedule_inactive = False
-    if not requires_manual and len(all_time_spans) == 1 and ("DAILY" in f"{d_text} {e_text}" or "DLY" in f"{d_text} {e_text}" or "BTN" in f"{d_text} {e_text}"):
-        sh, sm, eh, em = [int(x) for x in all_time_spans[0]]
+    # Simple single-window daily schedule check in Item E when no Item D was present
+    if not d_text and not requires_manual and len(e_time_spans) == 1 and ("DAILY" in e_text or "DLY" in e_text or "BTN" in e_text):
+        sh, sm, eh, em = [int(x) for x in e_time_spans[0]]
         if 0 <= sh <= 23 and 0 <= eh <= 24:
-            # Check if ANY point in [win_start, win_end] falls inside the daily schedule window
             s_min = sh * 60 + sm
             e_min = eh * 60 + em
             span_mins = max(1, int((win_end - win_start).total_seconds() // 60))
@@ -344,6 +384,7 @@ def parse_single_notam(
         "deterministic_clear": not requires_manual,
         "requires_manual_verification": requires_manual,
         "ambiguity_reason": "; ".join(ambiguity_reasons) if ambiguity_reasons else None,
+        "item_d_schedule": item_d_eval,
         "min_fl": min_fl,
         "max_fl": max_fl,
         "valid_from_utc": valid_from.strftime("%Y-%m-%dT%H:%M:%SZ") if valid_from else None,
@@ -370,17 +411,57 @@ def parse_single_notam(
 _DOW_MAP = {"MON": 0, "TUE": 1, "WED": 2, "THU": 3, "FRI": 4, "SAT": 5, "SUN": 6}
 
 
+def _compute_solar_sr_ss_utc_min(lat_deg: float, lon_deg: float, dt_utc: datetime) -> tuple[Optional[float], Optional[float], str]:
+    """
+    NOAA astronomical solar sunrise/sunset UTC minutes from midnight for (lat, lon, day-of-year).
+    Handles polar day ('POLAR_DAY') and polar night ('POLAR_NIGHT') cleanly.
+    """
+    import math
+
+    doy = dt_utc.timetuple().tm_yday
+    gamma = 2.0 * math.pi / 365.0 * (doy - 1)
+    eqtime = 229.18 * (
+        0.000075
+        + 0.001868 * math.cos(gamma)
+        - 0.032077 * math.sin(gamma)
+        - 0.014615 * math.cos(2 * gamma)
+        - 0.040849 * math.sin(2 * gamma)
+    )
+    decl = (
+        0.006918
+        - 0.399912 * math.cos(gamma)
+        + 0.070257 * math.sin(gamma)
+        - 0.006758 * math.cos(2 * gamma)
+        + 0.000907 * math.sin(2 * gamma)
+        - 0.002697 * math.cos(3 * gamma)
+        + 0.00148 * math.sin(3 * gamma)
+    )
+    lat_r = math.radians(max(-89.5, min(89.5, float(lat_deg))))
+    zenith_r = math.radians(90.833)  # Official sunrise/sunset zenith including atmospheric refraction
+    cos_ha = (math.cos(zenith_r) / (math.cos(lat_r) * math.cos(decl))) - (math.tan(lat_r) * math.tan(decl))
+    if cos_ha > 1.0:
+        return None, None, "POLAR_NIGHT"
+    if cos_ha < -1.0:
+        return None, None, "POLAR_DAY"
+    ha_deg = math.degrees(math.acos(cos_ha))
+    # Sunrise / sunset in UTC minutes (can wrap across 0..1440 for eastern/western longitudes)
+    sr_min = (720.0 - 4.0 * (float(lon_deg) + ha_deg) - eqtime) % 1440.0
+    ss_min = (720.0 - 4.0 * (float(lon_deg) - ha_deg) - eqtime) % 1440.0
+    return sr_min, ss_min, "NORMAL"
+
+
 def parse_icao_item_d_schedule(
     item_d: str,
     reference_utc: datetime,
     *,
     is_holiday: bool = False,
+    lat: Optional[float] = None,
+    lon: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
-    Deterministic ICAO NOTAM Item D composite time-window parser (v6.0):
-    Supports `DAILY`, `MON-FRI`, `MON WED FRI`, `HHMM-HHMM`, `SR-SS`, `SS-SR`, `EXC HOL`, `PERM/EST`.
-    Returns `active_at_reference` (bool) and `deterministic` (bool) so valid off-window NOTAMs
-    do not cause unnecessary `NTM-AMB` manual override burdens.
+    Deterministic ICAO NOTAM Item D composite time-window parser (v8.0):
+    Supports `DAILY`, `MON-FRI`, `MON WED FRI`, `HHMM-HHMM`, `SR-SS`, `SS-SR` (with true
+    astronomical NOAA sunrise/sunset calculation from airport lat/lon), `EXC HOL`, `PERM/EST`.
     """
     s = (item_d or "").upper().strip()
     if not s or s in ("PERM", "H24", "DAILY 0000-2359"):
@@ -406,13 +487,39 @@ def parse_icao_item_d_schedule(
     if allowed_days is not None and reference_utc.weekday() not in allowed_days:
         return {"active_at_reference": False, "deterministic": True, "parsed_rule": f"DOW_EXCLUDED:{sorted(allowed_days)}"}
 
+    ref_min = reference_utc.hour * 60 + reference_utc.minute
     ref_hhmm = reference_utc.hour * 100 + reference_utc.minute
 
-    # Solar windows (conservative UTC daylight approximation 0600-1800Z when lat/lon omitted)
-    if "SR-SS" in s:
-        return {"active_at_reference": 600 <= ref_hhmm <= 1800, "deterministic": True, "parsed_rule": "SR-SS"}
-    if "SS-SR" in s:
-        return {"active_at_reference": (ref_hhmm >= 1800 or ref_hhmm <= 600), "deterministic": True, "parsed_rule": "SS-SR"}
+    # True astronomical solar windows when airport lat/lon is available (fallback 0600-1800Z if omitted)
+    if "SR-SS" in s or "SS-SR" in s:
+        if lat is not None and lon is not None:
+            sr_min, ss_min, regime = _compute_solar_sr_ss_utc_min(lat, lon, reference_utc)
+            if regime == "POLAR_DAY":
+                is_day = True
+            elif regime == "POLAR_NIGHT":
+                is_day = False
+            else:
+                assert sr_min is not None and ss_min is not None
+                if sr_min <= ss_min:
+                    is_day = sr_min <= ref_min <= ss_min
+                else:
+                    # Wraps across 00:00Z (e.g., Beijing/Tokyo daytime spans ~22:00Z..10:00Z!)
+                    is_day = (ref_min >= sr_min) or (ref_min <= ss_min)
+            rule_tag = f"{'SR-SS' if 'SR-SS' in s else 'SS-SR'}_SOLAR({regime})"
+            return {
+                "active_at_reference": is_day if "SR-SS" in s else (not is_day),
+                "deterministic": True,
+                "parsed_rule": rule_tag,
+                "sunrise_utc_min": round(sr_min, 1) if sr_min is not None else None,
+                "sunset_utc_min": round(ss_min, 1) if ss_min is not None else None,
+            }
+        # Fallback when coordinates omitted
+        is_day_fallback = 600 <= ref_hhmm <= 1800
+        return {
+            "active_at_reference": is_day_fallback if "SR-SS" in s else (not is_day_fallback),
+            "deterministic": True,
+            "parsed_rule": "SR-SS_UTC_FALLBACK" if "SR-SS" in s else "SS-SR_UTC_FALLBACK",
+        }
 
     # Explicit HHMM-HHMM windows (may have multiple windows separated by space/comma)
     wins = re.findall(r"\b(\d{4})-(\d{4})\b", s)

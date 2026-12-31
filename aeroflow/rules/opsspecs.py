@@ -23,6 +23,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,6 +37,7 @@ REGULATORY_FLOOR_DEFAULTS: Dict[str, Any] = {
     "dest_123_ceiling_ft": 2000,
     "dest_123_vis_m": 5000,
     "etops_max_approved_min": 180,
+    "lmc_max_delta_kg": 500.0,
     "b044_redispatch_authorized": True,
     "rvsm_authorized": True,
     "high_plateau_authorized": False,
@@ -49,12 +51,48 @@ _LOWER_BOUND_FLOORS: Dict[str, float] = {
     "lvto_min_rvr_m": 400.0,
     "dest_123_ceiling_ft": 2000.0,
     "dest_123_vis_m": 5000.0,
+    "lmc_max_delta_kg": 50.0,
 }
 
 # Statutory upper bounds: OpsSpecs may NEVER exceed ICAO/CAAC certified ceiling
 _UPPER_BOUND_CEILINGS: Dict[str, float] = {
     "etops_max_approved_min": 330.0,
+    "lmc_max_delta_kg": 1500.0,
 }
+
+_BOOL_RULE_KEYS = {
+    "b044_redispatch_authorized",
+    "rvsm_authorized",
+    "high_plateau_authorized",
+    "cat_ii_iii_authorized",
+    "high_plateau_required",
+    "rnp_ar_required",
+    "cat_ii_iii_available",
+}
+
+
+def _validate_opsspecs_rules(rules: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(rules, dict) or not rules:
+        raise ValueError("OpsSpecs rules must be a non-empty JSON object.")
+    cleaned: Dict[str, Any] = {}
+    for rk, rv in rules.items():
+        if not isinstance(rk, str) or not rk.strip():
+            raise ValueError("OpsSpecs rule key must be a non-empty string.")
+        if rk in _LOWER_BOUND_FLOORS or rk in _UPPER_BOUND_CEILINGS:
+            if isinstance(rv, bool) or not isinstance(rv, (int, float)) or not math.isfinite(float(rv)):
+                raise ValueError(
+                    f"OpsSpecs numeric rule '{rk}' requires a finite number (got {type(rv).__name__}: {rv!r})."
+                )
+            cleaned[rk] = rv
+        elif rk in _BOOL_RULE_KEYS:
+            if not isinstance(rv, bool):
+                raise ValueError(f"OpsSpecs boolean rule '{rk}' requires a boolean (got {type(rv).__name__}).")
+            cleaned[rk] = rv
+        elif isinstance(rv, float) and not math.isfinite(rv):
+            raise ValueError(f"OpsSpecs rule '{rk}' must not be NaN or Infinity.")
+        else:
+            cleaned[rk] = rv
+    return cleaned
 
 
 class OpsSpecsEngine:
@@ -67,10 +105,10 @@ class OpsSpecsEngine:
         self._default_layers: Dict[str, Dict[str, Dict[str, Any]]] = {
             "AIRLINE": {},
             "FLEET": {
-                "B787-9": {"etops_max_approved_min": 180, "b044_redispatch_authorized": True, "cat_ii_iii_authorized": True},
-                "B737-800": {"etops_max_approved_min": 120, "high_plateau_authorized": True},
-                "A320-214": {"etops_max_approved_min": 120, "high_plateau_authorized": True},
-                "C919-STD": {"etops_max_approved_min": 60, "high_plateau_authorized": False},
+                "B787-9": {"etops_max_approved_min": 180, "b044_redispatch_authorized": True, "cat_ii_iii_authorized": True, "lmc_max_delta_kg": 1000.0},
+                "B737-800": {"etops_max_approved_min": 120, "high_plateau_authorized": True, "lmc_max_delta_kg": 500.0},
+                "A320-214": {"etops_max_approved_min": 120, "high_plateau_authorized": True, "lmc_max_delta_kg": 500.0},
+                "C919-STD": {"etops_max_approved_min": 60, "high_plateau_authorized": False, "lmc_max_delta_kg": 500.0},
             },
             "TAIL": {},
             "AIRPORT": {
@@ -118,6 +156,7 @@ class OpsSpecsEngine:
         if not k:
             raise ValueError("OpsSpecs override key must not be empty.")
         aid = (airline_id or "DEFAULT").upper().strip()
+        validated_rules = _validate_opsspecs_rules(rules)
 
         st = self._get_store()
         if st is not None:
@@ -125,7 +164,7 @@ class OpsSpecsEngine:
                 airline_id=aid,
                 level=lvl,
                 rule_key=k,
-                rules=dict(rules),
+                rules=validated_rules,
                 actor_id=actor_id,
                 reason=reason,
             )
@@ -135,7 +174,7 @@ class OpsSpecsEngine:
 
         with self._lock:
             self._version += 1
-            merged = {**self._layers[lvl].get(k, {}), **rules}
+            merged = {**self._layers[lvl].get(k, {}), **validated_rules}
             self._layers[lvl][k] = merged
             evt = {
                 "airline_id": aid,
@@ -144,7 +183,7 @@ class OpsSpecsEngine:
                 "actor_id": actor_id,
                 "level": lvl,
                 "key": k,
-                "rules": dict(rules),
+                "rules": dict(validated_rules),
                 "reason": reason,
             }
             self._history.append(evt)
@@ -184,15 +223,23 @@ class OpsSpecsEngine:
                 if not mapping:
                     return
                 for rk, rv in mapping.items():
-                    if rk in _LOWER_BOUND_FLOORS and isinstance(rv, (int, float)):
-                        if rk == "lvto_min_rvr_m" and eff.get("cat_ii_iii_authorized"):
-                            eff[rk] = max(125, int(rv))
-                        else:
-                            floor = _LOWER_BOUND_FLOORS[rk]
-                            eff[rk] = max(floor, rv) if isinstance(rv, float) else int(max(floor, rv))
-                    elif rk in _UPPER_BOUND_CEILINGS and isinstance(rv, (int, float)):
-                        ceil = _UPPER_BOUND_CEILINGS[rk]
-                        eff[rk] = min(ceil, rv) if isinstance(rv, float) else int(min(ceil, rv))
+                    is_num = (not isinstance(rv, bool)) and isinstance(rv, (int, float)) and math.isfinite(float(rv))
+                    if rk in _LOWER_BOUND_FLOORS or rk in _UPPER_BOUND_CEILINGS:
+                        if not is_num:
+                            # Never allow non-numeric/NaN/bool values to overwrite statutory numeric floors!
+                            continue
+                        val = float(rv)
+                        if rk in _LOWER_BOUND_FLOORS:
+                            if rk == "lvto_min_rvr_m" and eff.get("cat_ii_iii_authorized"):
+                                val = max(125.0, val)
+                            else:
+                                val = max(_LOWER_BOUND_FLOORS[rk], val)
+                        if rk in _UPPER_BOUND_CEILINGS:
+                            val = min(_UPPER_BOUND_CEILINGS[rk], val)
+                        eff[rk] = val if isinstance(rv, float) else int(round(val))
+                    elif rk in _BOOL_RULE_KEYS:
+                        if isinstance(rv, bool):
+                            eff[rk] = rv
                     else:
                         eff[rk] = rv
                 applied_layers.append(f"{layer_name}:{label}")

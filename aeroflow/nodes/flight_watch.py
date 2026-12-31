@@ -79,6 +79,23 @@ class FlightWatchNode(DispatchNode):
         },
     ]
 
+    def cache_key_extras(self, params: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any]:
+        rel_id = str(params.get("release_id") or "").strip()
+        tel_sig = "STATIC"
+        if rel_id:
+            try:
+                from aeroflow.storage.db import get_default_store
+
+                store = get_default_store()
+                if store is not None:
+                    rel = store.get_release(rel_id, airline_id=(context or {}).get("airline_id"))
+                    if rel and rel.get("flight_following"):
+                        top = rel["flight_following"][0]
+                        tel_sig = f"{top.get('report_id')}:{top.get('actual_efob_kg')}:{top.get('actual_fl')}:{top.get('reported_at_utc')}"
+            except Exception:
+                tel_sig = "ERR"
+        return {"live_telemetry_sig": tel_sig}
+
     def execute(
         self,
         inputs: Dict[str, Any],
@@ -140,7 +157,6 @@ class FlightWatchNode(DispatchNode):
         planned_burned_airborne_kg = trip_kg * progress_frac
 
         if len(navlog) >= 2:
-            # Ensure cumulative times span [0, eet_min]
             prev_pt = navlog[0]
             located = False
             for nxt_pt in navlog[1:]:
@@ -151,7 +167,6 @@ class FlightWatchNode(DispatchNode):
                     alpha = max(0.0, min(1.0, (airborne_min - t0) / span))
                     lat0, lon0 = float(prev_pt.get("lat", cur_lat)), float(prev_pt.get("lon", cur_lon))
                     lat1, lon1 = float(nxt_pt.get("lat", cur_lat)), float(nxt_pt.get("lon", cur_lon))
-                    # Antimeridian-safe longitude interpolation
                     dlon = lon1 - lon0
                     if dlon > 180.0:
                         dlon -= 360.0
@@ -182,10 +197,32 @@ class FlightWatchNode(DispatchNode):
                 dist_flown_nm = round(route_dist_nm, 1)
                 dist_to_dest_nm = 0.0
 
-        # Current FOB and predicted landing EFOB at destination
+        # v8.0 Safety Fix: Inject live ACARS/ADS-B telemetry BEFORE computing landing EFOB & fuel alerts!
         taxi_burned = taxi_kg * min(1.0, elapsed_min / max(taxi_min, 1.0))
         planned_fob_kg = round(max(0.0, block_fuel_kg - taxi_burned - planned_burned_airborne_kg))
-        actual_fob_kg = round(max(0.0, planned_fob_kg - burn_delta_kg))
+        if live_ff_override is not None:
+            if live_ff_override.get("fix_ident"):
+                nearest_fix = str(live_ff_override["fix_ident"]).upper()
+                # Match live fix along navlog to align remaining distance/burn accurately
+                matched_pt = next((pt for pt in navlog if str(pt.get("fix", "")).upper() == nearest_fix), None)
+                if matched_pt is not None:
+                    cur_lat = float(matched_pt.get("lat", cur_lat))
+                    cur_lon = float(matched_pt.get("lon", cur_lon))
+                    dist_flown_nm = round(float(matched_pt.get("cum_nm", dist_flown_nm)), 1)
+                    dist_to_dest_nm = round(max(0.0, route_dist_nm - dist_flown_nm), 1)
+                    progress_frac = max(0.0, min(1.0, dist_flown_nm / route_dist_nm))
+                    planned_burned_airborne_kg = trip_kg * progress_frac
+                    planned_fob_kg = round(max(0.0, block_fuel_kg - taxi_kg - planned_burned_airborne_kg))
+            if live_ff_override.get("actual_fl") is not None:
+                cur_fl = int(live_ff_override["actual_fl"])
+            if live_ff_override.get("actual_efob_kg") is not None:
+                actual_fob_kg = round(max(0.0, float(live_ff_override["actual_efob_kg"])))
+                burn_delta_kg = float(planned_fob_kg - actual_fob_kg)
+            else:
+                actual_fob_kg = round(max(0.0, planned_fob_kg - burn_delta_kg))
+        else:
+            actual_fob_kg = round(max(0.0, planned_fob_kg - burn_delta_kg))
+
         planned_rem_burn_kg = max(0.0, trip_kg - planned_burned_airborne_kg)
         # If actual burn so far exceeds planned burn, project mild burn-rate persistence (50% carryover) on remaining leg
         burn_rate_ratio = 1.0
@@ -194,7 +231,7 @@ class FlightWatchNode(DispatchNode):
         projected_rem_burn_kg = round(planned_rem_burn_kg * burn_rate_ratio)
         est_landing_fuel_kg = round(actual_fob_kg - projected_rem_burn_kg)
 
-        # ICAO Annex 6 §4.3.7 Fuel State Machine
+        # ICAO Annex 6 §4.3.7 Fuel State Machine (now computed directly from live telemetry when attached!)
         alerts: List[Dict[str, str]] = []
         if est_landing_fuel_kg < final_reserve_kg:
             fuel_state = "MAYDAY_FUEL"
@@ -275,11 +312,6 @@ class FlightWatchNode(DispatchNode):
         overall_status = (
             "CRITICAL" if (fuel_state == "MAYDAY_FUEL" or dest_weather_bad) else ("WARN" if fuel_state == "MINIMUM_FUEL" else "NOMINAL")
         )
-
-        if live_ff_override is not None:
-            nearest_fix = str(live_ff_override.get("fix_ident") or nearest_fix)
-            cur_fl = int(live_ff_override.get("actual_fl") or cur_fl)
-            actual_fob_kg = int(live_ff_override.get("actual_efob_kg") or actual_fob_kg)
 
         watch_obj: Dict[str, Any] = {
             "flight_no": task["flight_no"],

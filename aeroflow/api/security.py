@@ -151,11 +151,12 @@ def build_role_dependency(
     settings: AppSettings,
     allowed_roles: Tuple[str, ...],
     store: Optional[DispatchStore] = None,
+    resolver: Optional[Callable[..., Principal]] = None,
 ):
-    resolver = build_principal_resolver(settings, store)
+    eff_resolver = resolver or build_principal_resolver(settings, store)
     allowed = {r.upper() for r in allowed_roles}
 
-    def check_role(principal: Principal = Depends(resolver)) -> Principal:
+    def check_role(principal: Principal = Depends(eff_resolver)) -> Principal:
         if principal.role not in allowed:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,

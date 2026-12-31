@@ -1,12 +1,18 @@
 /* ==========================================================================
-   AeroFlow Dispatch Studio v5.0 — OCC Multi-Flight Desk
-   Fleet-level queue of persisted releases & preset flights with compliance
-   badges, lifecycle state, dual-sign status, batch execute & Studio jump.
+   AeroFlow Dispatch Studio v8.0 — Real DB-Backed OCC Multi-Flight Desk
+   24H Fleet Timeline from persisted releases/AFTN/EFB, Fleet Blast Radius
+   Analyzer, active release queue, and preset batch runner.
    ========================================================================== */
 
-import { executeWorkflowApi, fetchWorkflowById, listReleasesApi } from "./api";
+import {
+  computeBlastRadiusApi,
+  executeWorkflowApi,
+  fetchFleetTimelineApi,
+  fetchWorkflowById,
+  listReleasesApi,
+} from "./api";
 import { esc, getDom, state, toast } from "./state";
-import type { PersistedReleaseSummary } from "./types";
+import type { BlastRadiusResponse, FleetTimelineFlight, PersistedReleaseSummary } from "./types";
 
 export interface OccDeskCallbacks {
   onLoadPreset: (wfId: string) => Promise<void>;
@@ -15,6 +21,8 @@ export interface OccDeskCallbacks {
 
 let _callbacks: OccDeskCallbacks | null = null;
 let _batchSummary: Record<string, { decision: string; ms: number; hash: string }> = {};
+let _lastBlastResult: BlastRadiusResponse | null = null;
+let _lastBlastQuery = { airport_icao: "ZBAA", runway_ident: "", aircraft_reg: "" };
 
 export function initOccDeskCallbacks(cbs: OccDeskCallbacks): void {
   _callbacks = cbs;
@@ -48,42 +56,121 @@ export interface OccGanttFlight {
   decision: string;
   startHourUtc: number;
   durationHr: number;
+  metaTag?: string;
+}
+
+export function mapTimelineToGanttFlights(
+  timelineFlights: FleetTimelineFlight[]
+): OccGanttFlight[] {
+  return timelineFlights.map((f) => {
+    const startHr = Number.isFinite(f.std_utc_hr) ? f.std_utc_hr : 0;
+    const durHr = Number.isFinite(f.duration_hr) && f.duration_hr > 0 ? f.duration_hr : 1.5;
+    const tail = f.aircraft_reg ? ` · ${f.aircraft_reg}` : "";
+    const statusBit = f.efb_status && f.efb_status !== "PENDING" ? f.efb_status : f.lifecycle_state;
+    return {
+      id: f.release_id,
+      flightNo: `${f.flight_no} v${f.version}`,
+      route: `${f.dep_icao}-${f.dest_icao}${tail}`,
+      decision: f.decision,
+      startHourUtc: startHr,
+      durationHr: durHr,
+      metaTag: `${f.decision} · ${statusBit}`,
+    };
+  });
 }
 
 export function renderOccFleetGanttSvg(flights: OccGanttFlight[]): string {
   const w = 820;
-  const rowH = 24;
-  const topPad = 22;
-  const leftPad = 152;
+  const rowH = 26;
+  const topPad = 24;
+  const leftPad = 196;
   const rightPad = 16;
   const plotW = w - leftPad - rightPad;
-  const h = Math.max(82, topPad + flights.length * rowH + 10);
+
+  if (!flights.length) {
+    return `<div style="background:#0a1320;border:1px solid var(--line-1);border-radius:6px;padding:16px 14px;font-size:12px;color:#94a3b8;text-align:center">数据库尚无归档放行单 — 执行工作流并点击「归档放行单」后，此处将按真实 STD/EET、EFB 与 AFTN CTOT 实时渲染 24H UTC 机队运行甘特图（不再使用虚构占位航班）。</div>`;
+  }
+
+  const h = Math.max(88, topPad + flights.length * rowH + 10);
 
   const ticks: string[] = [];
   for (let hr = 0; hr <= 24; hr += 3) {
     const x = leftPad + (hr / 24) * plotW;
     ticks.push(
       `<line x1="${x.toFixed(1)}" y1="${topPad - 4}" x2="${x.toFixed(1)}" y2="${h - 6}" stroke="#233246" stroke-width="1"/>` +
-        `<text x="${x.toFixed(1)}" y="13" text-anchor="middle" fill="#7c93ad" font-size="9.5" font-family="monospace">${String(hr).padStart(2, "0")}Z</text>`
+        `<text x="${x.toFixed(1)}" y="14" text-anchor="middle" fill="#7c93ad" font-size="9.5" font-family="monospace">${String(hr).padStart(2, "0")}Z</text>`
     );
   }
 
   const rows = flights
     .map((fl, idx) => {
       const y = topPad + idx * rowH;
-      const x1 = leftPad + (Math.max(0, Math.min(23.5, fl.startHourUtc)) / 24) * plotW;
-      const bw = Math.max(30, (Math.min(24 - fl.startHourUtc, Math.max(1.0, fl.durationHr)) / 24) * plotW);
+      const clampedStart = Math.max(0, Math.min(23.5, fl.startHourUtc));
+      const x1 = leftPad + (clampedStart / 24) * plotW;
+      const bw = Math.max(46, (Math.min(24 - clampedStart, Math.max(0.8, fl.durationHr)) / 24) * plotW);
       const dec = (fl.decision || "STANDBY").toUpperCase();
       const fill = dec === "GO" ? "#10b981" : dec === "CAUTION" ? "#f59e0b" : dec === "NO-GO" ? "#ef4444" : "#38bdf8";
+      const statusSuffix = fl.metaTag && fl.metaTag.includes("·") ? fl.metaTag.split("·").slice(1).join("·").trim() : "";
+      const suffixEl = statusSuffix
+        ? `<text x="${Math.min(w - rightPad - 4, x1 + bw + 6).toFixed(1)}" y="${y + 15.5}" fill="#94a3b8" font-size="8.8" font-family="monospace">${esc(statusSuffix.slice(0, 16))}</text>`
+        : "";
       return (
-        `<text x="8" y="${y + 15}" fill="#dbe7f3" font-size="10" font-family="monospace">${esc(fl.flightNo)} ${esc(fl.route)}</text>` +
-        `<rect x="${x1.toFixed(1)}" y="${y + 3}" width="${bw.toFixed(1)}" height="16" rx="4" fill="${fill}" fill-opacity="0.88"/>` +
-        `<text x="${(x1 + 5).toFixed(1)}" y="${y + 14.5}" fill="#06111c" font-size="9" font-weight="700" font-family="monospace">${esc(dec)}</text>`
+        `<text x="8" y="${y + 16}" fill="#dbe7f3" font-size="10" font-family="monospace">${esc(fl.flightNo)} ${esc(fl.route)}</text>` +
+        `<rect x="${x1.toFixed(1)}" y="${y + 4}" width="${bw.toFixed(1)}" height="17" rx="4" fill="${fill}" fill-opacity="0.88"/>` +
+        `<text x="${(x1 + 5).toFixed(1)}" y="${y + 15.5}" fill="#06111c" font-size="8.8" font-weight="700" font-family="monospace">${esc(dec)}</text>` +
+        suffixEl
       );
     })
     .join("");
 
   return `<svg class="occ-gantt-svg" viewBox="0 0 ${w} ${h}" width="100%" style="background:#0a1320;border:1px solid var(--line-1);border-radius:6px;display:block">${ticks.join("")}${rows}</svg>`;
+}
+
+function renderBlastRadiusPanel(): string {
+  const res = _lastBlastResult;
+  const resultHtml = !res
+    ? `<div style="font-size:11.5px;color:var(--ink-3);margin-top:8px">输入受 NOTAM 影响的机场/跑道（如 <code>ZBAA</code> / <code>36R</code>）或新开 MEL 故障机号（如 <code>B-5421</code>），实时检索数据库内受影响的活跃放行单。</div>`
+    : res.impacted_count === 0
+    ? `<div style="font-size:11.5px;color:#a7f3d0;margin-top:8px">✓ 爆炸半径评估完成（共扫描 ${res.total_active_flights} 班活跃归档）：<strong>0 班受影响</strong>。</div>`
+    : `
+      <div style="margin-top:8px">
+        <div style="font-size:11.5px;color:#fecaca;margin-bottom:6px"><strong>⚠ 命中 ${res.impacted_count} / ${res.total_active_flights} 班活跃归档需重算放行：</strong></div>
+        <div class="ofp-table-wrap">
+          <table class="ofp-table">
+            <thead><tr><th>航班</th><th>航段</th><th>机号</th><th>影响原因</th><th>操作</th></tr></thead>
+            <tbody>
+              ${res.impacted_flights
+                .map(
+                  (f) => `
+                  <tr>
+                    <td><strong>${esc(f.flight_no)}</strong> <span class="mono-chip">v${f.version}</span></td>
+                    <td>${esc(f.dep_icao)} → ${esc(f.dest_icao)}</td>
+                    <td>${esc(f.aircraft_reg || "-")}</td>
+                    <td style="font-size:11px;color:#fde68a">${esc((f.impact_reasons || []).join("; "))}</td>
+                    <td><button type="button" class="btn btn-secondary btn-occ-signoff" data-rid="${esc(f.release_id)}" style="height:22px;padding:0 8px;font-size:11px">处置 / 双签</button></td>
+                  </tr>`
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+
+  return `
+    <div class="ofp-section" style="margin-bottom:14px">
+      <div class="ofp-section-head">
+        <h4>机队爆炸半径影响评估 (Fleet Blast Radius Analyzer · DB Live Query)</h4>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <input id="blast-apt" class="field-input" style="max-width:120px" placeholder="机场 ICAO (ZBAA)" value="${esc(_lastBlastQuery.airport_icao)}" />
+        <input id="blast-rwy" class="field-input" style="max-width:110px" placeholder="跑道 (如 36R)" value="${esc(_lastBlastQuery.runway_ident)}" />
+        <input id="blast-reg" class="field-input" style="max-width:120px" placeholder="机号 (如 B-5421)" value="${esc(_lastBlastQuery.aircraft_reg)}" />
+        <button type="button" id="btn-run-blast" class="btn btn-primary" style="height:28px;padding:0 12px;font-size:11.5px">评估影响航班</button>
+      </div>
+      <div id="blast-radius-result">${resultHtml}</div>
+    </div>
+  `;
 }
 
 export async function openOccDeskModal(): Promise<void> {
@@ -96,20 +183,13 @@ export async function refreshOccDeskModal(): Promise<void> {
   const dom = getDom();
   dom.occDeskBody.innerHTML = `<div class="empty-state">加载 OCC 多航班席位队列...</div>`;
   try {
-    const { releases } = await listReleasesApi(50);
+    const [{ releases }, timelineResp] = await Promise.all([
+      listReleasesApi(50),
+      fetchFleetTimelineApi(80).catch(() => ({ ok: false, airline_id: "DEFAULT", flights: [] as FleetTimelineFlight[] })),
+    ]);
     const counts = buildOccDeskSummaryCounts(releases);
-
-    const ganttFlights: OccGanttFlight[] = state.workflows.map((wf, i) => {
-      const b = _batchSummary[wf.id];
-      return {
-        id: wf.id,
-        flightNo: `AFL${101 + i}`,
-        route: wf.id.slice(0, 14),
-        decision: b ? b.decision : "STANDBY",
-        startHourUtc: (2 + i * 3) % 18,
-        durationHr: wf.id.includes("longhaul") ? 11.5 : 2.5,
-      };
-    });
+    const timelineFlights = timelineResp.flights || [];
+    const ganttFlights = mapTimelineToGanttFlights(timelineFlights);
 
     const alertFlights = ganttFlights.filter((f) => f.decision === "NO-GO" || f.decision === "CAUTION");
     const alertBanner =
@@ -117,7 +197,7 @@ export async function refreshOccDeskModal(): Promise<void> {
         ? `<div style="background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.45);border-radius:6px;padding:8px 12px;margin-bottom:12px;font-size:12px;color:#fecaca"><strong>⚠ 异常驱动告警队列 (${alertFlights.length})：</strong> ${alertFlights
             .map((a) => `${esc(a.flightNo)} [${esc(a.decision)}]`)
             .join(" · ")}</div>`
-        : `<div style="background:rgba(16,185,129,0.10);border:1px solid rgba(16,185,129,0.35);border-radius:6px;padding:8px 12px;margin-bottom:12px;font-size:12px;color:#a7f3d0"><strong>✓ 异常驱动告警队列清零：</strong> 当前机队无待处理 NO-GO / CAUTION 告警。</div>`;
+        : `<div style="background:rgba(16,185,129,0.10);border:1px solid rgba(16,185,129,0.35);border-radius:6px;padding:8px 12px;margin-bottom:12px;font-size:12px;color:#a7f3d0"><strong>✓ 异常驱动告警队列清零：</strong> 当前数据库活跃归档无待处理 NO-GO / CAUTION 告警（共 ${timelineFlights.length} 班真实归档）。</div>`;
 
     const releaseRows =
       releases.length === 0
@@ -173,10 +253,12 @@ export async function refreshOccDeskModal(): Promise<void> {
 
       <div class="ofp-section" style="margin-bottom:14px">
         <div class="ofp-section-head">
-          <h4>OCC 机队运行甘特图 (24H UTC Fleet Gantt Timeline)</h4>
+          <h4>OCC 机队运行甘特图 (24H UTC Fleet Gantt · Database Release Ledger)</h4>
         </div>
         ${renderOccFleetGanttSvg(ganttFlights)}
       </div>
+
+      ${renderBlastRadiusPanel()}
 
       <div class="ofp-section">
         <div class="ofp-section-head">
@@ -227,6 +309,25 @@ export async function refreshOccDeskModal(): Promise<void> {
       });
     });
 
+    const blastBtn = dom.occDeskBody.querySelector<HTMLButtonElement>("#btn-run-blast");
+    blastBtn?.addEventListener("click", async () => {
+      const airport_icao = ((dom.occDeskBody.querySelector<HTMLInputElement>("#blast-apt")?.value) || "").trim().toUpperCase();
+      const runway_ident = ((dom.occDeskBody.querySelector<HTMLInputElement>("#blast-rwy")?.value) || "").trim().toUpperCase();
+      const aircraft_reg = ((dom.occDeskBody.querySelector<HTMLInputElement>("#blast-reg")?.value) || "").trim().toUpperCase();
+      _lastBlastQuery = { airport_icao, runway_ident, aircraft_reg };
+      blastBtn.disabled = true;
+      blastBtn.textContent = "评估中...";
+      try {
+        _lastBlastResult = await computeBlastRadiusApi(_lastBlastQuery);
+        toast(`爆炸半径评估完成：${_lastBlastResult.impacted_count} 班受影响`, _lastBlastResult.impacted_count > 0 ? "info" : "success");
+        await refreshOccDeskModal();
+      } catch (err) {
+        toast(`爆炸半径评估失败: ${err instanceof Error ? err.message : String(err)}`, "error");
+        blastBtn.disabled = false;
+        blastBtn.textContent = "评估影响航班";
+      }
+    });
+
     const batchBtn = dom.occDeskBody.querySelector<HTMLButtonElement>("#btn-occ-batch-run");
     batchBtn?.addEventListener("click", async () => {
       batchBtn.disabled = true;
@@ -255,3 +356,4 @@ export async function refreshOccDeskModal(): Promise<void> {
     dom.occDeskBody.innerHTML = `<div class="empty-state">加载失败：${esc(err instanceof Error ? err.message : String(err))}</div>`;
   }
 }
+

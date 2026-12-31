@@ -39,7 +39,24 @@ class AircraftConfigNode(DispatchNode):
 
     def cache_key_extras(self, params: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any]:
         code = str(params.get("aircraft_code", "B737-800"))
-        return {"aircraft_version": context.get("dataset_versions", {}).get(f"aircraft:{code}", "")}
+        reg = str(params.get("registration") or "").strip().upper()
+        me_sig = "NONE"
+        try:
+            from aeroflow.storage.db import get_default_store
+
+            store = get_default_store()
+            if store is not None and reg:
+                airline_id = str((context or {}).get("airline_id") or "DEFAULT")
+                wos = store.list_me_work_orders(aircraft_reg=reg, airline_id=airline_id, only_open=True)
+                if wos:
+                    me_sig = ",".join(sorted(f"{w.get('wo_id')}:{w.get('mel_code')}:{w.get('status')}:{w.get('due_at_utc')}" for w in wos))
+        except Exception:
+            me_sig = "ERR"
+        return {
+            "aircraft_version": context.get("dataset_versions", {}).get(f"aircraft:{code}", ""),
+            "mel_version": context.get("dataset_versions", {}).get("mel", ""),
+            "me_work_orders_sig": me_sig,
+        }
 
     def execute(
         self,
@@ -80,6 +97,7 @@ class AircraftConfigNode(DispatchNode):
             "forbid_icing": False,
             "forbid_thunderstorm": False,
             "forbid_etops": False,
+            "forbid_flex_takeoff": False,
             "rvsm_capable": bool(params.get("rvsm_capable", True)),
             "pbn_specs": pbn_list,
             "etops_certified_min": etops_cert,
@@ -93,14 +111,16 @@ class AircraftConfigNode(DispatchNode):
         ac["open_me_work_orders"] = []
         ac["notes"] = []
 
-        # OCC M&E Closed Loop: auto-ingest OPEN tail-specific MEL/CDL work orders from DispatchStore
+        # OCC M&E Closed Loop: auto-ingest OPEN tail-specific MEL/CDL work orders via unified apply_mel_item
         try:
             from aeroflow.data_store import load_mel_catalog
+            from aeroflow.rules.mel_engine import apply_mel_item
             from aeroflow.storage.db import get_default_store
 
             store = get_default_store()
             if store is not None:
                 airline_id = str((context or {}).get("airline_id") or "DEFAULT")
+                ref_dt = (context or {}).get("reference_utc_dt") or utc_now()
                 open_wos = [
                     wo
                     for wo in store.list_me_work_orders(aircraft_reg=reg, airline_id=airline_id)
@@ -111,43 +131,19 @@ class AircraftConfigNode(DispatchNode):
                     ac["open_me_work_orders"] = open_wos
                     for wo in open_wos:
                         mcode = str(wo.get("mel_code", "")).upper()
-                        ac["active_mels"].append(
-                            {
-                                "id": mcode,
-                                "code": mcode,
-                                "title": wo.get("description") or catalog.get(mcode, {}).get("title") or mcode,
-                                "item_type": wo.get("item_type", "MEL"),
-                                "category": wo.get("category", "C"),
-                                "source": "OCC_ME_WORK_ORDER",
-                                "wo_id": wo.get("wo_id"),
-                                "due_at_utc": wo.get("due_at_utc"),
-                            }
+                        apply_mel_item(
+                            ac,
+                            mel_id=mcode,
+                            catalog=catalog,
+                            ref_dt=ref_dt,
+                            explicit_due_utc=wo.get("due_at_utc"),
+                            om_verified=True,
+                            source="OCC_ME_WORK_ORDER",
+                            wo_id=wo.get("wo_id"),
+                            override_title=wo.get("description") or None,
+                            override_kind=wo.get("item_type", "MEL"),
+                            override_category=wo.get("category", "C"),
                         )
-                        spec = catalog.get(mcode)
-                        if spec:
-                            pen = spec.get("penalties") or {}
-                            if pen.get("max_cruise_fl"):
-                                ac["effective"]["max_cruise_fl"] = min(
-                                    int(ac["effective"]["max_cruise_fl"]), int(pen["max_cruise_fl"])
-                                )
-                            if pen.get("cruise_burn_multiplier"):
-                                ac["effective"]["cruise_burn_multiplier"] = round(
-                                    float(ac["effective"]["cruise_burn_multiplier"]) * float(pen["cruise_burn_multiplier"]), 4
-                                )
-                            if pen.get("field_length_factor"):
-                                ac["effective"]["field_length_factor"] = round(
-                                    float(ac["effective"]["field_length_factor"]) * float(pen["field_length_factor"]), 4
-                                )
-                            if pen.get("forbid_wet_runway"):
-                                ac["effective"]["forbid_wet_runway"] = True
-                            if pen.get("forbid_icing"):
-                                ac["effective"]["forbid_icing"] = True
-                            if pen.get("forbid_etops"):
-                                ac["effective"]["forbid_etops"] = True
-                            if pen.get("forbid_rvsm"):
-                                ac["effective"]["rvsm_capable"] = False
-                            if pen.get("taxi_fuel_add_kg"):
-                                ac["effective"]["taxi_fuel_add_kg"] = float(ac["effective"]["taxi_fuel_add_kg"]) + float(pen["taxi_fuel_add_kg"])
                         ac["notes"].append(f"[M&E WO {wo.get('wo_id')}] {mcode} ({wo.get('item_type')}/{wo.get('category')}) OPEN")
         except Exception:
             pass

@@ -131,8 +131,11 @@ class AviationMessageBus:
     """
 
     def __init__(self, broker_url: Optional[str] = None, max_history: int = 500) -> None:
-        self.broker_url = broker_url or ""
-        self.transport_mode = "EXTERNAL_BROKER_READY" if self.broker_url else "IN_PROCESS_EVENT_BUS"
+        self.configured_broker_url = (broker_url or "").strip()
+        self.broker_url = self.configured_broker_url
+        self.external_broker_connected = False
+        # Always report active transport honestly; never claim external broker without a live connection
+        self.transport_mode = "LOCAL_IN_MEMORY_EVENT_BUS"
         self._lock = threading.RLock()
         self._subscribers: Dict[str, List[Callable[[str, Dict[str, Any]], None]]] = {}
         self._history: List[Dict[str, Any]] = []

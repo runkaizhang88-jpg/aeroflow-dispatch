@@ -103,6 +103,7 @@ export interface PrincipalInfo {
   role: PrincipalRole;
   license_no: string;
   airline_id?: string;
+  auth_required?: boolean;
 }
 
 export interface KpiItem {
@@ -466,6 +467,63 @@ export interface PersistedReleaseSummary {
   overrides?: OverrideRecord[];
 }
 
+export interface LmcAmendmentRecord {
+  lmc_id: string;
+  airline_id?: string;
+  release_id: string;
+  pax_delta: number;
+  cargo_delta_kg: number;
+  zfw_delta_kg: number;
+  new_zfw_kg: number;
+  new_tow_kg: number;
+  threshold_kg: number;
+  actor_id: string;
+  pic_reack_required: number | boolean;
+  created_at_utc: string;
+}
+
+export interface FleetTimelineFlight {
+  release_id: string;
+  flight_no: string;
+  aircraft_reg: string;
+  dep_icao: string;
+  dest_icao: string;
+  altn_icao: string;
+  dep_runway: string;
+  dest_runway: string;
+  version: number;
+  decision: ReleaseDecision;
+  status: SignoffStatus;
+  lifecycle_state: string;
+  std_utc_hr: number;
+  duration_hr: number;
+  eet_min: number;
+  block_fuel_kg?: number | null;
+  ctot_utc?: string | null;
+  aftn_state: string;
+  efb_status: string;
+  reference_utc?: string | null;
+  source: string;
+}
+
+export interface BlastRadiusImpactedFlight extends FleetTimelineFlight {
+  impact_reasons: string[];
+  recompute_recommended: boolean;
+}
+
+export interface BlastRadiusResponse {
+  ok: boolean;
+  airline_id: string;
+  query: {
+    airport_icao: string;
+    runway_ident: string;
+    aircraft_reg: string;
+  };
+  total_active_flights: number;
+  impacted_count: number;
+  impacted_flights: BlastRadiusImpactedFlight[];
+}
+
 export interface PersistedReleaseFull extends PersistedReleaseSummary {
   pki_all_verified?: boolean | null;
   code_manifest?: Record<string, unknown>;
@@ -473,6 +531,7 @@ export interface PersistedReleaseFull extends PersistedReleaseSummary {
   ofp_release: OFPReleaseUI;
   provenance_ledger: ProvenanceEntry[];
   flight_following?: FlightFollowingReport[];
+  lmc_amendments?: LmcAmendmentRecord[];
   occ_events?: Array<{ event_id: string; source_system: string; event_type: string; created_at_utc: string }>;
 }
 

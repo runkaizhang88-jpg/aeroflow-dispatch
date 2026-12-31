@@ -35,6 +35,7 @@ class DispatchJobQueue:
         self.redis_url = (redis_url if redis_url is not None else os.getenv("AEROFLOW_REDIS_URL", "")).strip()
         self.redis_configured = bool(self.redis_url)
         self.redis_connected = False
+        # v8.0 Honesty Guarantee: never claim REDIS_WORKER_CLUSTER while executing in local ThreadPoolExecutor.
         self.mode = "LOCAL_BOUNDED_WORKER_POOL"
         if self.redis_url:
             try:
@@ -43,11 +44,8 @@ class DispatchJobQueue:
                 client = redis.Redis.from_url(self.redis_url, socket_connect_timeout=0.5, socket_timeout=0.5)
                 if client.ping():
                     self.redis_connected = True
-                    self.mode = "REDIS_WORKER_CLUSTER"
             except Exception:
-                # Honest fallback: never claim REDIS_WORKER_CLUSTER when Redis is absent or unreachable.
                 self.redis_connected = False
-                self.mode = "LOCAL_BOUNDED_WORKER_POOL"
 
         self.max_retained_jobs = max(8, int(max_retained_jobs))
         self.job_ttl_sec = max(1.0, float(job_ttl_sec))
@@ -61,7 +59,6 @@ class DispatchJobQueue:
     def _prune_locked(self, now_mono: Optional[float] = None) -> int:
         now = time.monotonic() if now_mono is None else now_mono
         evicted = 0
-        # 1) Evict terminal jobs older than job_ttl_sec
         expired_ids = [
             jid
             for jid, rec in self._jobs.items()
@@ -71,7 +68,6 @@ class DispatchJobQueue:
         for jid in expired_ids:
             self._jobs.pop(jid, None)
             evicted += 1
-        # 2) Enforce max_retained_jobs upper bound (evict oldest terminal jobs first, then oldest overall)
         while len(self._jobs) > self.max_retained_jobs:
             victim = next(
                 (jid for jid, rec in self._jobs.items() if rec.get("status") in ("COMPLETED", "FAILED", "CANCELLED")),
@@ -85,17 +81,20 @@ class DispatchJobQueue:
         self,
         fn: Callable[[Callable[[Dict[str, Any]], None], threading.Event], Dict[str, Any]],
         error_status_resolver: Optional[Callable[[Exception], int]] = None,
+        airline_id: str = "DEFAULT",
     ) -> Tuple[str, "queue.Queue[Any]", threading.Event, object]:
         job_id = f"JOB-{uuid.uuid4().hex[:10].upper()}"
         ev_queue: "queue.Queue[Any]" = queue.Queue()
         cancel_ev = threading.Event()
         sentinel = object()
         now_mono = time.monotonic()
+        aid = (airline_id or "DEFAULT").strip().upper()
 
         with self._lock:
             self._prune_locked(now_mono)
             self._jobs[job_id] = {
                 "job_id": job_id,
+                "airline_id": aid,
                 "status": "QUEUED",
                 "mode": self.mode,
                 "submitted_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -136,11 +135,13 @@ class DispatchJobQueue:
         self._executor.submit(_runner)
         return job_id, ev_queue, cancel_ev, sentinel
 
-    def get_job_status(self, job_id: str) -> Optional[Dict[str, Any]]:
+    def get_job_status(self, job_id: str, *, airline_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         with self._lock:
             self._prune_locked()
             j = self._jobs.get(job_id)
             if not j:
+                return None
+            if airline_id and str(j.get("airline_id", "DEFAULT")).upper() != airline_id.strip().upper():
                 return None
             return {k: v for k, v in j.items() if not k.startswith("_")}
 

@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 
 def point_in_cg_envelope(mac_pct: float, weight_kg: float, polygon: List[Dict[str, float]]) -> bool:
@@ -177,6 +177,11 @@ def solve_payload_manifest(
         "cargo_aft_kg": round(aft_hold_total),
         "cargo_bulk_kg": round(cargo_bulk_kg),
         "cargo_total_kg": round(cargo_total),
+        "holds": [
+            {"compartment": "1", "label": "FWD", "weight_kg": round(cargo_fwd_kg)},
+            {"compartment": "4", "label": "AFT", "weight_kg": round(aft_hold_total)},
+            {"compartment": "5", "label": "BULK", "weight_kg": round(cargo_bulk_kg)},
+        ],
         "fwd_hold_max_kg": round(fwd_hold_max),
         "aft_hold_max_kg": round(aft_hold_max),
         "bulk_hold_max_kg": round(bulk_hold_max),
@@ -205,6 +210,42 @@ def solve_payload_manifest(
     return canonical
 
 
+def _curtail_cg_envelope(polygon: List[Dict[str, float]], fwd_margin_mac: float = 1.0, aft_margin_mac: float = 1.0) -> List[Dict[str, float]]:
+    """Shrink certified structural CG polygon inward by operational curtailment margins (pax seating / cart / fuel density)."""
+    if not polygon:
+        return []
+    macs = [float(p["mac"]) for p in polygon]
+    mid_mac = 0.5 * (min(macs) + max(macs))
+    curtailed: List[Dict[str, float]] = []
+    for p in polygon:
+        m = float(p["mac"])
+        if m < mid_mac:
+            m_new = min(mid_mac, m + fwd_margin_mac)
+        else:
+            m_new = max(mid_mac, m - aft_margin_mac)
+        curtailed.append({"mac": round(m_new, 2), "weight_kg": float(p["weight_kg"])})
+    return curtailed
+
+
+def _compute_airframe_stab_trim(ac_code: str, tow_mac: float) -> Tuple[float, str]:
+    """Airframe-calibrated takeoff stabilizer trim table (Boeing/COMAC units vs Airbus THS deg)."""
+    code = (ac_code or "B737-800").upper()
+    if "A320" in code or "A321" in code or "A319" in code:
+        # Airbus A320 THS: ~+1.8 UP at 18% MAC -> ~-1.6 DN at 36% MAC
+        ths_deg = round(max(-2.5, min(3.8, 3.6 - (tow_mac - 14.0) * 0.22)), 1)
+        lbl = f"{abs(ths_deg):.1f}{'UP' if ths_deg >= 0 else 'DN'}"
+        return ths_deg, lbl
+    if "B787" in code:
+        units = round(max(2.5, min(8.5, 8.2 - (tow_mac - 12.0) * 0.16)), 1)
+        return units, f"{units:.1f}U"
+    if "C919" in code:
+        units = round(max(1.5, min(7.5, 6.8 - (tow_mac - 12.0) * 0.15)), 1)
+        return units, f"{units:.1f}U"
+    # B737-800 default
+    units = round(max(2.0, min(8.0, 7.2 - (tow_mac - 10.0) * 0.14)), 1)
+    return units, f"{units:.1f}U"
+
+
 def solve_flight_loadsheet(
     *,
     aircraft: Dict[str, Any],
@@ -213,9 +254,9 @@ def solve_flight_loadsheet(
     trip_fuel_kg: float,
 ) -> Dict[str, Any]:
     """
-    Compute TOW, TOC, Mid-Cruise (with optional Trim Tank fuel transfer ONLY for aircraft explicitly
-    equipped with a horizontal stabilizer trim tank, plus landing gear retraction moment),
-    TOD, and LW mass & CG envelope continuously from the canonical manifest.
+    Compute TOW, TOC, Mid-Cruise (with swept-wing nonlinear Fuel Hook H-Curve, optional
+    horizontal stabilizer trim tank ONLY when equipped, and landing gear retraction moment),
+    TOD, and LW mass & CG envelope (certified + operational curtailment) continuously.
     """
     eff = aircraft["effective"]
     lim = aircraft["limits"]
@@ -231,9 +272,11 @@ def solve_flight_loadsheet(
     k_val = float(wb["k_constant"])
     wing_cap = float(st["wing_tank_cap_kg"])
     gear_retract_idx = float(wb.get("gear_retract_index_delta", -0.35))
+    is_widebody = float(lim["mtow_kg"]) > 150000
+    # Swept-wing Fuel Hook (H-Curve) arm shift (m): inboard root tank is forward, outboard tip tank is aft
+    wing_sweep_shift_m = float(wb.get("wing_fuel_hook_shift_m", 1.45 if is_widebody else 0.78))
 
-    # Aircraft-factual Trim Tank gating (v5.0): B787-9, B737-800, A320-214, C919 do NOT have tail trim tanks!
-    # Only activate when airframe config explicitly sets weight_balance.has_trim_tank = true (e.g. A330/A350/A380).
+    # Aircraft-factual Trim Tank gating: B787-9, B737-800, A320-214, C919 do NOT have tail trim tanks!
     has_trim_flag = bool(wb.get("has_trim_tank", False))
     trim_tank_cap_kg = float(st.get("trim_tank_cap_kg", 0.0)) if has_trim_flag else 0.0
     trim_tank_arm_m = float(st.get("trim_tank_arm_m", ref + 24.5))
@@ -244,8 +287,12 @@ def solve_flight_loadsheet(
         main_and_center = max(0.0, fuel_kg - tf)
         wf = min(main_and_center, wing_cap)
         cf = max(0.0, main_and_center - wing_cap)
+        # Nonlinear Swept-Wing Fuel Hook (H-Curve): zero-anchored at u=0 and u=1 (full wing tank centroid),
+        # curving forward during mid-fill inboard loading before shifting aft as outboard tip tanks fill
+        u = wf / max(wing_cap, 1.0)
+        eff_wing_arm = float(st["wing_fuel_arm_m"]) + wing_sweep_shift_m * (u * (u - 1.0))
         return (
-            wf * (float(st["wing_fuel_arm_m"]) - ref)
+            wf * (eff_wing_arm - ref)
             + cf * (float(st["center_fuel_arm_m"]) - ref)
             + tf * (trim_tank_arm_m - ref)
         ) / k_val
@@ -263,7 +310,6 @@ def solve_flight_loadsheet(
         base_mac = _idx_to_mac(base_idx_no_trim, w_cur, wb)
         if base_mac >= target_mac:
             return 0.0
-        # Test candidate transfer masses in 400 kg steps up to trim_tank_cap_kg
         best_tf = 0.0
         for tf in range(400, int(trim_tank_cap_kg) + 1, 400):
             if tf > f_rem * 0.15:
@@ -276,7 +322,7 @@ def solve_flight_loadsheet(
                 break
         return best_tf
 
-    # In-flight CG trajectory sampling: TOC (12%), 25%, MID (50%), 75%, TOD (90%, trim tank transferred forward)
+    # In-flight CG trajectory sampling: TOC (12%), 25%, MID (50%), 75%, TOD (90%)
     inflight_samples: List[Dict[str, Any]] = []
     trim_schedule: List[Dict[str, Any]] = []
     inflight_cg_ok = True
@@ -286,7 +332,7 @@ def solve_flight_loadsheet(
         ("CRZ_25", trip_fuel_kg * 0.25, True),
         ("MID_CRZ", trip_fuel_kg * 0.50, True),
         ("CRZ_75", trip_fuel_kg * 0.75, True),
-        ("TOD", trip_fuel_kg * 0.90, False),  # Forward transfer complete before Top of Descent
+        ("TOD", trip_fuel_kg * 0.90, False),
     ]
     if 0 < center_fuel_init < trip_fuel_kg:
         phase_points.append(("CTR_EMPTY", center_fuel_init, True))
@@ -333,9 +379,20 @@ def solve_flight_loadsheet(
     tow_poly = wb.get("tow_envelope") or poly
     lw_poly = wb.get("lw_envelope") or poly
 
+    # Operational Curtailment inner envelopes (+/-1.0% MAC safety buffer for cabin movement & density variance)
+    curtail_margin = float(wb.get("operational_curtailment_mac", 1.0))
+    zfw_curt_poly = _curtail_cg_envelope(zfw_poly, curtail_margin, curtail_margin)
+    tow_curt_poly = _curtail_cg_envelope(tow_poly, curtail_margin, curtail_margin)
+    lw_curt_poly = _curtail_cg_envelope(lw_poly, curtail_margin, curtail_margin)
+
     zfw_in = point_in_cg_envelope(manifest["zfw_mac"], zfw, zfw_poly)
     tow_in = point_in_cg_envelope(tow_mac, tow, tow_poly)
     lw_in = point_in_cg_envelope(lw_mac, lw, lw_poly)
+    curtailment_ok = (
+        point_in_cg_envelope(manifest["zfw_mac"], zfw, zfw_curt_poly)
+        and point_in_cg_envelope(tow_mac, tow, tow_curt_poly)
+        and point_in_cg_envelope(lw_mac, lw, lw_curt_poly)
+    )
 
     zfw_ok = bool(manifest["zfw_ok"])
     tow_ok = tow <= eff["mtow_kg"]
@@ -349,7 +406,7 @@ def solve_flight_loadsheet(
         [("MZFW", eff["mzfw_kg"] - zfw), ("MTOW", eff["mtow_kg"] - tow), ("MLW", eff["mlw_kg"] - lw)],
         key=lambda x: x[1],
     )[0]
-    stab_trim_units = round(max(2.0, min(8.0, 7.2 - (tow_mac - 10.0) * 0.14)), 1)
+    stab_trim_units, stab_trim_label = _compute_airframe_stab_trim(str(aircraft.get("code", "B737-800")), tow_mac)
 
     res = {
         "manifest_hash": manifest["manifest_hash"],
@@ -384,13 +441,17 @@ def solve_flight_loadsheet(
         "mid_cruise_mac": mid_cruise_mac,
         "mid_cruise_wt_kg": mid_cruise_wt,
         "lw_mac": lw_mac,
+        "fuel_hook_model": "SWEPT_WING_NONLINEAR_H_CURVE",
         "inflight_cg_trajectory": inflight_samples,
         "inflight_cg_ok": inflight_cg_ok,
+        "operational_curtailment_mac": curtail_margin,
+        "operational_curtailment_ok": curtailment_ok,
         "trim_tank_equipped": trim_tank_equipped,
         "trim_tank_max_transfer_kg": round(max_trim_transferred_kg),
         "trim_tank_drag_saving_pct": trim_drag_saving_pct,
         "trim_tank_schedule": trim_schedule,
         "stab_trim_units": stab_trim_units,
+        "stab_trim_label": stab_trim_label,
         "three_envelope_verified": True,
         "zfw_ok": zfw_ok,
         "tow_ok": tow_ok,
@@ -413,25 +474,36 @@ def export_iata_ahm517_loadsheet_ldm(
     flight_no: str = "AFL000",
     dep_icao: str = "XXXX",
     dest_icao: str = "YYYY",
+    cockpit_crew: Optional[int] = None,
+    cabin_crew: Optional[int] = None,
 ) -> str:
     """
-    Export standard IATA AHM 517 Loadsheet summary & AHM 583 Load Distribution Message (LDM).
+    Export standard IATA AHM 517 Loadsheet summary & AHM 583 Load Distribution Message (LDM)
+    with real compartment cargo distribution and seat-scaled crew complement.
     """
     reg = str(aircraft.get("registration", "B-2001")).replace("-", "")
     ac_code = str(aircraft.get("code", "B737-800"))
+    seats = int(aircraft.get("seats", 164))
+    c_cockpit = int(cockpit_crew) if cockpit_crew is not None else (3 if seats >= 250 else 2)
+    c_cabin = int(cabin_crew) if cabin_crew is not None else max(4, (seats + 49) // 50)
     pax_total = int(loadsheet.get("total_pax", 0))
     cargo_total = int(loadsheet.get("cargo_total_kg", 0))
     holds = manifest.get("holds") or []
-    hold_tokens = ".".join(f"{h.get('compartment', '1')}/{int(h.get('weight_kg', 0))}" for h in holds) or f"1/{cargo_total}"
+    hold_tokens = ".".join(
+        f"{h.get('compartment', '1')}/{int(h.get('weight_kg', 0))}"
+        for h in holds
+        if int(h.get("weight_kg", 0)) > 0
+    ) or f"1/{cargo_total}"
+    trim_lbl = loadsheet.get("stab_trim_label") or f"{loadsheet['stab_trim_units']}U"
     lines = [
         "LDM",
-        f"{flight_no}/{dep_icao}.{reg}.{ac_code}.2/4",
+        f"{flight_no}/{dep_icao}.{reg}.{ac_code}.{c_cockpit}/{c_cabin}",
         f"-{dest_icao}.{pax_total}/0/0.T{cargo_total}.{hold_tokens}",
         f"SI DOW {int(loadsheet['oew_kg'])} DOI {aircraft['weight_balance'].get('doi', 45.0)} "
         f"ZFW {int(loadsheet['zfw_kg'])}/{int(loadsheet['mzfw_kg'])} MACZFW {loadsheet['zfw_mac']} "
         f"TOW {int(loadsheet['tow_kg'])}/{int(loadsheet['effective_mtow_kg'])} MACTOW {loadsheet['tow_mac']} "
         f"LW {int(loadsheet['lw_kg'])}/{int(loadsheet['effective_mlw_kg'])} MACLW {loadsheet['lw_mac']} "
-        f"STAB {loadsheet['stab_trim_units']}U",
+        f"STAB {trim_lbl}",
     ]
     return "\n".join(lines)
 

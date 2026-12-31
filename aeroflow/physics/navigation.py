@@ -435,6 +435,87 @@ def build_ats_route(
     app_info = approaches.get(dest_icao)
     ref_dt = reference_utc or datetime.now(timezone.utc)
 
+    # 1. Great-Circle Corridor Spatial Pruning for large (>120 waypoint) 4D A* graphs
+    corridor_pruned_count = 0
+    if len(waypoints) > 120:
+        pruned_wps = prune_waypoints_to_corridor(
+            waypoints,
+            float(dep["lat"]),
+            float(dep["lon"]),
+            float(dest["lat"]),
+            float(dest["lon"]),
+            corridor_half_width_nm=400.0,
+        )
+        if dep_icao in waypoints:
+            pruned_wps[dep_icao] = waypoints[dep_icao]
+        if dest_icao in waypoints:
+            pruned_wps[dest_icao] = waypoints[dest_icao]
+        corridor_pruned_count = max(0, len(waypoints) - len(pruned_wps))
+        search_waypoints = pruned_wps
+    else:
+        search_waypoints = waypoints
+
+    # 2. Preferential CAAC ATMB / Company Route lookup (validated against 4D hazards & RAD!)
+    coroute = match_company_route(dep_icao, dest_icao)
+    coroute_meta: Optional[Dict[str, Any]] = None
+    coroute_path: Optional[List[Tuple[str, str, int, Dict[str, Any]]]] = None
+    if coroute:
+        cr_wps = list(coroute.get("waypoints") or [])
+        cr_awys = list(coroute.get("airways") or ["DCT"])
+        if len(cr_wps) >= 2 and all(w in waypoints for w in cr_wps):
+            # Build segment metadata along the published company route and verify 4D hazards & RAD
+            cr_blocked = False
+            cr_segs: List[Tuple[str, str, int, Dict[str, Any]]] = []
+            elapsed_m = 0.0
+            for idx_w in range(len(cr_wps) - 1):
+                u, v = cr_wps[idx_w], cr_wps[idx_w + 1]
+                wu, wv = waypoints[u], waypoints[v]
+                d_nm = haversine_nm(wu["lat"], wu["lon"], wv["lat"], wv["lon"])
+                fir = wv.get("fir") or wu.get("fir") or "DEFAULT"
+                awy_name = cr_awys[min(idx_w, len(cr_awys) - 1)]
+                # Check if published airway edge exists to inherit exact PBN/RAD/CDR metadata
+                matched_edge = next(
+                    (e for e in airways if (e["from"] == u and e["to"] == v) or (not e.get("one_way") and e["from"] == v and e["to"] == u)),
+                    None,
+                )
+                seg_meta = dict(matched_edge or {"airway": awy_name, "pbn": "RNAV1", "path_terminator": "TF"})
+                seg_meta["dist_nm"] = d_nm
+                seg_meta["fir"] = seg_meta.get("fir") or fir
+                seg_meta["fee_usd"] = estimate_segment_overflight_fee_usd(seg_meta["fir"], d_nm, mtow_kg)
+                seg_meta["atfm_delay_min"] = 0
+                eta_mid = ref_dt + timedelta(minutes=elapsed_m + (d_nm / max(260.0, cruise_tas_kt)) * 30.0)
+                if not is_cdr_active(seg_meta.get("cdr"), eta_mid):
+                    cr_blocked = True
+                    break
+                rad_ok, _ = _check_rad_rule(seg_meta, u, v, cruise_fl, eta_mid, dep_icao, dest_icao, rad_rules)
+                if not rad_ok:
+                    cr_blocked = True
+                    break
+                rh, sh = _segment_hits_4d_hazard(
+                    wu["lat"], wu["lon"], wv["lat"], wv["lon"],
+                    cruise_fl, eta_mid, restricted_zones, sigmets,
+                )
+                if (rh or sh) and auto_avoid_hazards:
+                    cr_blocked = True
+                    break
+                seg_meta["hazard_hit"] = bool(rh or sh)
+                seg_meta["assigned_fl"] = cruise_fl
+                cr_segs.append((u, v, cruise_fl, seg_meta))
+                elapsed_m += (d_nm / max(260.0, cruise_tas_kt)) * 60.0
+            if not cr_blocked and cr_segs:
+                coroute_path = cr_segs
+                coroute_meta = {
+                    "coroute_id": coroute["coroute_id"],
+                    "authority": coroute["authority"],
+                    "status": "APPLIED",
+                }
+            else:
+                coroute_meta = {
+                    "coroute_id": coroute["coroute_id"],
+                    "authority": coroute["authority"],
+                    "status": "BYPASSED_FOR_4D_AVOIDANCE",
+                }
+
     # Allow 4D vertical avoidance levels (+/- 20 FL within aircraft ceiling) when hazards exist
     cand_fls = [cruise_fl]
     if auto_avoid_hazards and (sigmets or restricted_zones):
@@ -444,7 +525,7 @@ def build_ats_route(
                 cand_fls.append(fl_c)
 
     path, diag = _astar_4d_label_setting(
-        dep_icao, dest_icao, waypoints, airways,
+        dep_icao, dest_icao, search_waypoints, airways,
         cruise_fl=cruise_fl, cruise_tas_kt=cruise_tas_kt, cost_index=cost_index,
         mtow_kg=mtow_kg, reference_utc=ref_dt, wind_by_ident=wind_by_ident,
         wind_vec_by_ident=wind_vec_by_ident,
@@ -452,6 +533,14 @@ def build_ats_route(
         restricted_zones=restricted_zones, active_sigmets=sigmets,
         auto_avoid_hazards=auto_avoid_hazards, candidate_fls=cand_fls,
     )
+    # If 4D A* found no airway graph path (e.g. partial navdata), fall back to verified company route
+    if path is None and coroute_path is not None:
+        path = coroute_path
+    elif path is not None and coroute_meta and coroute_meta["status"] == "APPLIED":
+        # Check whether 4D A* chose the same preferential corridor or found a lower-cost 4D MCT track
+        astar_idents = [dep_icao] + [v for _, v, _, _ in path]
+        if astar_idents != list(coroute.get("waypoints") or []):
+            coroute_meta["status"] = "EVALUATED_MCT_OPTIMIZED"
 
     # Compute ARINC 424 PF Approach & Missed Approach geometry when catalogued
     approach_geom: Optional[Dict[str, Any]] = None
@@ -545,6 +634,8 @@ def build_ats_route(
             "routing_algorithm": "4D_TIME_DEPENDENT_ASTAR",
             "routing_mode": "ATS_4D_MCT_REROUTED" if avoidance_applied else "ATS_AIRWAY_GRAPH",
             "airway_string": " ".join(airway_chain) or "DCT",
+            "company_route": coroute_meta,
+            "corridor_pruned_count": corridor_pruned_count,
             "sid": sid_info,
             "star": star_info,
             "approach": approach_geom,
@@ -589,6 +680,8 @@ def build_ats_route(
         "routing_algorithm": "GREAT_CIRCLE_FALLBACK",
         "routing_mode": "GREAT_CIRCLE_FALLBACK",
         "airway_string": "DCT",
+        "company_route": coroute_meta,
+        "corridor_pruned_count": corridor_pruned_count,
         "sid": sid_info,
         "star": star_info,
         "approach": approach_geom,
@@ -693,8 +786,12 @@ def compute_etp_and_driftdown(
     etops_rule_min: int = 0,
     adequate_airports: Optional[Dict[str, Dict[str, Any]]] = None,
     icing_expected: bool = False,
+    est_tow_kg: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Compute wind-adjusted ETP, CCAR-121.191 dynamic OEI drift-down, 3-Scenario ETOPS CFS & high-altitude O2 escape."""
+    """
+    Compute wind-adjusted ETP, still-air ETOPS threshold circle compliance (CCAR-121.161 / ICAO Annex 6),
+    CCAR-121.191 dynamic OEI drift-down, actual-mass 3-Scenario ETOPS CFS & high-altitude O2 escape.
+    """
     lim = aircraft["limits"]
     perf = aircraft["performance"]
     oei_tas = float(lim.get("oei_tas_kt", 340.0))
@@ -737,6 +834,9 @@ def compute_etp_and_driftdown(
                 etp_pair = worst_pair
 
     etp_frac = max(0.0, min(1.0, etp_dist_from_dep_nm / max(total_dist_nm, 1.0)))
+    # CCAR-121.161 / ICAO Annex 6: ETOPS rule-time circle uses STILL-AIR OEI cruise speed,
+    # whereas wind-adjusted ETP time is used for fuel/time endurance planning.
+    etops_still_air_divert_min = round((etp_divert_dist_nm / max(210.0, oei_tas)) * 60.0)
     etp_divert_min = round((etp_divert_dist_nm / gs_back) * 60.0)
 
     etp_lat, etp_lon = fixes[0]["lat"], fixes[0]["lon"]
@@ -763,7 +863,7 @@ def compute_etp_and_driftdown(
     required_clearance_ft = max_mora_ft + 2000
     driftdown_terrain_ok = oei_driftdown_ceil_ft >= required_clearance_ft
 
-    # Leg-by-leg ETOPS 3-scenario CFS integration (v6.0: no fixed 1.14/1.26/1.34 multipliers!)
+    # Leg-by-leg ETOPS 3-scenario CFS integration using actual coupled ETP mass
     base_burn = float(perf["cruise_fuel_burn_kg_hr"])
     ref_mass = float(perf.get("ref_cruise_mass_kg", float(lim["mtow_kg"]) * 0.80))
     burn_sens = float(perf.get("burn_sensitivity_per_1000kg", 0.015))
@@ -796,7 +896,12 @@ def compute_etp_and_driftdown(
         # Add 5% ETOPS wind/temperature forecasting conservatism + 15-min hold + missed approach
         return round(total_burn * 1.05 + hold_15m_kg + missed_app_kg)
 
-    est_etp_mass_kg = float(lim["mtow_kg"]) * 0.82
+    # Compute actual mass at ETP (coupled TOW minus burn from DEP -> ETP) instead of static 0.82*MTOW
+    if est_tow_kg is not None and est_tow_kg > 0:
+        burn_to_etp_kg = base_burn * (etp_dist_from_dep_nm / max(320.0, 450.0 + avg_wind_comp_kt))
+        est_etp_mass_kg = max(float(aircraft["effective"]["oew_kg"]), float(est_tow_kg) - burn_to_etp_kg)
+    else:
+        est_etp_mass_kg = float(lim["mtow_kg"]) * 0.82
     oei_fl = max(100, round(oei_driftdown_ceil_ft / 100.0))
     # (A) OEI Driftdown to OEI ceiling: single-engine windmilling drag (+7.5%) + moderate altitude penalty
     cfs_a_kg = _integrate_etops_diversion_kg(
@@ -841,10 +946,10 @@ def compute_etp_and_driftdown(
     est_oxygen_exposure_min = round(max(float(dem_o2["time_above_10000ft_min"]), float(mora_exp_min)), 1)
     oxygen_escape_ok = est_oxygen_exposure_min <= pax_o2_endurance_min
 
-    etops_required = etops_rule_min > 0 or (total_dist_nm > 1500 and etp_divert_min > 60)
+    etops_required = etops_rule_min > 0 or (total_dist_nm > 1500 and etops_still_air_divert_min > 60)
     etops_within_rule = True
     if etops_rule_min > 0:
-        etops_within_rule = etp_divert_min <= etops_rule_min
+        etops_within_rule = etops_still_air_divert_min <= etops_rule_min
 
     return {
         "etp_pair": etp_pair,
@@ -857,6 +962,8 @@ def compute_etp_and_driftdown(
         "oei_gs_back_kt": round(gs_back),
         "oei_gs_fwd_kt": round(gs_fwd),
         "etp_divert_min": etp_divert_min,
+        "etops_still_air_divert_min": etops_still_air_divert_min,
+        "etp_mass_kg": round(est_etp_mass_kg),
         "oei_driftdown_ceiling_ft": oei_driftdown_ceil_ft,
         "max_enroute_mora_ft": max_mora_ft,
         "required_clearance_ft": required_clearance_ft,
@@ -884,28 +991,28 @@ COMPANY_ROUTES: Dict[Tuple[str, str], Dict[str, Any]] = {
         "coroute_id": "ZBAAZSSS01",
         "authority": "CAAC_ATMB_PREFERENTIAL",
         "airways": ["W40", "A461", "B208"],
-        "waypoints": ["ZBAA", "RENOB", "BOBAK", "YQG", "DPX", "PK", "PUD", "ZSSS"],
+        "waypoints": ["ZBAA", "LADIX", "VMB", "OBLIK", "DALIM", "PANKI", "PIX", "XUTGU", "ZSSS"],
         "preferred_fl": 351,
     },
     ("ZBAA", "ZGGG"): {
         "coroute_id": "ZBAAZGGG01",
         "authority": "CAAC_ATMB_PREFERENTIAL",
-        "airways": ["A461", "G471"],
-        "waypoints": ["ZBAA", "RENOB", "VMB", "WHA", "LKO", "IGONO", "ZGGG"],
+        "airways": ["A461", "W45"],
+        "waypoints": ["ZBAA", "BOTPU", "SHX", "ZHO", "WHA", "LKO", "YIN", "ATAGA", "ZGGG"],
         "preferred_fl": 351,
     },
     ("ZUUU", "ZULS"): {
         "coroute_id": "ZUUUZULS01",
         "authority": "CAAC_ATMB_HIGH_PLATEAU",
-        "airways": ["B213", "W49"],
-        "waypoints": ["ZUUU", "QNX", "KAG", "BAV", "ZULS"],
+        "airways": ["B213"],
+        "waypoints": ["ZUUU", "KGD", "LINZ", "ZULS"],
         "preferred_fl": 341,
     },
     ("ZBAA", "KLAX"): {
         "coroute_id": "ZBAAKLAX01",
         "authority": "PACOTS_NOPAC_PREFERENTIAL",
-        "airways": ["A326", "R220", "NOPAC"],
-        "waypoints": ["ZBAA", "TMR", "DONVO", "KADBO", "NOPAC1", "NOPAC2", "NOPAC3", "KLAX"],
+        "airways": ["A326", "A593", "R220", "NOPAC", "J501", "Q1"],
+        "waypoints": ["ZBAA", "DANGI", "KAGIS", "COMET", "NOPAC1", "NOPAC2", "PANC", "SEA", "SFO", "KLAX"],
         "preferred_fl": 350,
     },
 }

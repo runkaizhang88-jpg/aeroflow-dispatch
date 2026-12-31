@@ -71,11 +71,14 @@ def compute_runway_wind_components(
     """Decompose surface wind into runway headwind/tailwind and crosswind components."""
     if wind_dir_deg is None or wind_speed_kt <= 0:
         peak_vrb = float(max(wind_speed_kt, gust_kt or 0)) if (wind_variable and wind_speed_kt > 0) else 0.0
+        # ICAO conservative accountability for VRB wind: grant ZERO headwind credit and assume full speed
+        # may act as worst-case tailwind or crosswind during takeoff/landing roll.
+        vrb_spd = float(wind_speed_kt) if (wind_variable and wind_speed_kt > 0) else 0.0
         return {
             "headwind_kt": 0.0,
-            "tailwind_kt": 0.0,
-            "crosswind_kt": 0.0,
-            "peak_crosswind_kt": 0.0,
+            "tailwind_kt": round(vrb_spd, 1),
+            "crosswind_kt": round(vrb_spd, 1),
+            "peak_crosswind_kt": round(peak_vrb, 1),
             "wind_variable": bool(wind_variable),
             "variable_uncertainty_kt": round(peak_vrb, 1),
         }
@@ -166,8 +169,11 @@ def parse_metar(
     """
     ref = (reference_utc or utc_now()).astimezone(timezone.utc)
     text = " ".join((raw_text or "").strip().upper().split())
-    # Strip RMK / TEMPO / BECMG tail before scanning core METAR observation groups
-    main_text = re.split(r"\bRMK\b", text, maxsplit=1)[0].strip() if text else ""
+    # Strip RMK AND TREND (TEMPO/BECMG/NOSIG) tail before scanning core METAR observation groups
+    no_rmk = re.split(r"\bRMK\b", text, maxsplit=1)[0].strip() if text else ""
+    trend_split = re.split(r"\b(TEMPO|BECMG|NOSIG)\b", no_rmk, maxsplit=1) if no_rmk else [""]
+    main_text = trend_split[0].strip()
+    trend_raw = "".join(trend_split[1:]).strip() if len(trend_split) > 1 else None
     tokens = main_text.split(" ") if main_text else []
     errors: List[str] = []
 
@@ -400,5 +406,6 @@ def parse_metar(
         "is_wet_runway": is_wet,
         "has_thunderstorm": has_ts,
         "has_icing_risk": has_icing,
+        "trend_raw": trend_raw,
         "provenance": provenance,
     }

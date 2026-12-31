@@ -37,7 +37,109 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Install dependencies
         run: pip install -r requirements.txt
-      - name: Run full v4.1 SSE, Watch/Divert, BADA4/eTOD, 4D A*, WAFS/AIXM, X.509/OCC & benchmark suite
+      - name: Run full v8.0 backend, security, wiring, physics & V&V benchmark suite
         env:
           AEROFLOW_ALLOW_LIVE_FETCH: "false"
         run: python -m unittest discover -s tests -v
+
+  postgres-rls-integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: aeroflow_ci
+          POSTGRES_USER: pgadmin
+          POSTGRES_PASSWORD: pgadmin_ci_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install runtime & PostgreSQL psycopg3 drivers
+        run: pip install -r requirements.txt "psycopg[binary]>=3.1.0,<4.0.0" "psycopg-pool>=3.2.0,<4.0.0"
+      - name: Bootstrap non-superuser NOBYPASSRLS application role (aeroflow_app)
+        run: |
+          python - <<'PY'
+          import psycopg
+          with psycopg.connect("postgresql://pgadmin:pgadmin_ci_password@127.0.0.1:5432/aeroflow_ci", autocommit=True) as conn:
+              conn.execute("CREATE ROLE aeroflow_app LOGIN PASSWORD 'aeroflow_app_ci_pw' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE")
+              conn.execute("ALTER DATABASE aeroflow_ci OWNER TO aeroflow_app")
+              conn.execute("GRANT ALL ON SCHEMA public TO aeroflow_app")
+              conn.execute("ALTER SCHEMA public OWNER TO aeroflow_app")
+          print("Bootstrapped non-superuser NOBYPASSRLS role aeroflow_app")
+          PY
+      - name: Execute PostgreSQL 16 Migrations 001-007, FORCE RLS isolation & upsert integration suite
+        env:
+          AEROFLOW_DATABASE_URL: "postgresql://aeroflow_app:aeroflow_app_ci_pw@127.0.0.1:5432/aeroflow_ci"
+          AEROFLOW_ALLOW_LIVE_FETCH: "false"
+        run: |
+          python - <<'PY'
+          import os, tempfile
+          from pathlib import Path
+          from aeroflow.storage.db import DispatchStore
+
+          dsn = os.environ["AEROFLOW_DATABASE_URL"]
+          with tempfile.TemporaryDirectory() as td:
+              store = DispatchStore(Path(td) / "unused.db", pki_dir=Path(td) / "pki", database_url=dsn)
+              rls_status = store.backend.verify_pg_rls_role()
+              assert rls_status["enforced"] is True, f"RLS must be enforced for app role: {rls_status}"
+              assert "007_v8_child_rls_lmc_worm_airac_cms" in store.schema_versions()
+
+              # Save release + dual-sign + WORM + LMC + EFB + AFTN + OpsSpecs + CMS under TENANT_A
+              ofp = {"flight_no": "CCA101", "aircraft_code": "B737-800", "registration": "B-5421", "dep_icao": "ZBAA", "dest_icao": "ZSSS", "zfw_kg": 58000, "tow_kg": 66000, "lw_kg": 62000, "underload_kg": 4000, "block_fuel_kg": 8200, "eet_min": 100}
+              wf = {"name": "pg-test", "nodes": [], "edges": []}
+              rel_a = store.save_release(
+                  flight_no="CCA101", dep_icao="ZBAA", dest_icao="ZSSS", audit_hash="hash_pg_a",
+                  decision="GO", reference_utc="2026-12-24T17:30:00Z", created_by="disp_a",
+                  actor_role="DISPATCHER", workflow=wf, ofp_release=ofp, provenance_ledger=[],
+                  airline_id="TENANT_A",
+              )
+              store.sign_release(
+                  release_id=rel_a["release_id"], role="DISPATCHER", signer_id="disp_a",
+                  signer_name="Disp A", license_no="FD-A", expected_audit_hash="hash_pg_a", airline_id="TENANT_A",
+              )
+              store.sign_release(
+                  release_id=rel_a["release_id"], role="CAPTAIN", signer_id="pic_a",
+                  signer_name="Capt A", license_no="ATPL-A", expected_audit_hash="hash_pg_a", airline_id="TENANT_A",
+              )
+              # In-envelope LMC on signed release appends to lmc_amendments without mutating releases.ofp_json
+              lmc = store.apply_dcs_lmc(release_id=rel_a["release_id"], actor_id="dcs_a", pax_delta=2, lmc_threshold_kg=500.0, airline_id="TENANT_A")
+              assert lmc["amendment_triggered"] is False
+              # ANSI ON CONFLICT upserts (EFB, OpsSpecs, CMS, AIRAC, dataset_snapshots)
+              efb = store.save_efb_package(airline_id="TENANT_A", release_id=rel_a["release_id"], flight_no="CCA101", audit_hash="hash_pg_a", decision="GO", block_fuel_kg=8200.0, payload={"ok": True}, dispatched_by="disp_a")
+              efb2 = store.save_efb_package(airline_id="TENANT_A", release_id=rel_a["release_id"], flight_no="CCA101", audit_hash="hash_pg_a", decision="GO", block_fuel_kg=8200.0, payload={"ok": True, "v": 2}, dispatched_by="disp_a")
+              assert efb["package_id"] and efb2["package_id"]
+              store.upsert_opsspecs_rule(airline_id="TENANT_A", level="AIRLINE", rule_key="DEFAULT", rules={"contingency_pct": 0.05}, actor_id="chief_a")
+              store.upsert_cms_crew_roster(airline_id="TENANT_A", flight_no="CCA101", roster={"crew": [{"crew_id": "P1", "role": "PIC", "duty_hours_7d": 20.0}]}, actor_id="cms_a")
+              store.save_dataset_snapshot("airports", "v1", "sha_snap", {"count": 1}, {"ZBAA": {}})
+
+              # Cross-tenant RLS isolation proof under TENANT_B (enforced at PostgreSQL engine level!)
+              assert store.get_release(rel_a["release_id"], airline_id="TENANT_B") is None
+              assert store.list_releases(airline_id="TENANT_B") == []
+              assert store.list_fleet_timeline(airline_id="TENANT_B") == []
+              assert store.get_cms_crew_roster(airline_id="TENANT_B", flight_no="CCA101") is None
+              assert store.verify_tenant_worm_ledger("TENANT_A")["length"] == 1
+              assert store.verify_tenant_worm_ledger("TENANT_B")["length"] == 0
+              # Direct raw SQL check proving child tables (`signoffs`, `lmc_amendments`, `worm_chain_ledger`) are RLS-blocked!
+              conn_b = store._connect_tenant("TENANT_B")
+              try:
+                  with conn_b:
+                      assert conn_b.execute("SELECT COUNT(*) FROM signoffs").fetchone()[0] == 0
+                      assert conn_b.execute("SELECT COUNT(*) FROM lmc_amendments").fetchone()[0] == 0
+                      assert conn_b.execute("SELECT COUNT(*) FROM worm_chain_ledger").fetchone()[0] == 0
+              finally:
+                  conn_b.close()
+              # Shared dataset_snapshots remains readable without tenant RLS lockout
+              snap = store.get_dataset_snapshot("airports")
+              assert snap is not None and snap["dataset_version"] == "v1"
+              print("PostgreSQL 16 FORCE RLS + Migrations 001-007 + ANSI upserts VERIFIED!")
+          PY
+

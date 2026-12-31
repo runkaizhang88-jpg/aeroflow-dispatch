@@ -362,7 +362,7 @@ class TestV5IndustrialHardening(unittest.TestCase):
             self.assertEqual(st_s2, 200)
             self.assertEqual(body_s2["release"]["status"], "JOINT_RELEASED")
 
-            # 5) In-tolerance DCS LMC persists back to releases.ofp_json
+            # 5) In-tolerance DCS LMC on JOINT_RELEASED appends immutable lmc_amendments (never mutates signed ofp_json!)
             st_lmc, body_lmc = _req(
                 "POST",
                 "/api/occ/dcs/lmc",
@@ -371,8 +371,11 @@ class TestV5IndustrialHardening(unittest.TestCase):
             )
             self.assertEqual(st_lmc, 200)
             self.assertTrue(body_lmc["within_lmc_tolerance"])
+            self.assertTrue(body_lmc.get("pic_reack_required"))
             _, reloaded = _req("GET", f"/api/releases/{rid}", headers={"X-API-Key": "dsp-key-123456789012"})
-            self.assertEqual(reloaded["release"]["ofp_release"]["lmc_applied"]["pax_delta"], 2)
+            self.assertNotIn("lmc_applied", reloaded["release"]["ofp_release"])
+            self.assertGreaterEqual(len(reloaded["release"].get("lmc_amendments", [])), 1)
+            self.assertEqual(reloaded["release"]["lmc_amendments"][-1]["pax_delta"], 2)
 
             # 6) M&E OPEN work order auto-injects into AircraftConfigNode
             st_wo, _ = _req(

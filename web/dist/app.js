@@ -389,6 +389,15 @@
       body: JSON.stringify(payload)
     });
   }
+  async function fetchFleetTimelineApi(limit = 80) {
+    return apiRequest(`/api/occ/fleet/timeline?limit=${encodeURIComponent(String(limit))}`);
+  }
+  async function computeBlastRadiusApi(payload) {
+    return apiRequest("/api/occ/blast-radius", {
+      method: "POST",
+      body: JSON.stringify(payload)
+    });
+  }
 
   // src/context_menu.ts
   var activeMenu = null;
@@ -1555,6 +1564,8 @@
   // src/occ_desk.ts
   var _callbacks2 = null;
   var _batchSummary = {};
+  var _lastBlastResult = null;
+  var _lastBlastQuery = { airport_icao: "ZBAA", runway_ident: "", aircraft_reg: "" };
   function initOccDeskCallbacks(cbs) {
     _callbacks2 = cbs;
   }
@@ -1572,30 +1583,92 @@
     }
     return { total: releases.length, go, caution, nogo, jointReleased };
   }
+  function mapTimelineToGanttFlights(timelineFlights) {
+    return timelineFlights.map((f) => {
+      const startHr = Number.isFinite(f.std_utc_hr) ? f.std_utc_hr : 0;
+      const durHr = Number.isFinite(f.duration_hr) && f.duration_hr > 0 ? f.duration_hr : 1.5;
+      const tail = f.aircraft_reg ? ` \xB7 ${f.aircraft_reg}` : "";
+      const statusBit = f.efb_status && f.efb_status !== "PENDING" ? f.efb_status : f.lifecycle_state;
+      return {
+        id: f.release_id,
+        flightNo: `${f.flight_no} v${f.version}`,
+        route: `${f.dep_icao}-${f.dest_icao}${tail}`,
+        decision: f.decision,
+        startHourUtc: startHr,
+        durationHr: durHr,
+        metaTag: `${f.decision} \xB7 ${statusBit}`
+      };
+    });
+  }
   function renderOccFleetGanttSvg(flights) {
     const w = 820;
-    const rowH = 24;
-    const topPad = 22;
-    const leftPad = 152;
+    const rowH = 26;
+    const topPad = 24;
+    const leftPad = 196;
     const rightPad = 16;
     const plotW = w - leftPad - rightPad;
-    const h = Math.max(82, topPad + flights.length * rowH + 10);
+    if (!flights.length) {
+      return `<div style="background:#0a1320;border:1px solid var(--line-1);border-radius:6px;padding:16px 14px;font-size:12px;color:#94a3b8;text-align:center">\u6570\u636E\u5E93\u5C1A\u65E0\u5F52\u6863\u653E\u884C\u5355 \u2014 \u6267\u884C\u5DE5\u4F5C\u6D41\u5E76\u70B9\u51FB\u300C\u5F52\u6863\u653E\u884C\u5355\u300D\u540E\uFF0C\u6B64\u5904\u5C06\u6309\u771F\u5B9E STD/EET\u3001EFB \u4E0E AFTN CTOT \u5B9E\u65F6\u6E32\u67D3 24H UTC \u673A\u961F\u8FD0\u884C\u7518\u7279\u56FE\uFF08\u4E0D\u518D\u4F7F\u7528\u865A\u6784\u5360\u4F4D\u822A\u73ED\uFF09\u3002</div>`;
+    }
+    const h = Math.max(88, topPad + flights.length * rowH + 10);
     const ticks = [];
     for (let hr = 0; hr <= 24; hr += 3) {
       const x = leftPad + hr / 24 * plotW;
       ticks.push(
-        `<line x1="${x.toFixed(1)}" y1="${topPad - 4}" x2="${x.toFixed(1)}" y2="${h - 6}" stroke="#233246" stroke-width="1"/><text x="${x.toFixed(1)}" y="13" text-anchor="middle" fill="#7c93ad" font-size="9.5" font-family="monospace">${String(hr).padStart(2, "0")}Z</text>`
+        `<line x1="${x.toFixed(1)}" y1="${topPad - 4}" x2="${x.toFixed(1)}" y2="${h - 6}" stroke="#233246" stroke-width="1"/><text x="${x.toFixed(1)}" y="14" text-anchor="middle" fill="#7c93ad" font-size="9.5" font-family="monospace">${String(hr).padStart(2, "0")}Z</text>`
       );
     }
     const rows = flights.map((fl, idx) => {
       const y = topPad + idx * rowH;
-      const x1 = leftPad + Math.max(0, Math.min(23.5, fl.startHourUtc)) / 24 * plotW;
-      const bw = Math.max(30, Math.min(24 - fl.startHourUtc, Math.max(1, fl.durationHr)) / 24 * plotW);
+      const clampedStart = Math.max(0, Math.min(23.5, fl.startHourUtc));
+      const x1 = leftPad + clampedStart / 24 * plotW;
+      const bw = Math.max(46, Math.min(24 - clampedStart, Math.max(0.8, fl.durationHr)) / 24 * plotW);
       const dec = (fl.decision || "STANDBY").toUpperCase();
       const fill = dec === "GO" ? "#10b981" : dec === "CAUTION" ? "#f59e0b" : dec === "NO-GO" ? "#ef4444" : "#38bdf8";
-      return `<text x="8" y="${y + 15}" fill="#dbe7f3" font-size="10" font-family="monospace">${esc(fl.flightNo)} ${esc(fl.route)}</text><rect x="${x1.toFixed(1)}" y="${y + 3}" width="${bw.toFixed(1)}" height="16" rx="4" fill="${fill}" fill-opacity="0.88"/><text x="${(x1 + 5).toFixed(1)}" y="${y + 14.5}" fill="#06111c" font-size="9" font-weight="700" font-family="monospace">${esc(dec)}</text>`;
+      const statusSuffix = fl.metaTag && fl.metaTag.includes("\xB7") ? fl.metaTag.split("\xB7").slice(1).join("\xB7").trim() : "";
+      const suffixEl = statusSuffix ? `<text x="${Math.min(w - rightPad - 4, x1 + bw + 6).toFixed(1)}" y="${y + 15.5}" fill="#94a3b8" font-size="8.8" font-family="monospace">${esc(statusSuffix.slice(0, 16))}</text>` : "";
+      return `<text x="8" y="${y + 16}" fill="#dbe7f3" font-size="10" font-family="monospace">${esc(fl.flightNo)} ${esc(fl.route)}</text><rect x="${x1.toFixed(1)}" y="${y + 4}" width="${bw.toFixed(1)}" height="17" rx="4" fill="${fill}" fill-opacity="0.88"/><text x="${(x1 + 5).toFixed(1)}" y="${y + 15.5}" fill="#06111c" font-size="8.8" font-weight="700" font-family="monospace">${esc(dec)}</text>` + suffixEl;
     }).join("");
     return `<svg class="occ-gantt-svg" viewBox="0 0 ${w} ${h}" width="100%" style="background:#0a1320;border:1px solid var(--line-1);border-radius:6px;display:block">${ticks.join("")}${rows}</svg>`;
+  }
+  function renderBlastRadiusPanel() {
+    const res = _lastBlastResult;
+    const resultHtml = !res ? `<div style="font-size:11.5px;color:var(--ink-3);margin-top:8px">\u8F93\u5165\u53D7 NOTAM \u5F71\u54CD\u7684\u673A\u573A/\u8DD1\u9053\uFF08\u5982 <code>ZBAA</code> / <code>36R</code>\uFF09\u6216\u65B0\u5F00 MEL \u6545\u969C\u673A\u53F7\uFF08\u5982 <code>B-5421</code>\uFF09\uFF0C\u5B9E\u65F6\u68C0\u7D22\u6570\u636E\u5E93\u5185\u53D7\u5F71\u54CD\u7684\u6D3B\u8DC3\u653E\u884C\u5355\u3002</div>` : res.impacted_count === 0 ? `<div style="font-size:11.5px;color:#a7f3d0;margin-top:8px">\u2713 \u7206\u70B8\u534A\u5F84\u8BC4\u4F30\u5B8C\u6210\uFF08\u5171\u626B\u63CF ${res.total_active_flights} \u73ED\u6D3B\u8DC3\u5F52\u6863\uFF09\uFF1A<strong>0 \u73ED\u53D7\u5F71\u54CD</strong>\u3002</div>` : `
+      <div style="margin-top:8px">
+        <div style="font-size:11.5px;color:#fecaca;margin-bottom:6px"><strong>\u26A0 \u547D\u4E2D ${res.impacted_count} / ${res.total_active_flights} \u73ED\u6D3B\u8DC3\u5F52\u6863\u9700\u91CD\u7B97\u653E\u884C\uFF1A</strong></div>
+        <div class="ofp-table-wrap">
+          <table class="ofp-table">
+            <thead><tr><th>\u822A\u73ED</th><th>\u822A\u6BB5</th><th>\u673A\u53F7</th><th>\u5F71\u54CD\u539F\u56E0</th><th>\u64CD\u4F5C</th></tr></thead>
+            <tbody>
+              ${res.impacted_flights.map(
+      (f) => `
+                  <tr>
+                    <td><strong>${esc(f.flight_no)}</strong> <span class="mono-chip">v${f.version}</span></td>
+                    <td>${esc(f.dep_icao)} \u2192 ${esc(f.dest_icao)}</td>
+                    <td>${esc(f.aircraft_reg || "-")}</td>
+                    <td style="font-size:11px;color:#fde68a">${esc((f.impact_reasons || []).join("; "))}</td>
+                    <td><button type="button" class="btn btn-secondary btn-occ-signoff" data-rid="${esc(f.release_id)}" style="height:22px;padding:0 8px;font-size:11px">\u5904\u7F6E / \u53CC\u7B7E</button></td>
+                  </tr>`
+    ).join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+    return `
+    <div class="ofp-section" style="margin-bottom:14px">
+      <div class="ofp-section-head">
+        <h4>\u673A\u961F\u7206\u70B8\u534A\u5F84\u5F71\u54CD\u8BC4\u4F30 (Fleet Blast Radius Analyzer \xB7 DB Live Query)</h4>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <input id="blast-apt" class="field-input" style="max-width:120px" placeholder="\u673A\u573A ICAO (ZBAA)" value="${esc(_lastBlastQuery.airport_icao)}" />
+        <input id="blast-rwy" class="field-input" style="max-width:110px" placeholder="\u8DD1\u9053 (\u5982 36R)" value="${esc(_lastBlastQuery.runway_ident)}" />
+        <input id="blast-reg" class="field-input" style="max-width:120px" placeholder="\u673A\u53F7 (\u5982 B-5421)" value="${esc(_lastBlastQuery.aircraft_reg)}" />
+        <button type="button" id="btn-run-blast" class="btn btn-primary" style="height:28px;padding:0 12px;font-size:11.5px">\u8BC4\u4F30\u5F71\u54CD\u822A\u73ED</button>
+      </div>
+      <div id="blast-radius-result">${resultHtml}</div>
+    </div>
+  `;
   }
   async function openOccDeskModal() {
     const dom = getDom();
@@ -1606,21 +1679,15 @@
     const dom = getDom();
     dom.occDeskBody.innerHTML = `<div class="empty-state">\u52A0\u8F7D OCC \u591A\u822A\u73ED\u5E2D\u4F4D\u961F\u5217...</div>`;
     try {
-      const { releases } = await listReleasesApi(50);
+      const [{ releases }, timelineResp] = await Promise.all([
+        listReleasesApi(50),
+        fetchFleetTimelineApi(80).catch(() => ({ ok: false, airline_id: "DEFAULT", flights: [] }))
+      ]);
       const counts = buildOccDeskSummaryCounts(releases);
-      const ganttFlights = state.workflows.map((wf, i) => {
-        const b = _batchSummary[wf.id];
-        return {
-          id: wf.id,
-          flightNo: `AFL${101 + i}`,
-          route: wf.id.slice(0, 14),
-          decision: b ? b.decision : "STANDBY",
-          startHourUtc: (2 + i * 3) % 18,
-          durationHr: wf.id.includes("longhaul") ? 11.5 : 2.5
-        };
-      });
+      const timelineFlights = timelineResp.flights || [];
+      const ganttFlights = mapTimelineToGanttFlights(timelineFlights);
       const alertFlights = ganttFlights.filter((f) => f.decision === "NO-GO" || f.decision === "CAUTION");
-      const alertBanner = alertFlights.length > 0 ? `<div style="background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.45);border-radius:6px;padding:8px 12px;margin-bottom:12px;font-size:12px;color:#fecaca"><strong>\u26A0 \u5F02\u5E38\u9A71\u52A8\u544A\u8B66\u961F\u5217 (${alertFlights.length})\uFF1A</strong> ${alertFlights.map((a) => `${esc(a.flightNo)} [${esc(a.decision)}]`).join(" \xB7 ")}</div>` : `<div style="background:rgba(16,185,129,0.10);border:1px solid rgba(16,185,129,0.35);border-radius:6px;padding:8px 12px;margin-bottom:12px;font-size:12px;color:#a7f3d0"><strong>\u2713 \u5F02\u5E38\u9A71\u52A8\u544A\u8B66\u961F\u5217\u6E05\u96F6\uFF1A</strong> \u5F53\u524D\u673A\u961F\u65E0\u5F85\u5904\u7406 NO-GO / CAUTION \u544A\u8B66\u3002</div>`;
+      const alertBanner = alertFlights.length > 0 ? `<div style="background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.45);border-radius:6px;padding:8px 12px;margin-bottom:12px;font-size:12px;color:#fecaca"><strong>\u26A0 \u5F02\u5E38\u9A71\u52A8\u544A\u8B66\u961F\u5217 (${alertFlights.length})\uFF1A</strong> ${alertFlights.map((a) => `${esc(a.flightNo)} [${esc(a.decision)}]`).join(" \xB7 ")}</div>` : `<div style="background:rgba(16,185,129,0.10);border:1px solid rgba(16,185,129,0.35);border-radius:6px;padding:8px 12px;margin-bottom:12px;font-size:12px;color:#a7f3d0"><strong>\u2713 \u5F02\u5E38\u9A71\u52A8\u544A\u8B66\u961F\u5217\u6E05\u96F6\uFF1A</strong> \u5F53\u524D\u6570\u636E\u5E93\u6D3B\u8DC3\u5F52\u6863\u65E0\u5F85\u5904\u7406 NO-GO / CAUTION \u544A\u8B66\uFF08\u5171 ${timelineFlights.length} \u73ED\u771F\u5B9E\u5F52\u6863\uFF09\u3002</div>`;
       const releaseRows = releases.length === 0 ? `<tr><td colspan="7" style="text-align:center;color:var(--ink-3);padding:16px">\u6682\u65E0\u5F52\u6863\u653E\u884C\u5355 \u2014 \u53EF\u5728\u4E0B\u65B9\u9884\u8BBE\u822A\u73ED\u5E2D\u4F4D\u6279\u91CF\u89E3\u7B97\u6216\u6253\u5F00\u4EFB\u610F\u822A\u73ED\u5F52\u6863\u3002</td></tr>` : releases.map((r) => {
         const lc = String(r.lifecycle_state || r.status || "PLANNED");
         const reg = String(r.aircraft_reg || "-");
@@ -1664,10 +1731,12 @@
 
       <div class="ofp-section" style="margin-bottom:14px">
         <div class="ofp-section-head">
-          <h4>OCC \u673A\u961F\u8FD0\u884C\u7518\u7279\u56FE (24H UTC Fleet Gantt Timeline)</h4>
+          <h4>OCC \u673A\u961F\u8FD0\u884C\u7518\u7279\u56FE (24H UTC Fleet Gantt \xB7 Database Release Ledger)</h4>
         </div>
         ${renderOccFleetGanttSvg(ganttFlights)}
       </div>
+
+      ${renderBlastRadiusPanel()}
 
       <div class="ofp-section">
         <div class="ofp-section-head">
@@ -1714,6 +1783,24 @@
           dom.workflowSelect.value = wfid;
           void _callbacks2.onLoadPreset(wfid);
         });
+      });
+      const blastBtn = dom.occDeskBody.querySelector("#btn-run-blast");
+      blastBtn?.addEventListener("click", async () => {
+        const airport_icao = (dom.occDeskBody.querySelector("#blast-apt")?.value || "").trim().toUpperCase();
+        const runway_ident = (dom.occDeskBody.querySelector("#blast-rwy")?.value || "").trim().toUpperCase();
+        const aircraft_reg = (dom.occDeskBody.querySelector("#blast-reg")?.value || "").trim().toUpperCase();
+        _lastBlastQuery = { airport_icao, runway_ident, aircraft_reg };
+        blastBtn.disabled = true;
+        blastBtn.textContent = "\u8BC4\u4F30\u4E2D...";
+        try {
+          _lastBlastResult = await computeBlastRadiusApi(_lastBlastQuery);
+          toast(`\u7206\u70B8\u534A\u5F84\u8BC4\u4F30\u5B8C\u6210\uFF1A${_lastBlastResult.impacted_count} \u73ED\u53D7\u5F71\u54CD`, _lastBlastResult.impacted_count > 0 ? "info" : "success");
+          await refreshOccDeskModal();
+        } catch (err) {
+          toast(`\u7206\u70B8\u534A\u5F84\u8BC4\u4F30\u5931\u8D25: ${err instanceof Error ? err.message : String(err)}`, "error");
+          blastBtn.disabled = false;
+          blastBtn.textContent = "\u8BC4\u4F30\u5F71\u54CD\u822A\u73ED";
+        }
       });
       const batchBtn = dom.occDeskBody.querySelector("#btn-occ-batch-run");
       batchBtn?.addEventListener("click", async () => {
@@ -2661,6 +2748,10 @@
       </div>
     `;
     };
+    const authLocked = Boolean(state.principal?.auth_required);
+    const lockAttr = authLocked ? 'readonly title="\u670D\u52A1\u7AEF\u5DF2\u542F\u7528\u8EAB\u4EFD\u5F3A\u7ED1\u5B9A\uFF1A\u7B7E\u5B57\u59D3\u540D\u4E0E\u6267\u7167\u53F7\u7531\u767B\u5F55\u6001\u4EE4\u724C\u5F3A\u5236\u88C1\u51B3"' : "";
+    const captDefaultName = authLocked || role === "CAPTAIN" ? state.principal?.name || "CAPT. ON DUTY" : "CAPT. A. CHEN";
+    const captDefaultLic = authLocked || role === "CAPTAIN" ? state.principal?.license_no || "CAAC-ATPL-30119" : "CAAC-ATPL-30119";
     const dispPanel = dispSign ? renderSignedCard("1. \u98DE\u884C\u7B7E\u6D3E\u5458\u7B7E\u5B57 (DISPATCHER)", dispSign) : `
       <div class="signoff-card">
         <div class="signoff-card-head">
@@ -2670,8 +2761,8 @@
         ${isExpired ? `<div style="font-size:11px;color:var(--fail)">\u5EF6\u8BEF\u8D85\u671F\u81EA\u52A8\u4F5C\u5E9F\uFF08\u6709\u6548\u671F\u622A\u6B62 ${esc(selected.valid_until_utc)}\uFF09\uFF0C\u8BF7\u91CD\u65B0\u6267\u884C\u5E76\u5F52\u6863\u65B0\u7248\u672C\u3002</div>` : isNoGo ? `<div style="font-size:11px;color:var(--fail)">CCAR-121 \u5F3A\u963B\u65AD\uFF1ANO-GO \u653E\u884C\u5355\u4E0D\u53EF\u6267\u884C\u7B7E\u6D3E\u7B7E\u5B57\u3002</div>` : canDispSign ? `
               <div class="signoff-form" data-role="DISPATCHER">
                 <div class="signoff-inputs">
-                  <input class="field-input" id="disp-name" placeholder="\u7B7E\u6D3E\u5458\u59D3\u540D" value="${esc(state.principal?.name || "DISPATCHER ON DUTY")}" />
-                  <input class="field-input" id="disp-lic" placeholder="\u7B7E\u6D3E\u5458\u6267\u7167\u53F7" value="${esc(state.principal?.license_no || "CAAC-FD-88201")}" />
+                  <input class="field-input" id="disp-name" placeholder="\u7B7E\u6D3E\u5458\u59D3\u540D" value="${esc(state.principal?.name || "DISPATCHER ON DUTY")}" ${lockAttr} />
+                  <input class="field-input" id="disp-lic" placeholder="\u7B7E\u6D3E\u5458\u6267\u7167\u53F7" value="${esc(state.principal?.license_no || "CAAC-FD-88201")}" ${lockAttr} />
                 </div>
                 <input class="field-input" id="disp-rem" placeholder="\u653E\u884C\u6279\u6CE8\uFF08\u53EF\u9009\uFF09" value="CCAR-121 DISPATCH RELEASE VERIFIED" />
                 <button type="button" class="btn btn-primary" id="btn-sign-disp">X.509 + RFC 3161 \u7B7E\u6D3E\u5458\u7B7E\u5B57</button>
@@ -2688,8 +2779,8 @@
         ${isExpired ? `<div style="font-size:11px;color:var(--fail)">\u653E\u884C\u5355\u5DF2\u8D85\u671F\u4F5C\u5E9F\u3002</div>` : isNoGo ? `<div style="font-size:11px;color:var(--fail)">NO-GO \u653E\u884C\u5355\u7981\u6B62\u673A\u957F\u8054\u5408\u7B7E\u5B57\u3002</div>` : !dispSign ? `<div style="font-size:11px;color:var(--ink-3)">CCAR-121.663 \u987A\u5E8F\u9501\uFF1A\u987B\u5148\u5B8C\u6210\u98DE\u884C\u7B7E\u6D3E\u5458 X.509 \u7B7E\u5B57\uFF0C\u65B9\u53EF\u5F00\u653E\u673A\u957F\u8054\u5408\u7B7E\u5B57\u3002</div>` : canCaptSign ? `
               <div class="signoff-form" data-role="CAPTAIN">
                 <div class="signoff-inputs">
-                  <input class="field-input" id="capt-name" placeholder="\u8D23\u4EFB\u673A\u957F\u59D3\u540D" value="CAPT. A. CHEN" />
-                  <input class="field-input" id="capt-lic" placeholder="\u822A\u7EBF\u8FD0\u8F93\u6267\u7167\u53F7 (ATPL)" value="CAAC-ATPL-30119" />
+                  <input class="field-input" id="capt-name" placeholder="\u8D23\u4EFB\u673A\u957F\u59D3\u540D" value="${esc(captDefaultName)}" ${lockAttr} />
+                  <input class="field-input" id="capt-lic" placeholder="\u822A\u7EBF\u8FD0\u8F93\u6267\u7167\u53F7 (ATPL)" value="${esc(captDefaultLic)}" ${lockAttr} />
                 </div>
                 <input class="field-input" id="capt-rem" placeholder="\u673A\u957F\u63A5\u53D7\u653E\u884C\u6279\u6CE8\uFF08\u53EF\u9009\uFF09" value="PIC CONCURS WITH JOINT DISPATCH RELEASE" />
                 <button type="button" class="btn btn-primary" id="btn-sign-capt">X.509 + RFC 3161 \u673A\u957F\u8054\u5408\u7B7E\u5B57</button>
@@ -2801,6 +2892,24 @@
           ${dispPanel}
           ${captPanel}
         </div>
+
+        ${(selected.lmc_amendments || []).length > 0 ? `
+            <div class="override-box" style="margin-top:10px">
+              <div class="insp-card-head" style="margin-bottom:6px">Immutable Post-Signoff DCS LMC Ledger (Original Signed OFP Unmodified)</div>
+              ${(selected.lmc_amendments || []).map(
+      (m) => `
+                  <div class="strip-row">
+                    <span>
+                      <span class="mono-chip">${esc(m.lmc_id)}</span>
+                      \u0394PAX ${m.pax_delta >= 0 ? "+" : ""}${m.pax_delta} \xB7 \u0394CARGO ${m.cargo_delta_kg >= 0 ? "+" : ""}${m.cargo_delta_kg}kg \xB7 \u0394ZFW ${m.zfw_delta_kg >= 0 ? "+" : ""}${m.zfw_delta_kg}kg (TOW ${Math.round(m.new_tow_kg)}kg)
+                    </span>
+                    <span>
+                      ${m.pic_reack_required ? `<span class="tag-chip danger">PIC RE-ACK REQUIRED</span>` : `<span class="tag-chip ok">IN-ENVELOPE</span>`}
+                      <span style="font-size:10px;color:var(--ink-3);margin-left:6px">${esc(shortUtc(m.created_at_utc))}</span>
+                    </span>
+                  </div>`
+    ).join("")}
+            </div>` : ""}
 
         ${ffPanel}
       </div>
@@ -2929,7 +3038,7 @@
     ).join("");
     getDom().releasesModalBody.innerHTML = `
     <div class="table-scroll">
-      <div class="insp-card-head">Persistent SQLite WAL Security, PKI &amp; Operational Audit Events</div>
+      <div class="insp-card-head">Persistent Tenant-Isolated Security, PKI &amp; Operational Audit Events</div>
       <table class="prov-table">
         <thead>
           <tr><th>TIMESTAMP</th><th>EVENT</th><th>ACTOR / ROLE</th><th>RESOURCE</th><th>SUMMARY</th></tr>

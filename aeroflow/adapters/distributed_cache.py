@@ -89,7 +89,10 @@ class _MinimalRESP2Client:
 
 
 class DistributedCoordinator:
-    """Unified Redis / In-Memory distributed cache, lock, and rate-limiter coordinator."""
+    """Unified Redis / In-Memory distributed cache, lock, and rate-limiter coordinator (v8.0 bounded & self-healing)."""
+
+    MAX_LOCAL_KEYS = 4096
+    REDIS_RETRY_COOLDOWN_SEC = 30.0
 
     def __init__(self, redis_url: Optional[str] = None) -> None:
         self.redis_url = (redis_url if redis_url is not None else os.environ.get("AEROFLOW_REDIS_URL", "")).strip()
@@ -99,11 +102,51 @@ class DistributedCoordinator:
         self._mem_locks: Dict[str, float] = {}
         self._mem_rates: Dict[str, Tuple[int, float]] = {}
         self._redis_healthy = False
+        self._redis_next_retry_at = 0.0
         if self._redis is not None:
-            try:
-                self._redis_healthy = self._redis.execute("PING") == "PONG"
-            except Exception:
-                self._redis_healthy = False
+            self._probe_redis()
+
+    def _probe_redis(self) -> bool:
+        if self._redis is None:
+            return False
+        try:
+            ok = self._redis.execute("PING") == "PONG"
+            self._redis_healthy = ok
+            if not ok:
+                self._redis_next_retry_at = time.monotonic() + self.REDIS_RETRY_COOLDOWN_SEC
+            return ok
+        except Exception:
+            self._redis_healthy = False
+            self._redis_next_retry_at = time.monotonic() + self.REDIS_RETRY_COOLDOWN_SEC
+            return False
+
+    def _can_use_redis(self) -> bool:
+        if self._redis is None:
+            return False
+        if self._redis_healthy:
+            return True
+        if time.monotonic() >= self._redis_next_retry_at:
+            return self._probe_redis()
+        return False
+
+    def _mark_redis_down(self) -> None:
+        self._redis_healthy = False
+        self._redis_next_retry_at = time.monotonic() + self.REDIS_RETRY_COOLDOWN_SEC
+
+    def _prune_expired_maps_locked(self, now: float) -> None:
+        if len(self._mem_rates) > self.MAX_LOCAL_KEYS:
+            for k in [k for k, (_, exp) in self._mem_rates.items() if now > exp]:
+                self._mem_rates.pop(k, None)
+            while len(self._mem_rates) > self.MAX_LOCAL_KEYS:
+                self._mem_rates.pop(next(iter(self._mem_rates)), None)
+        if len(self._mem_kv) > self.MAX_LOCAL_KEYS:
+            for k in [k for k, (_, exp) in self._mem_kv.items() if now > exp]:
+                self._mem_kv.pop(k, None)
+            while len(self._mem_kv) > self.MAX_LOCAL_KEYS:
+                self._mem_kv.pop(next(iter(self._mem_kv)), None)
+        if len(self._mem_locks) > self.MAX_LOCAL_KEYS:
+            for k in [k for k, exp in self._mem_locks.items() if now > exp]:
+                self._mem_locks.pop(k, None)
 
     @property
     def backend_name(self) -> str:
@@ -114,12 +157,12 @@ class DistributedCoordinator:
         return "local_memory"
 
     def get_json(self, key: str) -> Optional[Any]:
-        if self._redis is not None and self._redis_healthy:
+        if self._can_use_redis() and self._redis is not None:
             try:
                 raw = self._redis.execute("GET", f"aeroflow:{key}")
                 return json.loads(raw) if raw is not None else None
             except Exception:
-                self._redis_healthy = False
+                self._mark_redis_down()
         with self._lock:
             rec = self._mem_kv.get(key)
             if rec is None:
@@ -132,24 +175,27 @@ class DistributedCoordinator:
 
     def set_json(self, key: str, value: Any, ttl_sec: int = 300) -> None:
         encoded = json.dumps(value, ensure_ascii=False)
-        if self._redis is not None and self._redis_healthy:
+        if self._can_use_redis() and self._redis is not None:
             try:
                 self._redis.execute("SET", f"aeroflow:{key}", encoded, "EX", str(max(1, int(ttl_sec))))
                 return
             except Exception:
-                self._redis_healthy = False
+                self._mark_redis_down()
+        now = time.time()
         with self._lock:
-            self._mem_kv[key] = (encoded, time.time() + max(1, int(ttl_sec)))
+            self._prune_expired_maps_locked(now)
+            self._mem_kv[key] = (encoded, now + max(1, int(ttl_sec)))
 
     def acquire_distributed_lock(self, lock_name: str, ttl_sec: int = 15) -> bool:
-        if self._redis is not None and self._redis_healthy:
+        if self._can_use_redis() and self._redis is not None:
             try:
                 res = self._redis.execute("SET", f"aeroflow:lock:{lock_name}", "1", "NX", "EX", str(max(1, ttl_sec)))
                 return res == "OK"
             except Exception:
-                self._redis_healthy = False
+                self._mark_redis_down()
         now = time.time()
         with self._lock:
+            self._prune_expired_maps_locked(now)
             exp = self._mem_locks.get(lock_name, 0.0)
             if exp > now:
                 return False
@@ -157,29 +203,30 @@ class DistributedCoordinator:
             return True
 
     def release_distributed_lock(self, lock_name: str) -> None:
-        if self._redis is not None and self._redis_healthy:
+        if self._can_use_redis() and self._redis is not None:
             try:
                 self._redis.execute("DEL", f"aeroflow:lock:{lock_name}")
                 return
             except Exception:
-                self._redis_healthy = False
+                self._mark_redis_down()
         with self._lock:
             self._mem_locks.pop(lock_name, None)
 
     def check_rate_limit(self, bucket: str, max_requests: int, window_sec: int = 60) -> bool:
-        """Distributed fixed/sliding window rate limit check."""
+        """Distributed fixed/sliding window rate limit check with bounded local memory."""
         win_id = int(time.time() // max(1, window_sec))
         rkey = f"rl:{bucket}:{win_id}"
-        if self._redis is not None and self._redis_healthy:
+        if self._can_use_redis() and self._redis is not None:
             try:
                 cnt = int(self._redis.execute("INCR", f"aeroflow:{rkey}"))
                 if cnt == 1:
                     self._redis.execute("EXPIRE", f"aeroflow:{rkey}", str(window_sec + 5))
                 return cnt <= max_requests
             except Exception:
-                self._redis_healthy = False
+                self._mark_redis_down()
         now = time.time()
         with self._lock:
+            self._prune_expired_maps_locked(now)
             cnt, exp = self._mem_rates.get(rkey, (0, now + window_sec))
             if now > exp:
                 cnt = 0
@@ -194,6 +241,7 @@ class DistributedCoordinator:
             "redis_configured": bool(self.redis_url),
             "redis_healthy": self._redis_healthy,
             "local_cache_keys": len(self._mem_kv),
+            "local_rate_buckets": len(self._mem_rates),
         }
 
 

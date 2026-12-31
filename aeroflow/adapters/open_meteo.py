@@ -308,6 +308,9 @@ class OpenMeteoUpperAirAdapter:
         try:
             return OPEN_METEO_GUARD.execute(cache_key, _do_fetch)
         except Exception as exc:
+            import re as _re
+
+            safe_err = _re.sub(r"([?&]apikey=)[^&\s'\"]+", r"\1[REDACTED]", str(exc), flags=_re.IGNORECASE)
             return {
                 "samples": [],
                 "climb_profile": [],
@@ -320,6 +323,6 @@ class OpenMeteoUpperAirAdapter:
                     status="UNAVAILABLE",
                     fetched_at_utc=iso_utc(utc_now()),
                     dataset_version="NONE",
-                    detail=f"Open-Meteo GFS fetch error: {exc}",
+                    detail=f"Open-Meteo GFS fetch error: {safe_err}",
                 ),
             }

@@ -264,9 +264,13 @@ def run_coupled_convergence(
     has_step = bool((route_init.get("step_climb") or {}).get("step_climb_recommended"))
 
     discrete_specs: List[Tuple[Optional[str], bool]] = [(primary_flap, False)]
-    # Explore alternate discrete regimes when boundary-sensitive or infeasible (non-convex search!)
+    # Explore aircraft-authentic alternate discrete flap regimes when boundary-sensitive or infeasible!
     if not init_all_ok or init_underload < 1200.0:
-        for alt_flp in ("FLAP_1", "FLAP_5", "FLAP_15"):
+        rwy_flap_evals = rwy_init.get("flap_evaluations") or []
+        candidate_flaps = [str(e["flap"]) for e in rwy_flap_evals if isinstance(e, dict) and e.get("flap")]
+        if not candidate_flaps:
+            candidate_flaps = ["FLAP_1", "FLAP_5", "FLAP_15"]
+        for alt_flp in candidate_flaps:
             if alt_flp != primary_flap and rwy_id:
                 discrete_specs.append((alt_flp, False))
     if has_step and (not init_all_ok or init_underload < 800.0):

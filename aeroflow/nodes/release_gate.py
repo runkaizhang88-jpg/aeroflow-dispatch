@@ -58,6 +58,13 @@ class ReleaseGateNode(DispatchNode):
         {"name": "block_on_sigmet", "label": "SIGMET 碰撞直接阻断放行 (NO-GO)", "type": "boolean", "default": False},
     ]
 
+    def cache_key_extras(self, params: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any]:
+        from aeroflow.rules.opsspecs import get_default_opsspecs_engine
+
+        aid = str((context or {}).get("airline_id") or "DEFAULT")
+        ops = get_default_opsspecs_engine().resolve(airline_id=aid)
+        return {"opsspecs_sha": ops["ruleset_sha256"]}
+
     def execute(
         self,
         inputs: Dict[str, Any],
@@ -162,48 +169,68 @@ class ReleaseGateNode(DispatchNode):
                 "detail": f"{fl_label} [{airspace_sys}]{tr_note} <= FL{eff['max_cruise_fl']} · PBN {task.get('pbn_spec', 'RNAV1')} 合规。",
             })
 
-        # 4. NTM-OPS / NTM-AMB: Deterministic AIXM 5.1 / SNOWTAM / Fail-Closed Ambiguous NOTAM Gate
+        # 4. NTM-OPS / NTM-RWY / NTM-LDA / NTM-AMB: Deterministic AIXM 5.1 / SNOWTAM / Selected-Runway Closure Gate (No if/elif masking!)
         dep_n = by_apt.get(task["dep"]["icao"], {})
         dest_n = by_apt.get(task["dest"]["icao"], {})
         dep_rwy_len = dep_n.get("tora_override_m") or task["dep"]["longest_rwy_m"]
         dest_rwy_len = dest_n.get("lda_override_m") or task["dest"]["longest_rwy_m"]
         amb_items = (notam or {}).get("ambiguous_items") or []
-        if dep_n.get("runway_closed") or dest_n.get("runway_closed"):
+
+        sel_dep_rwy = str(rwy_perf.get("dep_runway_ident") or "").upper()
+        sel_dest_rwy = str(rwy_perf.get("dest_runway_ident") or "").upper()
+        dep_closed_set = {str(x).upper() for x in (dep_n.get("closed_runways") or [])}
+        dest_closed_set = {str(x).upper() for x in (dest_n.get("closed_runways") or [])}
+        sel_dep_closed = bool(sel_dep_rwy and sel_dep_rwy in dep_closed_set)
+        sel_dest_closed = bool(sel_dest_rwy and sel_dest_rwy in dest_closed_set)
+
+        ntm_issues_emitted = False
+        if dep_n.get("runway_closed") or dest_n.get("runway_closed") or sel_dep_closed or sel_dest_closed:
+            ntm_issues_emitted = True
+            rwy_reasons = []
+            if dep_n.get("runway_closed") or dest_n.get("runway_closed"):
+                rwy_reasons.append("起飞或目的地机场全跑道关闭")
+            if sel_dep_closed:
+                rwy_reasons.append(f"计划起飞跑道 {task['dep']['icao']} RWY {sel_dep_rwy} 已由 NOTAM 关闭")
+            if sel_dest_closed:
+                rwy_reasons.append(f"计划着陆跑道 {task['dest']['icao']} RWY {sel_dest_rwy} 已由 NOTAM 关闭")
             checks.append({
                 "code": "NTM-RWY", "clause": "CCAR-121.189 / AIXM 5.1", "status": "FAIL",
-                "title": "NOTAM 跑道关闭拦截", "detail": "起飞或目的地机场无可用开放跑道（全跑道/机场关闭），禁止放行。",
+                "title": "NOTAM 跑道关闭拦截", "detail": "；".join(rwy_reasons) + "，禁止放行。",
             })
-        elif dep_rwy_len < eff["min_runway_m"] or dest_rwy_len < eff["min_runway_m"]:
+        if dep_rwy_len < eff["min_runway_m"] or dest_rwy_len < eff["min_runway_m"]:
+            ntm_issues_emitted = True
             checks.append({
                 "code": "NTM-LDA", "clause": "CCAR-121.189 / MEL", "status": "FAIL",
                 "title": "可用跑道长度不足",
                 "detail": f"DEP TORA {dep_rwy_len}m / DEST LDA {dest_rwy_len}m < 最小要求 {eff['min_runway_m']}m。",
             })
-        elif amb_items:
+        if amb_items:
+            ntm_issues_emitted = True
             reasons = "; ".join(f"{a['icao']}: {a['reason']}" for a in amb_items[:2])
             checks.append({
                 "code": "NTM-AMB", "clause": "Deterministic AIS / AIXM 5.1 Gate", "status": "FAIL",
                 "title": "非结构化/复合时段 NOTAM 需人工核实阻断",
                 "detail": f"拒绝基于自由文本猜测放行（零漏判原则）：{reasons}。请切换 AIXM 5.1 或由主任签派员核对原报后签批豁免。",
             })
-        elif dep_n.get("partial_runway_closed") or dest_n.get("partial_runway_closed"):
-            closed_list = list(dep_n.get("closed_runways") or []) + list(dest_n.get("closed_runways") or [])
-            checks.append({
-                "code": "NTM-ILS", "clause": "ICAO Annex 15 / Multi-RWY Hub", "status": "WARN",
-                "title": "多跑道枢纽局部跑道关闭提醒",
-                "detail": f"局部跑道关闭 ({', '.join(closed_list)})，其余平行跑道开放；请核对滑行/起降跑道构型。",
-            })
-        elif altn["dest_ils_degraded"] or altn["altn_ils_degraded"]:
-            checks.append({
-                "code": "NTM-ILS", "clause": "NOTAM / OpsSpecs", "status": "WARN",
-                "title": "NOTAM 进近设施降级", "detail": "检测到 ILS U/S 通告，已自动抬高着陆/备降最低天气标准。",
-            })
-        else:
-            checks.append({
-                "code": "NTM-OPS", "clause": "ICAO Annex 15 / AIXM 5.1", "status": "PASS",
-                "title": "确定性 NOTAM / SNOWTAM 审定",
-                "detail": f"起降跑道开放（DEP TORA {dep_rwy_len}m / DEST LDA {dest_rwy_len}m），无模糊非标通告。",
-            })
+        if not ntm_issues_emitted:
+            if dep_n.get("partial_runway_closed") or dest_n.get("partial_runway_closed"):
+                closed_list = list(dep_n.get("closed_runways") or []) + list(dest_n.get("closed_runways") or [])
+                checks.append({
+                    "code": "NTM-ILS", "clause": "ICAO Annex 15 / Multi-RWY Hub", "status": "WARN",
+                    "title": "多跑道枢纽局部跑道关闭提醒",
+                    "detail": f"局部跑道关闭 ({', '.join(closed_list)})，已核验计划起降跑道 ({sel_dep_rwy or 'STD'}/{sel_dest_rwy or 'STD'}) 开放。",
+                })
+            elif altn["dest_ils_degraded"] or altn["altn_ils_degraded"]:
+                checks.append({
+                    "code": "NTM-ILS", "clause": "NOTAM / OpsSpecs", "status": "WARN",
+                    "title": "NOTAM 进近设施降级", "detail": "检测到 ILS U/S 通告，已自动抬高着陆/备降最低天气标准。",
+                })
+            else:
+                checks.append({
+                    "code": "NTM-OPS", "clause": "ICAO Annex 15 / AIXM 5.1", "status": "PASS",
+                    "title": "确定性 NOTAM / SNOWTAM 审定",
+                    "detail": f"起降跑道开放（DEP TORA {dep_rwy_len}m / DEST LDA {dest_rwy_len}m），无模糊非标通告。",
+                })
 
         # 5. SIG-AIR: 4D Restricted Airspace & Live NOAA SIGMET Check
         haz = route.get("hazards") or {"restricted_hits": [], "sigmet_hits": [], "airspace_clear": True, "sigmet_clear": True}
@@ -585,7 +612,7 @@ class ReleaseGateNode(DispatchNode):
                 "detail": f"无火山灰/台风/空间天气告警 · AIRAC {airac['cycle']} 有效（剩余 {airac.get('days_remaining', 0)} 天）。",
             })
 
-        # 18. CREW-LEG: Wired CCAR-121 Part P FDTL Engine (Per-Crewmember + Fail-Closed Production Guard)
+        # 18. CREW-LEG: Wired CCAR-121 Part P FDTL Engine (DB CMS + Per-Crewmember + Fail-Closed Production Guard)
         from aeroflow.rules.opsspecs import get_default_opsspecs_engine
         from aeroflow.rules.part_p_fdtl import evaluate_crew_members_part_p, evaluate_part_p_fdtl
 
@@ -597,10 +624,25 @@ class ReleaseGateNode(DispatchNode):
             aircraft_reg=str(ac.get("registration") or ""),
             airport_icao=str(task["dest"]["icao"]),
         )
+        ops_rules = opsspecs_bundle["rules"]
 
-        strict_crew = bool(params.get("strict_crew_check")) or (_os.getenv("AEROFLOW_ENV", "").lower() in ("prod", "production"))
+        strict_crew = bool(params.get("strict_crew_check")) or (_os.getenv("AEROFLOW_ENV", "").lower() not in ("", "dev", "development", "test"))
         crew = task.get("crew")
         crew_members = task.get("crew_members")
+        # Auto-query persistent DB CMS crew roster when no inline crew_members provided
+        cms_roster_from_db = None
+        if not crew_members:
+            try:
+                from aeroflow.storage.db import get_default_store
+
+                st_cms = get_default_store()
+                if st_cms is not None:
+                    cms_roster_from_db = st_cms.get_cms_crew_roster(
+                        airline_id=airline_id, flight_no=str(task.get("flight_no") or "")
+                    )
+            except Exception:
+                cms_roster_from_db = None
+
         planned_block_hr = round(float(route.get("eet_min", 120.0)) / 60.0 + 0.35, 2)
         max_apt_elev = max(float(task["dep"].get("elev_ft", 0.0)), float(task["dest"].get("elev_ft", 0.0)))
         crew_fails: List[str] = []
@@ -617,6 +659,16 @@ class ReleaseGateNode(DispatchNode):
                 crew_fails.append(f"起降场标高 {round(max_apt_elev)}ft ≥ 8000ft（高高原机场），但机长缺少高高原运行资质")
             if str(task.get("pbn_spec", "")).upper() == "RNP_AR" and not bool(pic_rec.get("pic_rnp_ar_qualified", False)):
                 crew_fails.append("航路/进近要求 RNP AR，但机长缺少 RNP AR 特殊批准资质")
+        elif isinstance(cms_roster_from_db, dict) and len(cms_roster_from_db) > 0:
+            if isinstance(cms_roster_from_db.get("crew_members"), list) and cms_roster_from_db["crew_members"]:
+                part_p_report = evaluate_crew_members_part_p(
+                    crew_members=cms_roster_from_db["crew_members"], planned_block_hr=planned_block_hr
+                )
+            else:
+                part_p_report = evaluate_part_p_fdtl(roster=cms_roster_from_db, planned_block_hr=planned_block_hr)
+            crew_fails.extend(part_p_report["violations"])
+            if max_apt_elev >= 8000.0 and not bool(cms_roster_from_db.get("high_plateau_qualified", cms_roster_from_db.get("pic_high_alt_qualified", False))):
+                crew_fails.append(f"[CMS] 起降场标高 {round(max_apt_elev)}ft ≥ 8000ft，但 CMS 记录机长缺少高高原运行资质")
         elif isinstance(crew, dict) and len(crew) > 0:
             is_explicit = crew.get("explicit", True)
             if not is_explicit and strict_crew:
@@ -629,7 +681,6 @@ class ReleaseGateNode(DispatchNode):
                 if str(task.get("pbn_spec", "")).upper() == "RNP_AR" and not bool(crew.get("pic_rnp_ar_qualified")):
                     crew_fails.append("航路/进近要求 RNP AR，但机长缺少 RNP AR 特殊批准资质")
         else:
-            # Missing crew data: Fail-Closed in production OR on High-Plateau / RNP AR flights!
             if strict_crew:
                 crew_fails.append("生产模式缺失 CMS 机组排班与 Part P 执勤数据（Fail-Closed 强制拒放）")
             elif max_apt_elev >= 8000.0 or str(task.get("pbn_spec", "")).upper() == "RNP_AR":
@@ -658,6 +709,44 @@ class ReleaseGateNode(DispatchNode):
                 "title": "机组执勤期 (FDTL) 与资质审定 (开发基线)",
                 "detail": "开发模式常规航段基线放行（生产模式须接入 CMS 机组排班数据）。",
             })
+
+        # 19. OPSSPECS: Active Enforcement of 5-Level Carrier/Fleet/Tail/Airport Operations Specifications (v8.0)
+        ops_fails: List[str] = []
+        if max_apt_elev >= 8000.0 and not bool(ops_rules.get("high_plateau_authorized", True)):
+            ops_fails.append(f"机型 {ac.get('code')} 在 OpsSpecs 中未获批高高原运行资质 (high_plateau_authorized=False)，禁止飞往标高 {round(max_apt_elev)}ft 机场")
+        req_etops = int(task.get("etops_rule_min") or 0)
+        ops_etops_max = int(ops_rules.get("etops_max_approved_min", 180))
+        if req_etops > 0 and req_etops > ops_etops_max:
+            ops_fails.append(f"计划 ETOPS-{req_etops} 超过 OpsSpecs 核准上限 ETOPS-{ops_etops_max}")
+        if bool(fuel.get("redispatch_enabled")) and not bool(ops_rules.get("b044_redispatch_authorized", True)):
+            ops_fails.append("当前航司/机型 OpsSpecs 未获批 B044 二次放行资质 (b044_redispatch_authorized=False)")
+        eff_fl = int(route.get("effective_fl", 350))
+        if 290 <= eff_fl <= 410 and not bool(ops_rules.get("rvsm_authorized", True)):
+            ops_fails.append(f"计划巡航层 FL{eff_fl} 处于 RVSM 空域，但 OpsSpecs 已撤销 RVSM 批准")
+        if ops_fails:
+            checks.append({
+                "code": "OPSSPECS", "clause": "CCAR-121 OpsSpecs (A/B/C)", "status": "FAIL",
+                "title": "运行规范 (OpsSpecs) 强制阻断",
+                "detail": "；".join(ops_fails),
+            })
+
+        # 20. COUPLED-CONV & BUFFET-13G: Closed-Loop Convergence & 1.3g Aerodynamic Buffet Ceiling
+        coupled_rep = wb.get("coupled_convergence")
+        if isinstance(coupled_rep, dict) and coupled_rep.get("converged") is False:
+            checks.append({
+                "code": "COUPLED-CONV", "clause": "Deterministic Solver Integrity", "status": "FAIL",
+                "title": "航路-性能-油载双向耦合求解未收敛",
+                "detail": f"耦合求解器在 {coupled_rep.get('iterations')} 轮后仍存在残差 ΔTOW={coupled_rep.get('final_delta_tow_kg')}kg，禁止放行。",
+            })
+        buffet_info = route.get("buffet_ceiling")
+        if isinstance(buffet_info, dict) and buffet_info.get("max_13g_fl"):
+            max_13g = int(buffet_info["max_13g_fl"])
+            if eff_fl > max_13g:
+                checks.append({
+                    "code": "BUFFET-13G", "clause": "CCAR-25.251 / 1.3g Maneuver Margin", "status": "FAIL",
+                    "title": "巡航高度超过 1.3g 气动抖振升限",
+                    "detail": f"计划 FL{eff_fl} > 当前重量/温度下 1.3g 抖振升限 FL{max_13g}（最佳 FL{buffet_info.get('opt_fl')}）。",
+                })
 
         fails = sum(1 for c in checks if c["status"] == "FAIL")
         warns = sum(1 for c in checks if c["status"] == "WARN")

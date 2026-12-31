@@ -452,10 +452,12 @@ def parse_arinc424_full_132(raw_text: str, airac_cycle: str = "2613") -> Dict[st
 class AIRACDualCycleManager:
     """
     Zero-downtime AIRAC `ACTIVE` / `STAGED` dual-cycle manager with RTCA DO-200B CRC32
-    verification and atomic UTC 00:01 effective-date cutover.
+    verification, optional persistent `DispatchStore` backing (`airac_cycles`), and
+    atomic UTC 00:01 effective-date cutover.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, store: Optional[Any] = None) -> None:
+        self._store = store
         self._active: Optional[Dict[str, Any]] = None
         self._staged: Optional[Dict[str, Any]] = None
 
@@ -466,6 +468,9 @@ class AIRACDualCycleManager:
         effective_utc: str,
         dataset: Dict[str, Any],
         expected_crc32: Optional[str] = None,
+        expires_utc: str = "",
+        actor_id: str = "system",
+        airline_id: str = "DEFAULT",
     ) -> Dict[str, Any]:
         import json as _json
         import zlib
@@ -482,16 +487,31 @@ class AIRACDualCycleManager:
             "dataset": dataset,
         }
         self._staged = slot
+        if self._store is not None and hasattr(self._store, "stage_airac_cycle"):
+            self._store.stage_airac_cycle(
+                cycle_id=cycle_id,
+                effective_utc=effective_utc,
+                expires_utc=expires_utc or effective_utc,
+                navdata=dataset,
+                actor_id=actor_id,
+                airline_id=airline_id,
+            )
         if self._active is None:
             self._active = {**slot, "status": "ACTIVE"}
             self._staged = None
         return {"cycle_id": cycle_id, "crc32": actual_crc, "status": "ACTIVE" if self._staged is None else "STAGED"}
 
-    def cutover_if_effective(self, now_utc: str) -> Dict[str, Any]:
+    def cutover_if_effective(self, now_utc: str, *, actor_id: str = "system", airline_id: str = "DEFAULT") -> Dict[str, Any]:
         """Atomically promote STAGED cycle to ACTIVE when now_utc >= staged.effective_utc (e.g. 00:01Z)."""
         if self._staged and str(now_utc) >= str(self._staged["effective_utc"]):
             self._active = {**self._staged, "status": "ACTIVE"}
             self._staged = None
+            if self._store is not None and hasattr(self._store, "activate_airac_cycle"):
+                self._store.activate_airac_cycle(
+                    cycle_id=self._active["cycle_id"],
+                    actor_id=actor_id,
+                    airline_id=airline_id,
+                )
             return {"cutover": True, "active_cycle": self._active["cycle_id"], "crc32": self._active["crc32"]}
         return {
             "cutover": False,

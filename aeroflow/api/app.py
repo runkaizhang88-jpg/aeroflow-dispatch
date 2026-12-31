@@ -1,18 +1,19 @@
-"""Hardened FastAPI application factory for AeroFlow Dispatch Engine v3.0."""
+"""Hardened FastAPI application factory for AeroFlow Dispatch Engine v8.0."""
 
 from __future__ import annotations
 
-import concurrent.futures
+import asyncio
+from collections import deque
 import hmac
 import json
 import logging
+import math
 import queue
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional
 
-import anyio
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
@@ -30,14 +31,20 @@ from aeroflow.api.security import (
     build_role_dependency,
 )
 from aeroflow.config import AppSettings, load_settings
-from aeroflow.data_store import get_registry_versions, load_airports_with_meta, load_navdata_with_meta
+from aeroflow.data_store import (
+    get_data_chain_manifest,
+    get_registry_versions,
+    load_airports_with_meta,
+    load_navdata_with_meta,
+)
 from aeroflow.engine.layout import compute_layered_layout
 from aeroflow.engine.registry import NodeRegistry
 from aeroflow.engine.runner import DAGExecutionEngine, ExecutionCancelledError, GraphValidationError
 from aeroflow.occ.arinc633 import export_arinc633_xml, parse_arinc633_xml
 from aeroflow.observability import METRICS
-from aeroflow.physics.arinc424 import parse_arinc424_records
+from aeroflow.physics.arinc424 import parse_arinc424_full_132
 from aeroflow.physics.icao_fpl import generate_icao_fpl
+from aeroflow.rules.opsspecs import OpsSpecsEngine
 from aeroflow.security.pki import get_hsm_provider_status, issue_session_token, verify_password
 from aeroflow.storage.db import DispatchStore, SignoffError, set_default_store
 from aeroflow.workers.queue import get_default_worker_queue
@@ -60,6 +67,15 @@ MANDATORY_RELEASE_NODE_TYPES = {
     "ReleaseGate",
     "OFPBuilder",
 }
+
+
+def _require_finite(value: float, field_name: str, *, allow_negative: bool = True) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        raise HTTPException(status_code=400, detail=f"Invalid non-finite numeric value for '{field_name}'.")
+    val = float(value)
+    if not allow_negative and val < 0:
+        raise HTTPException(status_code=400, detail=f"Field '{field_name}' must be non-negative.")
+    return val
 
 
 class LoginPayload(BaseModel):
@@ -91,6 +107,17 @@ class NavaidSyncPayload(BaseModel):
 class Arinc424ImportPayload(BaseModel):
     raw_text: str
     airac_cycle: str = "2613"
+
+
+class AIRACStagePayload(BaseModel):
+    cycle_id: str
+    effective_utc: str
+    expires_utc: str
+    raw_text: str
+
+
+class AIRACActivatePayload(BaseModel):
+    cycle_id: str
 
 
 class SaveReleasePayload(BaseModel):
@@ -131,7 +158,7 @@ class DCSLMCPayload(BaseModel):
     pax_delta: int = 0
     cargo_delta_kg: float = 0.0
     baggage_delta_kg: float = 0.0
-    lmc_threshold_kg: float = 500.0
+    lmc_threshold_kg: Optional[float] = None
     reason: str = "DCS Gate LMC"
 
 
@@ -162,6 +189,44 @@ class ADSBPositionPayload(BaseModel):
     eta_delta_min: int = 0
 
 
+class EFBPilotAckPayload(BaseModel):
+    release_id: str
+    measured_fob_kg: Optional[float] = None
+    pilot_id: Optional[str] = None
+    accepted: bool = True
+    note: str = "EFB PIC acknowledged"
+
+
+class OpsSpecsOverridePayload(BaseModel):
+    level: str = "AIRLINE"
+    key: Optional[str] = None
+    rules: Dict[str, Any]
+    reason: str = ""
+
+
+class CMSCrewRosterPayload(BaseModel):
+    flight_no: str
+    captain_id: str = "PIC-001"
+    first_officer_id: str = "FO-001"
+    crew_size: int = 2
+    rest_facility_class: str = "NONE"
+    prior_rest_hr: float = 12.0
+    report_local_hour: int = 8
+    sectors: int = 1
+    duty_7d_hr: float = 28.0
+    duty_14d_hr: float = 54.0
+    duty_28d_hr: float = 95.0
+    flight_28d_hr: float = 55.0
+    flight_year_hr: float = 520.0
+    weekly_rest_max_hr: float = 48.0
+
+
+class BlastRadiusPayload(BaseModel):
+    airport_icao: Optional[str] = None
+    runway_ident: Optional[str] = None
+    aircraft_reg: Optional[str] = None
+
+
 class Arinc633ImportPayload(BaseModel):
     xml_content: str
 
@@ -169,6 +234,55 @@ class Arinc633ImportPayload(BaseModel):
 class RevokeCertPayload(BaseModel):
     signer_key_id: str
     reason: str = "key_compromise"
+
+
+class _BoundedLoginRateLimiter:
+    """In-memory bounded brute-force guard for /api/auth/login (5 failed attempts / 60s)."""
+
+    def __init__(self, max_attempts: int = 5, window_sec: float = 60.0, max_keys: int = 4096) -> None:
+        self._lock = threading.Lock()
+        self._max_attempts = max_attempts
+        self._window_sec = window_sec
+        self._max_keys = max_keys
+        self._failures: Dict[str, Deque[float]] = {}
+
+    def _prune_key(self, key: str, now: float) -> Deque[float]:
+        dq = self._failures.get(key)
+        if dq is None:
+            return deque()
+        cutoff = now - self._window_sec
+        while dq and dq[0] < cutoff:
+            dq.popleft()
+        if not dq:
+            self._failures.pop(key, None)
+        return dq
+
+    def is_blocked(self, key: str) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            dq = self._prune_key(key, now)
+            return len(dq) >= self._max_attempts
+
+    def record_failure(self, key: str) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if len(self._failures) >= self._max_keys and key not in self._failures:
+                # Evict stale buckets first, then oldest key
+                for k in list(self._failures.keys()):
+                    self._prune_key(k, now)
+                    if len(self._failures) < self._max_keys:
+                        break
+                if len(self._failures) >= self._max_keys:
+                    self._failures.pop(next(iter(self._failures)), None)
+            dq = self._failures.setdefault(key, deque())
+            cutoff = now - self._window_sec
+            while dq and dq[0] < cutoff:
+                dq.popleft()
+            dq.append(now)
+
+    def clear(self, key: str) -> None:
+        with self._lock:
+            self._failures.pop(key, None)
 
 
 def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
@@ -183,12 +297,15 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
     registry = NodeRegistry(PROJECT_ROOT, frozen=cfg.is_production)
     registry.discover()
     engine = DAGExecutionEngine(registry, allow_live_fetch=cfg.allow_live_fetch)
+    login_limiter = _BoundedLoginRateLimiter(max_attempts=5, window_sec=60.0)
 
+    # Share ONE principal resolver (and one OIDCVerifier JWKS cache) across all routes
     resolve_principal = build_principal_resolver(cfg, store)
     any_auth = Depends(resolve_principal)
-    ops_auth = build_role_dependency(cfg, ("ADMIN", "CHIEF_DISPATCHER", "DISPATCHER", "CAPTAIN"), store)
-    admin_ops_auth = build_role_dependency(cfg, ("ADMIN", "CHIEF_DISPATCHER", "DISPATCHER"), store)
-    chief_auth = build_role_dependency(cfg, ("ADMIN", "CHIEF_DISPATCHER"), store)
+    ops_auth = build_role_dependency(cfg, ("ADMIN", "CHIEF_DISPATCHER", "DISPATCHER", "CAPTAIN"), store, resolver=resolve_principal)
+    admin_ops_auth = build_role_dependency(cfg, ("ADMIN", "CHIEF_DISPATCHER", "DISPATCHER"), store, resolver=resolve_principal)
+    chief_auth = build_role_dependency(cfg, ("ADMIN", "CHIEF_DISPATCHER"), store, resolver=resolve_principal)
+    captain_ack_auth = build_role_dependency(cfg, ("ADMIN", "CAPTAIN"), store, resolver=resolve_principal)
 
     application = FastAPI(
         title="AeroFlow Dispatch Engine",
@@ -212,8 +329,42 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
     application.state.registry = registry
     application.state.engine = engine
 
+    @application.get("/healthz")
+    def healthz() -> Dict[str, Any]:
+        """Minimal Kubernetes liveness probe (zero sensitive infrastructure disclosure)."""
+        return {"status": "alive", "version": __version__}
+
+    @application.get("/readyz")
+    def readyz() -> Dict[str, Any]:
+        """Kubernetes readiness probe verifying DB connectivity and DO-200B reference integrity."""
+        db_ok = store.is_ready()
+        do200b = get_data_chain_manifest()
+        integrity_ok = bool(do200b.get("all_valid", True))
+        if not db_ok or not integrity_ok:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "status": "not_ready",
+                    "db_ready": db_ok,
+                    "do200b_valid": integrity_ok,
+                },
+            )
+        return {
+            "status": "ready",
+            "version": __version__,
+            "db_ready": db_ok,
+            "do200b_valid": integrity_ok,
+            "schema_migrations": store.schema_versions(),
+        }
+
     @application.get("/api/health")
     def health() -> Dict[str, Any]:
+        backend_meta = store.backend_info()
+        # Redact internal infrastructure endpoints/credentials from public health payload
+        safe_backend = {
+            "dialect": backend_meta.get("dialect"),
+            "schema_migrations": store.schema_versions(),
+        }
         return {
             "status": "ok",
             "version": __version__,
@@ -225,22 +376,31 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
             "hot_reload_permitted": cfg.hot_reload_permitted,
             "node_count": len(registry.schemas()["nodes"]),
             "storage_engine": cfg.storage_engine_label,
-            "backend": store.backend_info(),
+            "backend": safe_backend,
             "schema_migrations": store.schema_versions(),
             "kernel_sha256": registry.get_code_manifest()["kernel_sha256"],
         }
 
     @application.get("/metrics")
-    def metrics() -> PlainTextResponse:
+    def metrics(principal: Principal = any_auth) -> PlainTextResponse:
         return PlainTextResponse(
             METRICS.render_prometheus(),
             media_type="text/plain; version=0.0.4; charset=utf-8",
         )
 
     @application.post("/api/auth/login")
-    def auth_login(req: LoginPayload) -> Dict[str, Any]:
+    def auth_login(req: LoginPayload, request: Request) -> Dict[str, Any]:
+        client_ip = request.client.host if request.client else "local"
+        rate_key = f"{client_ip}:{req.user_id.strip().lower()}"
+        if login_limiter.is_blocked(rate_key):
+            raise HTTPException(
+                status_code=429,
+                detail="Too many failed login attempts. Try again in 60 seconds.",
+            )
+
         user = next((u for u in cfg.effective_users if u.user_id == req.user_id), None)
         if user is None:
+            login_limiter.record_failure(rate_key)
             raise HTTPException(status_code=401, detail="Invalid user_id or credentials.")
 
         verified = False
@@ -250,8 +410,10 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
             verified = hmac.compare_digest(req.api_key, user.api_key)
 
         if not verified:
+            login_limiter.record_failure(rate_key)
             raise HTTPException(status_code=401, detail="Invalid user_id or credentials.")
 
+        login_limiter.clear(rate_key)
         tok = issue_session_token(
             secret=cfg.effective_session_secret,
             user_id=user.user_id,
@@ -294,6 +456,7 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
             "role": principal.role,
             "license_no": principal.license_no,
             "airline_id": principal.airline_id,
+            "auth_required": cfg.auth_required,
         }
 
     @application.get("/api/nodes")
@@ -340,22 +503,23 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
         req: Arinc424ImportPayload,
         principal: Principal = admin_ops_auth,
     ) -> Dict[str, Any]:
-        parsed = parse_arinc424_records(req.raw_text, airac_cycle=req.airac_cycle)
+        parsed = parse_arinc424_full_132(req.raw_text, airac_cycle=req.airac_cycle)
         rec_cnt = int(parsed["_meta"].get("parsed_records", 0))
         if rec_cnt == 0:
-            raise HTTPException(status_code=400, detail="No valid ARINC 424 (EA/D/ER/PD/PE) records found.")
+            raise HTTPException(status_code=400, detail="No valid ARINC 424-20 (132-byte EA/D/ER/PD/PE/PF/PA/UC) records found.")
         digest = sha256_short(parsed)
         meta = {
             "provider": "arinc424_imported",
-            "mode": "ARINC424_CIFP",
+            "mode": "ARINC424_20_FULL_132",
             "airac_cycle": req.airac_cycle,
             "dataset_version": f"ARINC424-{req.airac_cycle}-{digest[:8]}",
             "content_sha256": digest,
             "synced_at_utc": iso_utc(utc_now()),
             "parsed_records": rec_cnt,
-            "waypoint_count": len(parsed["waypoints"]),
-            "airway_segment_count": len(parsed["airways"]),
-            "procedure_count": len(parsed["procedures"]),
+            "waypoint_count": len(parsed.get("waypoints", {})),
+            "airway_segment_count": len(parsed.get("airways", [])),
+            "procedure_count": len(parsed.get("procedures", {})),
+            "restricted_airspace_count": len(parsed.get("restricted_airspaces", [])),
         }
         store.save_dataset_snapshot("navdata", parsed, meta)
         engine.bump_external_epoch()
@@ -366,10 +530,52 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
             actor_role=principal.role,
             resource_id="navdata",
             airline_id=principal.airline_id,
-            summary=f"Imported {rec_cnt} ARINC 424 records (AIRAC {req.airac_cycle}) -> {meta['dataset_version']}",
+            summary=f"Imported {rec_cnt} ARINC 424-20 records (AIRAC {req.airac_cycle}) -> {meta['dataset_version']}",
             metadata=meta,
         )
         return {"ok": True, "meta": meta}
+
+    @application.post("/api/data/airac/stage")
+    def stage_airac_cycle(
+        req: AIRACStagePayload,
+        principal: Principal = admin_ops_auth,
+    ) -> Dict[str, Any]:
+        """Stage a full ARINC 424-20 AIRAC cycle into persistent dual-cycle DB storage (staged, not yet active)."""
+        parsed = parse_arinc424_full_132(req.raw_text, airac_cycle=req.cycle_id)
+        rec_cnt = int(parsed["_meta"].get("parsed_records", 0))
+        if rec_cnt == 0:
+            raise HTTPException(status_code=400, detail="No valid ARINC 424-20 records in staged AIRAC bundle.")
+        meta = store.stage_airac_cycle(
+            cycle_id=req.cycle_id,
+            effective_utc=req.effective_utc,
+            expires_utc=req.expires_utc,
+            navdata=parsed,
+            actor_id=principal.user_id,
+            airline_id=principal.airline_id,
+        )
+        return {"ok": True, "cycle": meta}
+
+    @application.post("/api/data/airac/activate")
+    def activate_airac_cycle(
+        req: AIRACActivatePayload,
+        principal: Principal = chief_auth,
+    ) -> Dict[str, Any]:
+        """Atomically promote a staged AIRAC cycle to ACTIVE navdata snapshot and invalidate stale caches."""
+        try:
+            res = store.activate_airac_cycle(
+                cycle_id=req.cycle_id,
+                actor_id=principal.user_id,
+                airline_id=principal.airline_id,
+            )
+            engine.bump_external_epoch()
+            engine.clear_cache()
+            return {"ok": True, "cycle": res}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @application.get("/api/data/airac/cycles")
+    def list_airac_cycles(principal: Principal = any_auth) -> Dict[str, Any]:
+        return {"cycles": store.list_airac_cycles()}
 
     @application.post("/api/data/sync/airports")
     def sync_airports(
@@ -388,7 +594,7 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
                 actor_role=principal.role,
                 resource_id="airports",
                 airline_id=principal.airline_id,
-                summary=f"Synced {meta['airport_count']} airports -> {meta['dataset_version']} (SQLite WAL)",
+                summary=f"Synced {meta['airport_count']} airports -> {meta['dataset_version']}",
                 metadata=meta,
             )
             return {"ok": True, "meta": meta}
@@ -412,7 +618,7 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
                 actor_role=principal.role,
                 resource_id="navaids",
                 airline_id=principal.airline_id,
-                summary=f"Synced {meta['navaid_count']} navaids -> {meta['dataset_version']} (SQLite WAL)",
+                summary=f"Synced {meta['navaid_count']} navaids -> {meta['dataset_version']}",
                 metadata=meta,
             )
             return {"ok": True, "meta": meta}
@@ -477,10 +683,9 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
         principal: Principal = ops_auth,
     ) -> StreamingResponse:
         """
-        Real-time Server-Sent Events (SSE) streaming DAG execution endpoint.
-        Submits jobs through the bounded DispatchJobQueue, pushes per-node start/done/error
-        and coupled-solver iteration telemetry live, with client-disconnect cancellation
-        and bounded timeout protection.
+        Real-time Server-Sent Events (SSE) streaming DAG execution endpoint (v8.0 pure async queue).
+        Bridges worker-thread events directly onto the running event loop via `call_soon_threadsafe`
+        so concurrent SSE connections consume zero AnyIO thread-pool slots.
         """
         nodes = req.workflow.get("nodes", [])
         edges = req.workflow.get("edges", [])
@@ -490,6 +695,9 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
             raise HTTPException(status_code=413, detail=f"Workflow exceeds max edge limit ({cfg.max_edges_per_request}).")
 
         worker_queue = get_default_worker_queue()
+        loop = asyncio.get_running_loop()
+        async_ev_queue: asyncio.Queue[Any] = asyncio.Queue()
+        async_sentinel = object()
 
         def _status_for_error(exc: Exception) -> int:
             if isinstance(exc, GraphValidationError):
@@ -498,21 +706,50 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
                 return 404
             return 500
 
-        def _run_job(emit_ev, cancel_ev: threading.Event) -> Dict[str, Any]:
-            return engine.execute(
-                req.workflow,
-                force_recompute=req.force_recompute,
-                reference_utc=req.reference_utc,
-                force_refresh_external=req.force_refresh_external,
-                airline_id=principal.airline_id,
-                on_event=emit_ev,
-                cancel_event=cancel_ev,
-            )
+        def _push_async(item: Any) -> None:
+            try:
+                loop.call_soon_threadsafe(async_ev_queue.put_nowait, item)
+            except RuntimeError:
+                pass
 
-        job_id, ev_queue, cancel_ev, sentinel = worker_queue.submit(
+        def _run_job(emit_ev, cancel_ev: threading.Event) -> Dict[str, Any]:
+            def _dual_emit(ev: Dict[str, Any]) -> None:
+                emit_ev(ev)
+                _push_async(ev)
+
+            try:
+                res = engine.execute(
+                    req.workflow,
+                    force_recompute=req.force_recompute,
+                    reference_utc=req.reference_utc,
+                    force_refresh_external=req.force_refresh_external,
+                    airline_id=principal.airline_id,
+                    on_event=_dual_emit,
+                    cancel_event=cancel_ev,
+                )
+                _push_async({"event": "final", "job_id": job_id_holder[0], "result": res})
+                return res
+            except ExecutionCancelledError:
+                _push_async({"event": "cancelled", "job_id": job_id_holder[0]})
+                raise
+            except Exception as exc:
+                _push_async({
+                    "event": "error",
+                    "job_id": job_id_holder[0],
+                    "status_code": _status_for_error(exc),
+                    "detail": str(exc),
+                })
+                raise
+            finally:
+                _push_async(async_sentinel)
+
+        job_id_holder: List[str] = ["pending"]
+        job_id, _ev_q, cancel_ev, _sentinel = worker_queue.submit(
             _run_job,
             error_status_resolver=_status_for_error,
+            airline_id=principal.airline_id,
         )
+        job_id_holder[0] = job_id
 
         async def event_generator():
             deadline = time.monotonic() + float(cfg.stream_timeout_sec)
@@ -527,13 +764,15 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
                         yield f"data: {json.dumps({'event': 'error', 'job_id': job_id, 'status_code': 504, 'detail': 'Stream execution timed out.'}, ensure_ascii=False)}\n\n"
                         break
                     try:
-                        item = await anyio.to_thread.run_sync(lambda: ev_queue.get(timeout=min(0.25, max(0.05, remain))))
-                    except queue.Empty:
+                        item = await asyncio.wait_for(async_ev_queue.get(), timeout=min(0.25, max(0.05, remain)))
+                    except asyncio.TimeoutError:
                         continue
-                    if item is sentinel:
+                    if item is async_sentinel:
                         break
+                    if isinstance(item, dict) and item.get("job_id") in (None, "pending"):
+                        item = {**item, "job_id": job_id}
                     yield f"data: {json.dumps(item, ensure_ascii=False, default=str)}\n\n"
-                    if isinstance(item, dict) and item.get("event") in ("final", "error"):
+                    if isinstance(item, dict) and item.get("event") in ("final", "error", "cancelled"):
                         break
             finally:
                 cancel_ev.set()
@@ -552,7 +791,7 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
 
     @application.get("/api/jobs/{job_id}")
     def get_job_status(job_id: str, principal: Principal = any_auth) -> Dict[str, Any]:
-        status = get_default_worker_queue().get_job_status(job_id)
+        status = get_default_worker_queue().get_job_status(job_id, airline_id=principal.airline_id)
         if not status:
             raise HTTPException(status_code=404, detail=f"Job not found or evicted: {job_id}")
         return {"ok": True, "job": status}
@@ -680,14 +919,17 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
         req: OverridePayload,
         principal: Principal = chief_auth,
     ) -> Dict[str, Any]:
+        # Bind approver identity strictly to authenticated principal when auth_required=True
+        eff_name = principal.name if cfg.auth_required else (req.approver_name or principal.name)
+        eff_lic = principal.license_no if cfg.auth_required else (req.license_no or principal.license_no)
         try:
             updated = store.add_override(
                 release_id=release_id,
                 check_code=req.check_code,
                 approver_id=principal.user_id,
-                approver_name=req.approver_name or principal.name,
+                approver_name=eff_name,
                 approver_role=principal.role,
-                license_no=req.license_no or principal.license_no,
+                license_no=eff_lic,
                 justification=req.justification,
                 airline_id=principal.airline_id,
             )
@@ -704,9 +946,10 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
         target_role = req.role.strip().upper()
         if target_role not in ("DISPATCHER", "CAPTAIN"):
             raise HTTPException(status_code=400, detail="Sign-off role must be DISPATCHER or CAPTAIN.")
-        # Enforce RBAC separation of duties: CHIEF_DISPATCHER may sign as DISPATCHER; ADMIN may act in dev/admin
+        # Enforce strict CCAR-121.663 separation of duties:
+        # In production mode, ADMIN cannot impersonate a licensed DISPATCHER or CAPTAIN!
         can_sign = (
-            principal.role == "ADMIN"
+            (principal.role == "ADMIN" and not cfg.is_production)
             or principal.role == target_role
             or (principal.role == "CHIEF_DISPATCHER" and target_role == "DISPATCHER")
         )
@@ -715,13 +958,16 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
                 status_code=403,
                 detail=f"RBAC Separation of Duties: principal role '{principal.role}' cannot sign as '{target_role}'.",
             )
+        # Bind legal signer identity strictly to authenticated Principal (prevents body spoofing)
+        eff_name = principal.name if cfg.auth_required else (req.signer_name or principal.name)
+        eff_lic = principal.license_no if cfg.auth_required else (req.license_no or principal.license_no)
         try:
             updated = store.sign_release(
                 release_id=release_id,
                 role=target_role,
                 signer_id=principal.user_id,
-                signer_name=req.signer_name or principal.name,
-                license_no=req.license_no or principal.license_no,
+                signer_name=eff_name,
+                license_no=eff_lic,
                 expected_audit_hash=req.expected_audit_hash,
                 remarks=req.remarks,
                 airline_id=principal.airline_id,
@@ -751,7 +997,7 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
         except SignoffError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    # ---------------- v4.0 ARINC 633-3 XML, X.509 PKI CA/CRL & OCC Event Bus ----------------
+    # ---------------- v4.0+ ARINC 633-3 XML, X.509 PKI CA/CRL & OCC Event Bus ----------------
 
     @application.get("/api/releases/{release_id}/arinc633")
     def get_release_arinc633(release_id: str, principal: Principal = any_auth) -> Response:
@@ -762,7 +1008,7 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
         return Response(content=xml_str, media_type="application/xml; charset=utf-8")
 
     @application.post("/api/occ/arinc633/import")
-    def import_arinc633(req: Arinc633ImportPayload, principal: Principal = ops_auth) -> Dict[str, Any]:
+    def import_arinc633(req: Arinc633ImportPayload, principal: Principal = admin_ops_auth) -> Dict[str, Any]:
         try:
             parsed = parse_arinc633_xml(req.xml_content)
             return {"ok": True, "arinc633": parsed}
@@ -771,17 +1017,31 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
 
     @application.get("/api/pki/ca-bundle")
     def pki_ca_bundle(principal: Principal = any_auth) -> Dict[str, Any]:
+        att = dict(get_hsm_provider_status())
+        # Do not leak raw KMS key IDs or internal TSA URLs to non-admin endpoints
+        att.pop("kms_key_id", None)
+        att.pop("external_rfc3161_tsa_url", None)
         return {
             "root_ca_cert_pem": store.pki.root_ca_pem,
             "issuing_ca_cert_pem": store.pki.issuing_ca_pem,
             "tsa_cert_pem": store.pki.tsa_cert_pem,
             "crl_pem": store.pki.get_crl_pem(),
-            "attestation": get_hsm_provider_status(),
+            "attestation": att,
         }
 
     @application.post("/api/pki/revoke-cert")
     def pki_revoke_cert(req: RevokeCertPayload, principal: Principal = chief_auth) -> Dict[str, Any]:
-        res = store.pki.revoke_signer_certificate(req.signer_key_id, reason=req.reason)
+        try:
+            res = store.pki.revoke_signer_certificate(
+                req.signer_key_id,
+                reason=req.reason,
+                require_existing=True,
+                expected_airline_id=principal.airline_id,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         store.log_audit_event(
             event_type="PKI_CERT_REVOKED",
             actor_id=principal.user_id,
@@ -794,15 +1054,38 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
         return {"ok": True, **res}
 
     @application.post("/api/occ/dcs/lmc")
-    def occ_dcs_lmc(req: DCSLMCPayload, principal: Principal = ops_auth) -> Dict[str, Any]:
+    def occ_dcs_lmc(req: DCSLMCPayload, principal: Principal = admin_ops_auth) -> Dict[str, Any]:
+        cargo_d = _require_finite(req.cargo_delta_kg, "cargo_delta_kg")
+        bag_d = _require_finite(req.baggage_delta_kg, "baggage_delta_kg")
+        rel = store.get_release(req.release_id, airline_id=principal.airline_id)
+        if rel is None:
+            raise HTTPException(status_code=404, detail=f"Release not found: {req.release_id}")
+
+        # Derive server-authoritative LMC cap from OpsSpecs; client may only tighten, never relax!
+        ofp_rel = rel.get("ofp_release") or {}
+        ac_code = str(ofp_rel.get("aircraft_code") or "B737-800")
+        ops_rules = OpsSpecsEngine(store=store).resolve(
+            airline_id=principal.airline_id,
+            aircraft_code=ac_code,
+            airport_icao=str(rel.get("dep_icao") or ""),
+        ).get("rules", {})
+        server_cap = float(ops_rules.get("lmc_max_delta_kg", 500.0))
+        if req.lmc_threshold_kg is not None:
+            client_thresh = _require_finite(req.lmc_threshold_kg, "lmc_threshold_kg", allow_negative=False)
+            if client_thresh <= 0:
+                raise HTTPException(status_code=400, detail="lmc_threshold_kg must be positive.")
+            eff_threshold = min(server_cap, client_thresh)
+        else:
+            eff_threshold = server_cap
+
         try:
             res = store.apply_dcs_lmc(
                 release_id=req.release_id,
                 actor_id=principal.user_id,
                 pax_delta=req.pax_delta,
-                cargo_delta_kg=req.cargo_delta_kg,
-                baggage_delta_kg=req.baggage_delta_kg,
-                lmc_threshold_kg=req.lmc_threshold_kg,
+                cargo_delta_kg=cargo_d,
+                baggage_delta_kg=bag_d,
+                lmc_threshold_kg=eff_threshold,
                 reason=req.reason,
                 airline_id=principal.airline_id,
                 recompute_fn=lambda wf, ref: engine.execute(
@@ -818,7 +1101,7 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @application.post("/api/occ/me/work-orders")
-    def occ_me_work_order(req: MEWorkOrderPayload, principal: Principal = ops_auth) -> Dict[str, Any]:
+    def occ_me_work_order(req: MEWorkOrderPayload, principal: Principal = admin_ops_auth) -> Dict[str, Any]:
         res = store.upsert_me_work_order(
             aircraft_reg=req.aircraft_reg,
             mel_code=req.mel_code,
@@ -836,6 +1119,47 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
     def list_occ_me_work_orders(aircraft_reg: Optional[str] = None, principal: Principal = any_auth) -> Dict[str, Any]:
         return {"work_orders": store.list_me_work_orders(aircraft_reg=aircraft_reg, airline_id=principal.airline_id)}
 
+    @application.post("/api/occ/cms/roster")
+    def occ_cms_roster_upsert(req: CMSCrewRosterPayload, principal: Principal = admin_ops_auth) -> Dict[str, Any]:
+        """Persist Crew Management System (CMS) roster & rolling Part P FDTL duty totals for a flight."""
+        rec = store.upsert_cms_crew_roster(
+            airline_id=principal.airline_id,
+            flight_no=req.flight_no,
+            roster=req.model_dump(),
+            actor_id=principal.user_id,
+        )
+        engine.clear_cache()
+        return {"ok": True, "roster": rec}
+
+    @application.get("/api/occ/cms/roster/{flight_no}")
+    def occ_cms_roster_get(flight_no: str, principal: Principal = any_auth) -> Dict[str, Any]:
+        rec = store.get_cms_crew_roster(airline_id=principal.airline_id, flight_no=flight_no)
+        if rec is None:
+            raise HTTPException(status_code=404, detail=f"CMS roster not found for flight: {flight_no}")
+        return {"ok": True, "roster": rec}
+
+    @application.get("/api/occ/fleet/timeline")
+    def occ_fleet_timeline(limit: int = 80, principal: Principal = any_auth) -> Dict[str, Any]:
+        """Real DB-backed 24-hour fleet timeline across persisted releases, OOOI telemetry, EFB & AFTN states."""
+        return {
+            "ok": True,
+            "airline_id": principal.airline_id,
+            "flights": store.list_fleet_timeline(airline_id=principal.airline_id, limit=min(limit, 200)),
+        }
+
+    @application.post("/api/occ/blast-radius")
+    def occ_blast_radius(req: BlastRadiusPayload, principal: Principal = any_auth) -> Dict[str, Any]:
+        """Query persisted releases impacted by an airport/runway closure or tail AOG/MEL event."""
+        return {
+            "ok": True,
+            **store.compute_blast_radius(
+                airline_id=principal.airline_id,
+                airport_icao=req.airport_icao,
+                runway_ident=req.runway_ident,
+                aircraft_reg=req.aircraft_reg,
+            ),
+        }
+
     @application.post("/api/occ/telemetry/oooi")
     def occ_acars_oooi(req: ACARSOOOIPayload, principal: Principal = ops_auth) -> Dict[str, Any]:
         try:
@@ -852,6 +1176,8 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
 
     @application.post("/api/occ/telemetry/adsb")
     def occ_adsb_position(req: ADSBPositionPayload, principal: Principal = ops_auth) -> Dict[str, Any]:
+        _require_finite(req.lat, "lat")
+        _require_finite(req.lon, "lon")
         try:
             res = store.ingest_adsb_position(
                 release_id=req.release_id,
@@ -871,15 +1197,16 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
     def occ_events(release_id: Optional[str] = None, limit: int = 60, principal: Principal = any_auth) -> Dict[str, Any]:
         return {"events": store.list_occ_events(release_id=release_id, airline_id=principal.airline_id, limit=min(limit, 200))}
 
-    # ---------------- EFB Bidirectional Sync, AFTN State Machine & OpsSpecs (v7.0 Persistent) ----------------
+    # ---------------- EFB Bidirectional Sync, AFTN State Machine & OpsSpecs (v8.0 Hardened) ----------------
 
     @application.post("/api/occ/efb/dispatch-package")
-    def efb_dispatch_package(payload: Dict[str, Any], principal: Principal = ops_auth) -> Dict[str, Any]:
+    def efb_dispatch_package(payload: Dict[str, Any], principal: Principal = admin_ops_auth) -> Dict[str, Any]:
         """
         Generate, persist & dispatch an EFB flight briefing package to cockpit EFB.
-        Pre-flight safety gates (v7.0 Fail-Closed):
+        Pre-flight safety gates (Fail-Closed):
+        - Restricted to DISPATCHER / CHIEF_DISPATCHER / ADMIN.
         - Rejects NO-GO releases (HTTP 400).
-        - Rejects unsigned DRAFT releases — requires at least Dispatcher sign-off before EFB push.
+        - Rejects unsigned DRAFT / AMENDMENT_REQUIRED / AMENDED_SUPERSEDED releases.
         """
         release_id = str(payload.get("release_id") or "").strip()
         if not release_id:
@@ -894,10 +1221,10 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
                 detail=f"Cannot dispatch EFB package for release {release_id}: decision is '{decision}' (must be GO or CAUTION).",
             )
         rel_status = str(rel.get("status") or "DRAFT").upper()
-        if rel_status == "DRAFT":
+        if rel_status not in ("DISPATCHER_SIGNED", "JOINT_RELEASED"):
             raise HTTPException(
                 status_code=400,
-                detail=f"Cannot dispatch EFB package for unsigned DRAFT release {release_id}: Dispatcher sign-off required first.",
+                detail=f"Cannot dispatch EFB package for release {release_id} in status '{rel_status}': signed release required.",
             )
         ofp = rel.get("ofp_release") or {}
         pkg_id = f"EFB-{release_id[-8:].upper()}-V{rel.get('version', 1)}"
@@ -932,33 +1259,39 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
         return {"ok": True, "efb_package": pkg}
 
     @application.post("/api/occ/efb/pilot-ack")
-    def efb_pilot_ack(payload: Dict[str, Any], principal: Principal = ops_auth) -> Dict[str, Any]:
+    def efb_pilot_ack(req: EFBPilotAckPayload, principal: Principal = captain_ack_auth) -> Dict[str, Any]:
         """
         Receive cockpit EFB pilot acknowledgement & measured FOB (kg).
-        Hard safety gate (v7.0): if measured_fob_kg < planned block_fuel_kg, flags
-        `fuel_shortfall=True`, `block_dispatch=True`, `efb_status="FUEL_SHORTFALL_BLOCKED"`,
-        and records an immutable `EFB_FUEL_SHORTFALL` audit event.
+        Hard safety gates (v8.0):
+        - Restricted to CAPTAIN (or ADMIN in dev mode); DISPATCHER cannot forge cockpit ACKs.
+        - Rejects NaN / Infinity / negative measured_fob_kg with HTTP 400.
+        - Binds pilot_id to authenticated principal when auth_required=True.
+        - Flags fuel_shortfall=True & block_dispatch=True whenever measured_fob_kg < planned block_fuel_kg.
         """
-        release_id = str(payload.get("release_id") or "").strip()
+        release_id = req.release_id.strip()
         if not release_id:
             raise HTTPException(status_code=400, detail="release_id is required")
         rel = store.get_release(release_id, airline_id=principal.airline_id)
         if not rel:
             raise HTTPException(status_code=404, detail=f"Release not found: {release_id}")
-        measured_fob = payload.get("measured_fob_kg")
-        measured_fob_val = float(measured_fob) if measured_fob is not None else None
-        pilot_id = str(payload.get("pilot_id") or principal.user_id)
-        accepted = bool(payload.get("accepted", True))
-        pilot_note = str(payload.get("note") or "EFB PIC acknowledged")
 
-        ack = store.record_efb_pilot_ack(
-            airline_id=principal.airline_id,
-            release_id=release_id,
-            pilot_id=pilot_id,
-            measured_fob_kg=measured_fob_val,
-            accepted=accepted,
-            note=pilot_note,
-        )
+        measured_fob_val: Optional[float] = None
+        if req.measured_fob_kg is not None:
+            measured_fob_val = _require_finite(req.measured_fob_kg, "measured_fob_kg", allow_negative=False)
+
+        pilot_id = principal.user_id if cfg.auth_required else (req.pilot_id or principal.user_id)
+        try:
+            ack = store.record_efb_pilot_ack(
+                airline_id=principal.airline_id,
+                release_id=release_id,
+                pilot_id=pilot_id,
+                measured_fob_kg=measured_fob_val,
+                accepted=req.accepted,
+                note=req.note,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         # Fallback check against release OFP block_fuel_kg if no EFB package row existed prior to ack
         ofp_block = (rel.get("ofp_release") or {}).get("block_fuel_kg")
         if ack.get("planned_block_fuel_kg") is None and ofp_block is not None:
@@ -989,7 +1322,7 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
         return {"ok": True, "pilot_ack": ack}
 
     @application.post("/api/occ/aftn/file")
-    def occ_aftn_file(payload: Dict[str, Any], principal: Principal = ops_auth) -> Dict[str, Any]:
+    def occ_aftn_file(payload: Dict[str, Any], principal: Principal = admin_ops_auth) -> Dict[str, Any]:
         rec = store.create_aftn_filing(
             airline_id=principal.airline_id,
             flight_no=str(payload.get("flight_no") or "AFL000"),
@@ -1002,7 +1335,7 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
         return {"ok": True, "filing": rec}
 
     @application.post("/api/occ/aftn/receipt")
-    def occ_aftn_receipt(payload: Dict[str, Any], principal: Principal = ops_auth) -> Dict[str, Any]:
+    def occ_aftn_receipt(payload: Dict[str, Any], principal: Principal = admin_ops_auth) -> Dict[str, Any]:
         try:
             rec = store.apply_aftn_receipt(
                 airline_id=principal.airline_id,
@@ -1026,7 +1359,6 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
         runway_ident: str = "",
         principal: Principal = any_auth,
     ) -> Dict[str, Any]:
-        from aeroflow.rules.opsspecs import OpsSpecsEngine
         return OpsSpecsEngine(store=store).resolve(
             airline_id=principal.airline_id,
             aircraft_code=aircraft_code,
@@ -1036,15 +1368,15 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
         )
 
     @application.post("/api/rules/opsspecs/override")
-    def set_opsspecs_override(payload: Dict[str, Any], principal: Principal = admin_ops_auth) -> Dict[str, Any]:
-        from aeroflow.rules.opsspecs import OpsSpecsEngine
+    def set_opsspecs_override(req: OpsSpecsOverridePayload, principal: Principal = chief_auth) -> Dict[str, Any]:
+        """Restricted strictly to CHIEF_DISPATCHER / ADMIN; rejects non-numeric/NaN rule overrides."""
         try:
             evt = OpsSpecsEngine(store=store).set_override(
-                level=str(payload.get("level") or "AIRLINE"),
-                key=str(payload.get("key") or principal.airline_id),
-                rules=dict(payload.get("rules") or {}),
+                level=req.level,
+                key=req.key or principal.airline_id,
+                rules=dict(req.rules),
                 actor_id=principal.user_id,
-                reason=str(payload.get("reason") or ""),
+                reason=req.reason,
                 airline_id=principal.airline_id,
             )
             engine.clear_cache()
@@ -1054,24 +1386,27 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
 
     @application.get("/api/worm/verify")
     def verify_worm_chain(principal: Principal = admin_ops_auth) -> Dict[str, Any]:
-        """Verify cryptographic cross-release SHA-256 hash chain integrity of the WORM archive."""
-        return {"ok": True, **store.worm.verify_chain()}
+        """Verify tenant-isolated WORM ledger hash chain & local archive integrity."""
+        tenant_ledger = store.verify_tenant_worm_ledger(principal.airline_id)
+        return {
+            "ok": True,
+            "airline_id": principal.airline_id,
+            **tenant_ledger,
+        }
 
     @application.get("/api/system/integrity")
     def system_integrity(principal: Principal = any_auth) -> Dict[str, Any]:
-        """Expose honest runtime status of worker queue, WORM archive, and DO-200B data chain manifest."""
-        from aeroflow.data_store import get_data_chain_manifest
+        """Expose honest runtime status of worker queue, tenant WORM ledger, and DO-200B reference manifest."""
         return {
             "version": __version__,
             "worker_queue": get_default_worker_queue().stats(),
             "worm_archive": {
                 "storage_mode": store.worm.storage_mode,
                 "retention_days": store.worm.retention_days,
-                "chain_verification": store.worm.verify_chain(),
+                "tenant_chain_verification": store.verify_tenant_worm_ledger(principal.airline_id),
             },
             "do200b_data_chain": get_data_chain_manifest(),
         }
-
 
     @application.get("/api/audit/events")
     def audit_events(limit: int = 80, principal: Principal = any_auth) -> Dict[str, Any]:

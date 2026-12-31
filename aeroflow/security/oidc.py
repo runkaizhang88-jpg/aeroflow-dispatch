@@ -72,22 +72,27 @@ class OIDCVerifier:
     def enabled(self) -> bool:
         return bool(self._static_keys or self.issuer)
 
-    def _get_keys(self) -> List[Dict[str, Any]]:
+    def _get_keys(self, *, force_refresh: bool = False) -> List[Dict[str, Any]]:
         if self._static_keys:
             return self._static_keys
         now = time.time()
-        if self._cached_keys and (now - self._cached_at) < self.jwks_ttl_sec:
+        if not force_refresh and self._cached_keys and (now - self._cached_at) < self.jwks_ttl_sec:
+            return self._cached_keys
+        if force_refresh and (now - self._cached_at) < 30.0:
+            # Rate-limit on-demand JWKS refreshes during key rotation to prevent DoS amplification
             return self._cached_keys
         if not self.issuer:
+            return []
+        if not self.issuer.startswith("https://") and not self.issuer.startswith(("http://127.0.0.1", "http://localhost")):
             return []
         try:
             disc_url = f"{self.issuer}/.well-known/openid-configuration"
             with urllib.request.urlopen(disc_url, timeout=5.0) as r:
-                disc = json.loads(r.read().decode("utf-8"))
-            jwks_uri = disc.get("jwks_uri")
-            if jwks_uri:
+                disc = json.loads(r.read(256 * 1024).decode("utf-8"))
+            jwks_uri = str(disc.get("jwks_uri") or "")
+            if jwks_uri and (jwks_uri.startswith("https://") or jwks_uri.startswith(("http://127.0.0.1", "http://localhost"))):
                 with urllib.request.urlopen(jwks_uri, timeout=5.0) as r2:
-                    jwks = json.loads(r2.read().decode("utf-8"))
+                    jwks = json.loads(r2.read(512 * 1024).decode("utf-8"))
                 self._cached_keys = list(jwks.get("keys", []))
                 self._cached_at = now
         except Exception:
@@ -95,7 +100,7 @@ class OIDCVerifier:
         return self._cached_keys
 
     def verify_jwt(self, token: str) -> Optional[Dict[str, Any]]:
-        """Verify asymmetric OIDC JWT signature + standard claims (iss, aud, exp, nbf)."""
+        """Verify asymmetric OIDC JWT signature + standard claims (iss, aud, exp, nbf) with kid rotation support."""
         if not self.enabled:
             return None
         try:
@@ -110,7 +115,11 @@ class OIDCVerifier:
 
             kid = header.get("kid")
             keys = self._get_keys()
-            candidates = [k for k in keys if (not kid or k.get("kid") == kid)] or keys
+            candidates = [k for k in keys if (not kid or k.get("kid") == kid)]
+            if kid and not candidates and not self._static_keys:
+                keys = self._get_keys(force_refresh=True)
+                candidates = [k for k in keys if k.get("kid") == kid]
+            candidates = candidates or keys
             signing_input = f"{h_seg}.{c_seg}".encode("ascii")
             sig = _b64u_decode(s_seg)
 

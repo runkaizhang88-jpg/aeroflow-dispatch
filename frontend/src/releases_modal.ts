@@ -155,6 +155,17 @@ function renderReleasesSplitView(
     `;
   };
 
+  const authLocked = Boolean(state.principal?.auth_required);
+  const lockAttr = authLocked ? 'readonly title="服务端已启用身份强绑定：签字姓名与执照号由登录态令牌强制裁决"' : "";
+  const captDefaultName =
+    authLocked || role === "CAPTAIN"
+      ? state.principal?.name || "CAPT. ON DUTY"
+      : "CAPT. A. CHEN";
+  const captDefaultLic =
+    authLocked || role === "CAPTAIN"
+      ? state.principal?.license_no || "CAAC-ATPL-30119"
+      : "CAAC-ATPL-30119";
+
   const dispPanel = dispSign
     ? renderSignedCard("1. 飞行签派员签字 (DISPATCHER)", dispSign)
     : `
@@ -172,8 +183,8 @@ function renderReleasesSplitView(
             ? `
               <div class="signoff-form" data-role="DISPATCHER">
                 <div class="signoff-inputs">
-                  <input class="field-input" id="disp-name" placeholder="签派员姓名" value="${esc(state.principal?.name || "DISPATCHER ON DUTY")}" />
-                  <input class="field-input" id="disp-lic" placeholder="签派员执照号" value="${esc(state.principal?.license_no || "CAAC-FD-88201")}" />
+                  <input class="field-input" id="disp-name" placeholder="签派员姓名" value="${esc(state.principal?.name || "DISPATCHER ON DUTY")}" ${lockAttr} />
+                  <input class="field-input" id="disp-lic" placeholder="签派员执照号" value="${esc(state.principal?.license_no || "CAAC-FD-88201")}" ${lockAttr} />
                 </div>
                 <input class="field-input" id="disp-rem" placeholder="放行批注（可选）" value="CCAR-121 DISPATCH RELEASE VERIFIED" />
                 <button type="button" class="btn btn-primary" id="btn-sign-disp">X.509 + RFC 3161 签派员签字</button>
@@ -203,8 +214,8 @@ function renderReleasesSplitView(
             ? `
               <div class="signoff-form" data-role="CAPTAIN">
                 <div class="signoff-inputs">
-                  <input class="field-input" id="capt-name" placeholder="责任机长姓名" value="CAPT. A. CHEN" />
-                  <input class="field-input" id="capt-lic" placeholder="航线运输执照号 (ATPL)" value="CAAC-ATPL-30119" />
+                  <input class="field-input" id="capt-name" placeholder="责任机长姓名" value="${esc(captDefaultName)}" ${lockAttr} />
+                  <input class="field-input" id="capt-lic" placeholder="航线运输执照号 (ATPL)" value="${esc(captDefaultLic)}" ${lockAttr} />
                 </div>
                 <input class="field-input" id="capt-rem" placeholder="机长接受放行批注（可选）" value="PIC CONCURS WITH JOINT DISPATCH RELEASE" />
                 <button type="button" class="btn btn-primary" id="btn-sign-capt">X.509 + RFC 3161 机长联合签字</button>
@@ -338,6 +349,30 @@ function renderReleasesSplitView(
           ${dispPanel}
           ${captPanel}
         </div>
+
+        ${
+          (selected.lmc_amendments || []).length > 0
+            ? `
+            <div class="override-box" style="margin-top:10px">
+              <div class="insp-card-head" style="margin-bottom:6px">Immutable Post-Signoff DCS LMC Ledger (Original Signed OFP Unmodified)</div>
+              ${(selected.lmc_amendments || [])
+                .map(
+                  (m) => `
+                  <div class="strip-row">
+                    <span>
+                      <span class="mono-chip">${esc(m.lmc_id)}</span>
+                      ΔPAX ${m.pax_delta >= 0 ? "+" : ""}${m.pax_delta} · ΔCARGO ${m.cargo_delta_kg >= 0 ? "+" : ""}${m.cargo_delta_kg}kg · ΔZFW ${m.zfw_delta_kg >= 0 ? "+" : ""}${m.zfw_delta_kg}kg (TOW ${Math.round(m.new_tow_kg)}kg)
+                    </span>
+                    <span>
+                      ${m.pic_reack_required ? `<span class="tag-chip danger">PIC RE-ACK REQUIRED</span>` : `<span class="tag-chip ok">IN-ENVELOPE</span>`}
+                      <span style="font-size:10px;color:var(--ink-3);margin-left:6px">${esc(shortUtc(m.created_at_utc))}</span>
+                    </span>
+                  </div>`
+                )
+                .join("")}
+            </div>`
+            : ""
+        }
 
         ${ffPanel}
       </div>
@@ -477,7 +512,7 @@ function renderAuditLogView(events: AuditEventRecord[]): void {
     .join("");
   getDom().releasesModalBody.innerHTML = `
     <div class="table-scroll">
-      <div class="insp-card-head">Persistent SQLite WAL Security, PKI &amp; Operational Audit Events</div>
+      <div class="insp-card-head">Persistent Tenant-Isolated Security, PKI &amp; Operational Audit Events</div>
       <table class="prov-table">
         <thead>
           <tr><th>TIMESTAMP</th><th>EVENT</th><th>ACTOR / ROLE</th><th>RESOURCE</th><th>SUMMARY</th></tr>

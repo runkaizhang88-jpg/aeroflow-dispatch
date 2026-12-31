@@ -31,6 +31,8 @@ class FuelPolicyNode(DispatchNode):
         {"name": "payload_manifest", "type": "PAYLOAD_MANIFEST", "label": "业载舱单"},
         {"name": "route_nav", "type": "ROUTE_NAV", "label": "航路领航"},
         {"name": "altn_policy", "type": "ALTN_POLICY", "label": "备降政策"},
+        {"name": "wx_data", "type": "WX_DATA", "label": "航空气象 (可选 DEST1)", "optional": True},
+        {"name": "notam_data", "type": "NOTAM_DATA", "label": "航行通告 (可选 DEST1)", "optional": True},
     ]
     OUTPUTS = [{"name": "fuel_plan", "type": "FUEL_PLAN", "label": "燃油解算"}]
     PARAMS = [
@@ -40,8 +42,8 @@ class FuelPolicyNode(DispatchNode):
             "type": "select",
             "default": "INTL_5PCT",
             "options": [
-                {"value": "DOMESTIC_FIXED", "label": "CCAR 国内标准 (5% 航程油, ≥5min)"},
-                {"value": "INTL_5PCT", "label": "ICAO Annex 6 国际标准 (5% Trip)"},
+                {"value": "DOMESTIC_FIXED", "label": "CCAR 国内标准 (5% 航程油 + 45min 巡航储备)"},
+                {"value": "INTL_5PCT", "label": "ICAO Annex 6 国际标准 (5% Trip + 30min 等待储备)"},
                 {"value": "ERA_3PCT", "label": "3% ERA / 统计不可预期油量 (3% Trip)"},
                 {"value": "CONSERVATIVE_10PCT", "label": "高风险保守策略 (10% Trip)"},
                 {"value": "ISOLATED_2HR", "label": "CCAR-121.645 孤立机场 (2h 巡航备油)"},
@@ -57,6 +59,13 @@ class FuelPolicyNode(DispatchNode):
         {"name": "apply_tankering", "label": "自动采纳经济背油建议", "type": "boolean", "default": False},
     ]
 
+    def cache_key_extras(self, params: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any]:
+        from aeroflow.rules.opsspecs import get_default_opsspecs_engine
+
+        aid = str((context or {}).get("airline_id") or "DEFAULT")
+        ops = get_default_opsspecs_engine().resolve(airline_id=aid)
+        return {"opsspecs_sha": ops["ruleset_sha256"]}
+
     def execute(
         self,
         inputs: Dict[str, Any],
@@ -68,6 +77,8 @@ class FuelPolicyNode(DispatchNode):
         manifest = inputs["payload_manifest"]
         route = inputs["route_nav"]
         altn = inputs["altn_policy"]
+        wx_in = inputs.get("wx_data") or {}
+        notam_in = inputs.get("notam_data") or {}
 
         from aeroflow.rules.opsspecs import get_default_opsspecs_engine
 
@@ -84,11 +95,13 @@ class FuelPolicyNode(DispatchNode):
 
         rule = str(params.get("contingency_rule", "INTL_5PCT"))
         isolated = rule == "ISOLATED_2HR"
+        domestic_45min = rule == "DOMESTIC_FIXED"
         pct = {"DOMESTIC_FIXED": 0.05, "INTL_5PCT": 0.05, "ERA_3PCT": 0.03, "CONSERVATIVE_10PCT": 0.10, "ISOLATED_2HR": 0.05}.get(rule, 0.05)
-        # Honor carrier/fleet/airport OpsSpecs contingency floor when stricter than default 5%
         ops_cont_min = float(ops_rules.get("contingency_min_pct", 0.05))
         if rule != "ERA_3PCT" and ops_cont_min > pct:
             pct = ops_cont_min
+        ops_finres_min = max(30, int(ops_rules.get("final_reserve_min", 30)))
+        finres_min = max(45, ops_finres_min) if domestic_45min else ops_finres_min
 
         gov_slot = altn.get("governing_altn_slot", "ALTN1")
         gov_icao = altn.get("governing_altn_icao", route["altn"]["icao"])
@@ -118,9 +131,28 @@ class FuelPolicyNode(DispatchNode):
             isolated_aerodrome=isolated,
             apu_ground_min=apu_min,
             fuel_temp_c=fuel_temp_c,
+            final_reserve_min=finres_min,
+            domestic_cruise_reserve=domestic_45min,
         )
 
+        # Evaluate real DEST_1 weather & NOTAM gate (never hardcoded True!)
         redispatch_dest1 = task.get("redispatch_dest1") or route.get("redispatch_dest1")
+        dest1_wx_ok = bool(altn.get("dest1_wx_ok", True))
+        if redispatch_dest1 is not None:
+            d1_icao = str(redispatch_dest1.get("icao") or "").upper()
+            d1_notam = (notam_in.get("by_airport") or {}).get(d1_icao, {})
+            if d1_notam.get("runway_closed"):
+                dest1_wx_ok = False
+            d1_wx = wx_in.get("dest1")
+            if d1_wx is not None:
+                d1_valid = bool(d1_wx.get("is_valid", False))
+                d1_vis = int(d1_wx.get("eta_vis_m", d1_wx.get("vis_m", 0)))
+                d1_ceil = int(d1_wx.get("eta_ceiling_m", d1_wx.get("ceiling_m", 0)))
+                min_vis = int(redispatch_dest1.get("landing_min_vis_m", 800)) + 800
+                min_ceil = int(redispatch_dest1.get("landing_min_ceiling_m", 60)) + 60
+                if (not d1_valid) or d1_vis < min_vis or d1_ceil < min_ceil:
+                    dest1_wx_ok = False
+
         redispatch_req = bool(params.get("enable_redispatch", False)) and bool(redispatch_dest1)
         redispatch_dp: Optional[Dict[str, Any]] = None
         redispatch_frac = 1.0
@@ -134,6 +166,7 @@ class FuelPolicyNode(DispatchNode):
                 std_trip_kg=float(base_plan["trip_kg"]),
                 altn2_fuel_kg=float(base_plan["alternate_kg"]),
                 final_reserve_kg=float(base_plan["final_reserve_kg"]),
+                dest1_wx_ok=dest1_wx_ok,
             )
             if redispatch_dp.get("optimized"):
                 redispatch_frac = float(redispatch_dp["effective_contingency_frac"])
@@ -157,6 +190,8 @@ class FuelPolicyNode(DispatchNode):
                 isolated_aerodrome=isolated,
                 apu_ground_min=apu_min,
                 fuel_temp_c=fuel_temp_c,
+                final_reserve_min=finres_min,
+                domestic_cruise_reserve=domestic_45min,
             )
             if redispatch_active
             else base_plan

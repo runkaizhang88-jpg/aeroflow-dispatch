@@ -192,19 +192,28 @@ def optimize_step_climb(
     mtow = float(lim["mtow_kg"])
 
     weight_ratio = est_tow_kg / max(mtow, 1.0)
-    candidate_step_fl = min(max_fl, int(step_fl_override) if step_fl_override else (planned_fl + 20))
+    # Estimate aircraft weight at the 48% step-climb point (~half of trip fuel burned)
+    est_mid_burn_kg = float(perf["cruise_fuel_burn_kg_hr"]) * (route_dist_nm * 0.48 / max(440.0 + avg_wind_kt, 280.0))
+    oew_floor = float(aircraft.get("effective", {}).get("oew_kg", lim["oew_kg"]))
+    est_mid_mass_kg = max(oew_floor, est_tow_kg - est_mid_burn_kg)
+    mach_ref = float(perf.get("mach_lrc", 0.78))
+    buffet_mid = compute_1_3g_buffet_ceiling(aircraft, est_mid_mass_kg, mach_ref)
+    max_fl_aerodynamic = min(max_fl, int(buffet_mid["max_fl_buffet"]))
 
-    if force_disable or route_dist_nm < 850 or candidate_step_fl <= planned_fl or planned_fl >= max_fl:
+    candidate_step_fl = min(max_fl_aerodynamic, int(step_fl_override) if step_fl_override else (planned_fl + 20))
+
+    if force_disable or route_dist_nm < 850 or candidate_step_fl <= planned_fl or planned_fl >= max_fl_aerodynamic:
         return {
             "step_climb_recommended": False,
             "initial_fl": planned_fl,
             "step_fl": planned_fl,
             "step_at_frac": None,
             "est_fuel_saved_kg": 0,
-            "summary": f"Constant FL{planned_fl} optimal (leg {route_dist_nm:.0f} NM)",
+            "buffet_ceiling_fl_at_step": buffet_mid["max_fl_buffet"],
+            "summary": f"Constant FL{planned_fl} optimal (leg {route_dist_nm:.0f} NM, 1.3g max FL{buffet_mid['max_fl_buffet']})",
         }
 
-    mid_opt_fl = opt_fl + round((0.86 - weight_ratio) * 80)
+    mid_opt_fl = min(max_fl_aerodynamic, int(buffet_mid["opt_fl_dynamic"]) or (opt_fl + round((0.86 - weight_ratio) * 80)))
     wind_bonus_kt = 0.0
     if levels_by_fl and str(candidate_step_fl) in levels_by_fl and str(planned_fl) in levels_by_fl:
         from aeroflow.adapters.open_meteo import project_wind_on_track
@@ -231,7 +240,8 @@ def optimize_step_climb(
             "step_at_frac": 0.48,
             "est_fuel_saved_kg": net_saved_kg,
             "wind_delta_kt": round(wind_bonus_kt, 1),
-            "summary": f"Step FL{planned_fl}->FL{candidate_step_fl} @ 48% leg (saves ~{net_saved_kg} kg)",
+            "buffet_ceiling_fl_at_step": buffet_mid["max_fl_buffet"],
+            "summary": f"Step FL{planned_fl}->FL{candidate_step_fl} @ 48% leg (saves ~{net_saved_kg} kg; 1.3g max FL{buffet_mid['max_fl_buffet']})",
         }
     return {
         "step_climb_recommended": False,
@@ -240,6 +250,7 @@ def optimize_step_climb(
         "step_at_frac": None,
         "est_fuel_saved_kg": 0,
         "wind_delta_kt": round(wind_bonus_kt, 1),
+        "buffet_ceiling_fl_at_step": buffet_mid["max_fl_buffet"],
         "summary": f"Constant FL{planned_fl} preferred (step gain {net_saved_kg:+d} kg)",
     }
 
@@ -465,13 +476,16 @@ def solve_iterative_fuel_plan(
     apu_ground_min: float = 25.0,
     fuel_temp_c: float = 15.0,
     trim_tank_drag_saving_pct: float = 0.0,
+    final_reserve_min: int = 30,
+    domestic_cruise_reserve: bool = False,
 ) -> Dict[str, Any]:
     """
-    Fixed-point iterative fuel solver accounting for:
-    - Tail-specific Performance Factor (PF aging burn multiplier)
-    - Weight-to-burn feedback + climb/descent multi-level winds + Trim Tank cruise drag savings
-    - Step-climb savings & dynamic CCAR-121.631 Redispatch DP contingency
-    - 3% ERA / SCF contingency or Isolated Aerodrome 2-hour cruise reserve
+    Fixed-point iterative fuel solver (v8.0) accounting for:
+    - Live 2,000-ft altitude-step `integrate_climb_descent_profile` (replacing static scalars)
+    - Tail-specific Performance Factor (PF) + ISA temperature SFC sensitivity + Trim Tank cruise drag savings
+    - Weight-to-burn feedback + multi-step climb savings preserved in 4D leg integration
+    - CCAR-121.643 Domestic 45-min cruise reserve vs ICAO/CCAR-121.645 International 30-min holding reserve
+      (dynamically scaled by forecasted landing mass)
     - Temperature-dependent Jet A-1 density & volumetric tank limit enforcement
     """
     perf = aircraft["performance"]
@@ -484,16 +498,31 @@ def solve_iterative_fuel_plan(
     hold_burn_hr = float(perf["holding_fuel_kg_hr"])
     pf_mult = 1.0 + float(eff.get("performance_factor_pct", 0.0)) / 100.0
     trim_mult = max(0.97, 1.0 - max(0.0, float(trim_tank_drag_saving_pct)) / 100.0)
-    mel_burn_mult = float(eff["cruise_burn_multiplier"]) * pf_mult * trim_mult
+    isa_dev_c = float(route.get("isa_dev_c", 0.0))
+    # Jet engine SFC & TAS-Mach sensitivity to high-altitude ISA deviation (~+0.32% burn per +1°C ΔISA)
+    isa_burn_mult = max(0.94, min(1.09, 1.0 + 0.0032 * isa_dev_c))
+    mel_burn_mult = float(eff["cruise_burn_multiplier"]) * pf_mult * trim_mult * isa_burn_mult
     ci_fl_mult = float(route["ci_fl_burn_mult"])
 
     climb_wind_kt = float(route.get("climb_wind_comp_kt", route.get("wind_comp_kt", 0.0)))
     descent_wind_kt = float(route.get("descent_wind_comp_kt", route.get("wind_comp_kt", 0.0)))
-    climb_wind_mult = max(0.90, min(1.12, 1.0 - climb_wind_kt / 900.0))
-    descent_wind_mult = max(0.92, min(1.10, 1.0 - descent_wind_kt / 1100.0))
+    target_fl = int(route.get("effective_fl", lim.get("opt_cruise_fl", 350)))
+    dep_elev_ft = float((route.get("dep") or {}).get("elev_ft", 0.0))
+    dest_elev_ft = float((route.get("dest") or {}).get("elev_ft", 0.0))
 
-    climb_fuel = float(perf["climb_fuel_kg"]) * mel_burn_mult * climb_wind_mult
-    descent_fuel = float(perf["descent_fuel_kg"]) * descent_wind_mult
+    # Live 2,000-ft stepped climb/descent integration (wired directly from integrate_climb_descent_profile)
+    cd_prof = integrate_climb_descent_profile(
+        aircraft=aircraft,
+        start_mass_kg=max(est_zfw_kg + 4000.0, ref_mass * 0.95),
+        cruise_fl=target_fl,
+        dep_elev_ft=dep_elev_ft,
+        dest_elev_ft=dest_elev_ft,
+        isa_dev_c=isa_dev_c,
+        climb_wind_kt=climb_wind_kt,
+        descent_wind_kt=descent_wind_kt,
+    )
+    climb_fuel = float(cd_prof["climb_fuel_kg"]) * float(eff["cruise_burn_multiplier"]) * pf_mult
+    descent_fuel = float(cd_prof["descent_fuel_kg"])
     cruise_hr = float(route["cruise_min"]) / 60.0
     altn_eet_min = float(altn_eet_override_min if altn_eet_override_min is not None else route["altn_eet_min"])
     altn_hr = altn_eet_min / 60.0 if (alternate_required and not isolated_aerodrome) else 0.0
@@ -508,10 +537,18 @@ def solve_iterative_fuel_plan(
         + apu_burn_kg * 0.35
     )
 
+    finres_hr = max(0.5, float(final_reserve_min) / 60.0)
     if isolated_aerodrome:
         final_reserve = base_burn_hr * 2.0 * mel_burn_mult
+        reserve_policy = "ISOLATED_2HR_CRUISE"
+    elif domestic_cruise_reserve:
+        # CCAR-121.643: 45 min at normal cruise consumption (or OpsSpecs higher floor)
+        final_reserve = base_burn_hr * max(0.75, finres_hr) * mel_burn_mult
+        reserve_policy = f"CCAR121_DOMESTIC_{max(45, int(final_reserve_min))}MIN_CRUISE"
     else:
-        final_reserve = hold_burn_hr * 0.5
+        # ICAO Annex 6 / CCAR-121.645: 30 min holding at 1,500 ft above destination/alternate
+        final_reserve = hold_burn_hr * finres_hr
+        reserve_policy = f"ICAO_INTL_{int(final_reserve_min)}MIN_HOLD"
 
     min_contingency = hold_burn_hr * (5.0 / 60.0)
 
@@ -519,13 +556,15 @@ def solve_iterative_fuel_plan(
     opt_fl = int(lim.get("opt_cruise_fl", 350))
     fl_pen_per_kft = float(perf.get("fl_burn_penalty_per_1000ft", 0.015))
     ci_frac = max(0.0, min(1.0, float(route.get("cost_index", 35)) / 100.0))
-    # Transonic drag-rise specific-range law: above LRC, hourly fuel flow rises faster than TAS
-    ci_only_mult = 1.0 + 0.095 * (ci_frac ** 1.35)
+    # Econ Mach transonic drag-rise specific-range law coupled with headwind/tailwind
+    avg_wind_kt = float(route.get("wind_comp_kt", 0.0))
+    wind_econ_adj = max(0.985, min(1.025, 1.0 - (avg_wind_kt / 3500.0)))
+    ci_only_mult = (1.0 + 0.095 * (ci_frac ** 1.35)) * wind_econ_adj
 
     def _integrate_4d_trip_fuel(init_tow_kg: float) -> Tuple[float, List[int], float]:
         """
         True 4D leg-by-leg variable-mass numerical fuel integration (RK2 midpoint step)
-        along RouteNavlog waypoints, keeping FuelPolicy duration 100% consistent with RouteNavlog EET.
+        with ISA temperature sensitivity, stepped climb/descent energy, and step-climb savings.
         """
         if len(navlog) < 2:
             mid_mass = init_tow_kg - 0.5 * (climb_fuel + base_burn_hr * cruise_hr * ci_fl_mult * mel_burn_mult + descent_fuel)
@@ -535,7 +574,7 @@ def solve_iterative_fuel_plan(
 
         m_cur = init_tow_kg
         total_burn = 0.0
-        leg_burns: List[int] = [0]  # DEP fix = 0 burn
+        leg_burns: List[int] = [0]
         w_mult_sum = 0.0
         w_mult_hrs = 0.0
 
@@ -543,38 +582,35 @@ def solve_iterative_fuel_plan(
             phase = str(lg.get("phase", "CRZ")).upper()
             leg_hr = max(0.0, float(lg.get("leg_min", 0.0)) / 60.0)
             leg_fl = int(lg.get("fl", route.get("effective_fl", opt_fl)))
+            leg_isa_c = float(lg.get("isa_dev_c", isa_dev_c))
+            leg_isa_mult = max(0.94, min(1.09, 1.0 + 0.0032 * leg_isa_c)) / isa_burn_mult
 
-            # Instantaneous mass sensitivity factor at leg start
             w_mult_0 = max(0.82, min(1.30, 1.0 + ((m_cur - ref_mass) / 1000.0) * sens))
             if phase == "CLB":
-                # Mass-adjusted climb phase fuel (scales with leg duration vs nominal climb_time_min)
-                nom_clb_hr = max(0.15, float(perf.get("climb_time_min", 21)) / 60.0)
+                nom_clb_hr = max(0.15, float(cd_prof["climb_time_min"]) / 60.0)
                 clb_scale = max(0.65, min(1.65, leg_hr / nom_clb_hr)) if leg_hr > 0 else 1.0
-                # Blend fixed climb energy + excess cruise portion if CLB fix is far from DEP
                 if leg_hr <= nom_clb_hr * 1.15:
                     b0 = climb_fuel * w_mult_0 * max(0.75, clb_scale ** 0.5)
                 else:
                     extra_hr = leg_hr - nom_clb_hr
                     fl_mult = 1.0 + fl_pen_per_kft * (abs(leg_fl - opt_fl) / 10.0)
-                    b0 = climb_fuel * w_mult_0 + base_burn_hr * extra_hr * ci_only_mult * fl_mult * mel_burn_mult * w_mult_0
+                    b0 = climb_fuel * w_mult_0 + base_burn_hr * extra_hr * ci_only_mult * fl_mult * mel_burn_mult * leg_isa_mult * w_mult_0
                 b_leg = b0
             elif phase == "DEST":
-                # Descent + approach phase fuel
-                nom_des_hr = max(0.15, float(perf.get("descent_time_min", 19)) / 60.0)
+                nom_des_hr = max(0.15, float(cd_prof["descent_time_min"]) / 60.0)
                 if leg_hr <= nom_des_hr * 1.25:
                     b_leg = descent_fuel * max(0.85, w_mult_0 ** 0.5)
                 else:
                     extra_hr = leg_hr - nom_des_hr
                     fl_mult = 1.0 + fl_pen_per_kft * (abs(int(route.get("effective_fl", opt_fl)) - opt_fl) / 10.0)
-                    b_leg = descent_fuel + base_burn_hr * extra_hr * ci_only_mult * fl_mult * mel_burn_mult * w_mult_0
+                    b_leg = descent_fuel + base_burn_hr * extra_hr * ci_only_mult * fl_mult * mel_burn_mult * leg_isa_mult * w_mult_0
             else:
-                # Cruise / Step-Climb / DES segment: RK2 midpoint variable-mass integration
                 fl_mult = 1.0 + fl_pen_per_kft * (abs(leg_fl - opt_fl) / 10.0)
-                rate_0 = base_burn_hr * ci_only_mult * fl_mult * mel_burn_mult * w_mult_0
+                rate_0 = base_burn_hr * ci_only_mult * fl_mult * mel_burn_mult * leg_isa_mult * w_mult_0
                 b_est = rate_0 * leg_hr
                 m_mid = max(ref_mass * 0.55, m_cur - 0.5 * b_est)
                 w_mult_mid = max(0.82, min(1.30, 1.0 + ((m_mid - ref_mass) / 1000.0) * sens))
-                rate_mid = base_burn_hr * ci_only_mult * fl_mult * mel_burn_mult * w_mult_mid
+                rate_mid = base_burn_hr * ci_only_mult * fl_mult * mel_burn_mult * leg_isa_mult * w_mult_mid
                 b_leg = rate_mid * leg_hr
                 w_mult_sum += w_mult_mid * leg_hr
                 w_mult_hrs += leg_hr
@@ -583,8 +619,10 @@ def solve_iterative_fuel_plan(
             total_burn += b_leg
             leg_burns.append(round(b_leg))
 
+        # Apply planned step-climb aerodynamic savings when step climb was evaluated independently
+        effective_step_save = min(max(0.0, step_climb_saving_kg), total_burn * 0.06)
         avg_wm = (w_mult_sum / w_mult_hrs) if w_mult_hrs > 0 else max(0.82, min(1.30, 1.0 + ((init_tow_kg - ref_mass) / 1000.0) * sens))
-        return max(400.0, total_burn), leg_burns, avg_wm
+        return max(400.0, total_burn - effective_step_save), leg_burns, avg_wm
 
     trip_kg = climb_fuel + base_burn_hr * cruise_hr * ci_fl_mult * mel_burn_mult + descent_fuel - max(0.0, step_climb_saving_kg)
     altn_kg = (base_burn_hr * 0.92 * altn_hr + 220.0) if (alternate_required and not isolated_aerodrome) else 0.0
@@ -598,6 +636,11 @@ def solve_iterative_fuel_plan(
         init_tow = est_zfw_kg + takeoff_fuel
 
         new_trip, leg_burns_kg, weight_burn_mult = _integrate_4d_trip_fuel(init_tow)
+        # Forecasted landing-mass scaling for holding reserve (heavier landing weight = higher hold burn)
+        est_lw = max(est_zfw_kg, init_tow - new_trip)
+        lw_mult = max(0.85, min(1.22, 1.0 + ((est_lw - ref_mass * 0.88) / 1000.0) * sens * 0.75))
+        if not isolated_aerodrome and not domestic_cruise_reserve:
+            final_reserve = hold_burn_hr * finres_hr * lw_mult
         new_altn = (base_burn_hr * 0.92 * weight_burn_mult * altn_hr + 220.0) if (alternate_required and not isolated_aerodrome) else 0.0
         new_cont = max(min_contingency, new_trip * contingency_pct * max(0.25, min(1.0, redispatch_contingency_frac)))
 
@@ -630,6 +673,7 @@ def solve_iterative_fuel_plan(
         "contingency_kg": round(contingency_kg),
         "alternate_kg": round(altn_kg),
         "final_reserve_kg": round(final_reserve),
+        "final_reserve_policy": reserve_policy,
         "extra_kg": round(extra_fuel_kg),
         "isolated_aerodrome": isolated_aerodrome,
         "min_takeoff_fuel_kg": round(min_takeoff_fuel),
@@ -646,9 +690,12 @@ def solve_iterative_fuel_plan(
         "within_tank_limit": within_tank,
         "endurance_min": endurance_min,
         "performance_factor_pct": float(eff.get("performance_factor_pct", 0.0)),
+        "isa_burn_multiplier": round(isa_burn_mult, 4),
         "weight_burn_multiplier": round(weight_burn_mult, 4),
         "total_burn_multiplier": round(ci_fl_mult * mel_burn_mult * weight_burn_mult, 4),
         "step_climb_saving_kg": round(step_climb_saving_kg),
+        "climb_descent_profile": cd_prof,
+        "climb_descent_mode": "STEPPED_2000FT_INTEGRATION",
         "fuel_integration_mode": "4D_LEG_VARIABLE_MASS" if len(navlog) >= 2 else "CRUISE_BULK",
         "leg_burns_kg": leg_burns_kg,
         "convergence_iterations": iterations,

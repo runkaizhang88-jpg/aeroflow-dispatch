@@ -51,6 +51,22 @@ def _find_text(elem: ET.Element, local_names: List[str]) -> Optional[str]:
     return None
 
 
+def _find_distance_meters(elem: ET.Element, local_names: List[str]) -> Optional[int]:
+    """Extract numeric runway distance and convert uom='FT' to meters (* 0.3048) deterministically."""
+    for child in elem.iter():
+        if _local_tag(child.tag) in local_names and child.text and child.text.strip():
+            raw = child.text.strip()
+            try:
+                val = float(raw)
+            except ValueError:
+                continue
+            uom = str(child.attrib.get("uom") or child.attrib.get("unit") or "M").strip().upper()
+            if uom in ("FT", "FEET"):
+                return round(val * 0.3048)
+            return round(val)
+    return None
+
+
 def _extract_polygon(elem: ET.Element) -> List[List[float]]:
     """Extract GML posList or pos coordinate pairs (lat, lon) if present in an Airspace TimeSlice."""
     pos_list = _find_text(elem, ["posList"])
@@ -91,7 +107,8 @@ def parse_aixm51_digital_notams(
     Parse AIXM 5.1 XML Digital NOTAM message(s) into deterministic AeroFlow NOTAM state objects.
     Every returned item carries `classification_mode="AIXM_5_1_STATE_MACHINE"` and
     `requires_manual_verification=False` (100% deterministic, zero NLP false-negative risk).
-    Supports optional `[window_start_utc, window_end_utc]` exposure overlap evaluation.
+    Supports optional `[window_start_utc, window_end_utc]` exposure overlap evaluation and
+    explicit AIXM unit-of-measure (`uom="FT"` -> meters) conversion.
     """
     ref_dt = reference_utc or datetime.now(timezone.utc)
     win_start = window_start_utc or ref_dt
@@ -129,8 +146,8 @@ def parse_aixm51_digital_notams(
             status = (_find_text(ts, ["operationalStatus", "status", "availability"]) or "LIMITED").upper()
             navaid_type = (_find_text(ts, ["type"]) or "").upper()
             note = _find_text(ts, ["note", "annotation", "text"]) or f"AIXM 5.1 {ltag} {status}"
-            lda_txt = _find_text(ts, ["declaredDistanceValue", "landingDistanceAvailable", "lda"])
-            tora_txt = _find_text(ts, ["takeoffRunAvailable", "tora"])
+            lda_m_val = _find_distance_meters(ts, ["declaredDistanceValue", "landingDistanceAvailable", "lda"])
+            tora_m_val = _find_distance_meters(ts, ["takeoffRunAvailable", "tora"])
             min_fl_txt = _find_text(ts, ["lowerLimit", "minFL"])
             max_fl_txt = _find_text(ts, ["upperLimit", "maxFL"])
             polygon = _extract_polygon(ts) if ltag == "Airspace" else []
@@ -149,14 +166,14 @@ def parse_aixm51_digital_notams(
                     rwy_closed = True
                     all_rwy_closed = (ltag == "AirportHeliport") or (not rwy_desig)
                     severity = "CRITICAL"
-                    tag = f"AIXM AD CLSD" if ltag == "AirportHeliport" else f"AIXM RWY {rwy_desig or 'ALL'} CLSD"
+                    tag = "AIXM AD CLSD" if ltag == "AirportHeliport" else f"AIXM RWY {rwy_desig or 'ALL'} CLSD"
                 else:
-                    if lda_txt and lda_txt.isdigit():
-                        lda_override = int(lda_txt)
+                    if lda_m_val is not None:
+                        lda_override = lda_m_val
                         severity = "HIGH"
                         tag = f"AIXM LDA {lda_override}M"
-                    if tora_txt and tora_txt.isdigit():
-                        tora_override = int(tora_txt)
+                    if tora_m_val is not None:
+                        tora_override = tora_m_val
                         severity = "HIGH"
                         tag = f"AIXM TORA {tora_override}M"
             elif ltag == "Navaid":

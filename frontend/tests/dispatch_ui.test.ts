@@ -295,7 +295,7 @@ test("rankNodeSchemas ranks prefix/exact node_type and title matches ahead of br
   assert.equal(rankNodeSchemas(list, "").length, 3);
 });
 
-import { buildOccDeskSummaryCounts, renderOccFleetGanttSvg } from "../src/occ_desk";
+import { buildOccDeskSummaryCounts, mapTimelineToGanttFlights, renderOccFleetGanttSvg } from "../src/occ_desk";
 
 test("renderInteractive2DChartSvg renders true 2D crosswind barb even when wind_comp is zero", () => {
   const ofp = sampleOfp(false);
@@ -343,13 +343,48 @@ test("buildOccDeskSummaryCounts aggregates GO/CAUTION/NO-GO and joint-released c
   assert.deepEqual(counts, { total: 3, go: 1, caution: 1, nogo: 1, jointReleased: 1 });
 });
 
+test("mapTimelineToGanttFlights maps persisted DB fleet timeline without fabricating placeholder flights", () => {
+  assert.deepEqual(mapTimelineToGanttFlights([]), []);
+  const emptyHtml = renderOccFleetGanttSvg([]);
+  assert.ok(emptyHtml.includes("数据库尚无归档放行单"), "Empty Gantt must show honest standby notice");
+
+  const mapped = mapTimelineToGanttFlights([
+    {
+      release_id: "REL-1",
+      flight_no: "CCA1501",
+      aircraft_reg: "B-5421",
+      dep_icao: "ZBAA",
+      dest_icao: "ZSSS",
+      altn_icao: "ZSHC",
+      dep_runway: "36R",
+      dest_runway: "36L",
+      version: 2,
+      decision: "GO",
+      status: "JOINT_RELEASED",
+      lifecycle_state: "RELEASED",
+      std_utc_hr: 8.5,
+      duration_hr: 2.1,
+      eet_min: 126,
+      aftn_state: "ACKED",
+      efb_status: "PILOT_ACCEPTED",
+      source: "DATABASE_RELEASE_LEDGER",
+    },
+  ]);
+  assert.equal(mapped.length, 1);
+  assert.equal(mapped[0].flightNo, "CCA1501 v2");
+  assert.equal(mapped[0].route, "ZBAA-ZSSS · B-5421");
+  assert.equal(mapped[0].startHourUtc, 8.5);
+  assert.equal(mapped[0].metaTag, "GO · PILOT_ACCEPTED");
+});
+
 test("renderOccFleetGanttSvg renders 24H UTC timeline bars colored by dispatch decision", () => {
   const svg = renderOccFleetGanttSvg([
-    { id: "p1", flightNo: "AFL101", route: "ZBAA-ZSSS", decision: "GO", startHourUtc: 2, durationHr: 2.5 },
-    { id: "p2", flightNo: "AFL102", route: "ZBAA-ZGGG", decision: "NO-GO", startHourUtc: 6, durationHr: 3.0 },
+    { id: "p1", flightNo: "CCA1501 v1", route: "ZBAA-ZSSS", decision: "GO", startHourUtc: 2, durationHr: 2.5 },
+    { id: "p2", flightNo: "CCA1882 v1", route: "ZBAA-ZGGG", decision: "NO-GO", startHourUtc: 6, durationHr: 3.0 },
   ]);
   assert.ok(svg.includes("occ-gantt-svg"));
-  assert.ok(svg.includes("AFL101 ZBAA-ZSSS"));
+  assert.ok(svg.includes("CCA1501 v1 ZBAA-ZSSS"));
   assert.ok(svg.includes("#10b981"));
   assert.ok(svg.includes("#ef4444"));
 });
+

@@ -104,11 +104,13 @@ def _extract_wx_tokens(segment: str) -> Dict[str, Any]:
 
     has_ts = bool(_TS_RE.search(s) or "CB" in s)
     is_wet = bool(_WET_RE.search(s))
+    clears_wx = bool(re.search(r"\b(NSW|CAVOK)\b", s))
     return {
         "vis_m": vis_m,
         "ceiling_m": ceiling_m,
         "has_ts": has_ts,
         "is_wet": is_wet,
+        "clears_wx": clears_wx,
         "wind_dir_deg": wind_dir_deg,
         "wind_kt": wind_kt,
         "gust_kt": gust_kt,
@@ -126,8 +128,8 @@ def evaluate_taf_window(
     """
     Evaluate ICAO TAF against [ETA - window_half_hours, ETA + window_half_hours] honoring:
     - Asymmetric BECMG (deterioration effective at start, improvement only after end)
+    - Explicit NSW/CAVOK clearance rule (wind-only BECMG never wipes prior TS/RA hazards!)
     - Strict separation of Body (BASE/FM/BECMG) vs Intermittent (TEMPO/PROB40/PROB30)
-      so BECMG_IMPROVED never overwrites a worse TEMPO and CCAR-121.619 vs 121.623 can be distinguished
     - Forecast wind/gust extraction
     - Next temporal transition boundary UTC for exact cache expiration
     """
@@ -244,16 +246,21 @@ def evaluate_taf_window(
                 prevailing_ceil = g_ceil
                 body_vis = min(body_vis, g_vis)
                 body_ceil = min(body_ceil, g_ceil)
-                body_ts = body_ts or wx["has_ts"]
-                body_wet = body_wet or wx["is_wet"]
+                if g["kind"] == "FM" and wx["clears_wx"]:
+                    body_ts = wx["has_ts"]
+                    body_wet = wx["is_wet"]
+                else:
+                    body_ts = body_ts or wx["has_ts"]
+                    body_wet = body_wet or wx["is_wet"]
                 _record_wind(wx)
                 active_groups.append({"kind": g["kind"], "vis_m": g_vis, "ceiling_m": g_ceil, "wind_kt": wx["wind_kt"], "gust_kt": wx["gust_kt"], "raw": g["body"][:80]})
 
         elif g["kind"] == "BECMG":
             # CCAR-121 Asymmetric BECMG rule:
             # - Deterioration takes effect from START of BECMG window
-            # - Improvement takes effect ONLY after END of BECMG window (updates BODY only, never erases active TEMPO!)
-            is_deterioration = (g_vis < prevailing_vis) or (g_ceil < prevailing_ceil) or wx["has_ts"]
+            # - Improvement takes effect ONLY after END of BECMG window; a wind/vis-only BECMG
+            #   without explicit NSW or CAVOK MUST NOT erase active thunderstorm/wet conditions!
+            is_deterioration = (g_vis < prevailing_vis) or (g_ceil < prevailing_ceil) or wx["has_ts"] or (wx["is_wet"] and not body_wet)
             if is_deterioration:
                 if g["start"] <= win_end:
                     body_vis = min(body_vis, g_vis)
@@ -270,8 +277,12 @@ def evaluate_taf_window(
                     prevailing_ceil = g_ceil
                     body_vis = g_vis
                     body_ceil = g_ceil
-                    body_ts = wx["has_ts"]
-                    body_wet = wx["is_wet"]
+                    if wx["clears_wx"]:
+                        body_ts = wx["has_ts"]
+                        body_wet = wx["is_wet"]
+                    else:
+                        body_ts = body_ts or wx["has_ts"]
+                        body_wet = body_wet or wx["is_wet"]
                     _record_wind(wx)
                     active_groups.append({"kind": "BECMG_IMPROVED", "vis_m": g_vis, "ceiling_m": g_ceil, "wind_kt": wx["wind_kt"], "gust_kt": wx["gust_kt"], "raw": g["body"][:80]})
                 elif g["start"] <= win_end:

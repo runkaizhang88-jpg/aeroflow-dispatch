@@ -37,7 +37,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 from cryptography.x509 import ocsp
-from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+from cryptography.x509.oid import ExtendedKeyUsageOID, ExtensionOID, NameOID
 
 
 # ---------------- Pluggable HSM / KMS Key Attestation Metadata ----------------
@@ -74,7 +74,7 @@ class DigitalSignatureEnvelope:
     key_fingerprint: str
     tsa_token_sha256: str
     signature_sha256: str
-    # v4.0 X.509 CA Chain + CRL/OCSP + RFC 3161 TSA fields
+    # v4.0+ X.509 CA Chain + CRL/OCSP + RFC 3161 TSA + v8.0 LTV bundle fields
     signer_cert_pem: str = ""
     issuing_ca_cert_pem: str = ""
     root_ca_cert_pem: str = ""
@@ -82,17 +82,33 @@ class DigitalSignatureEnvelope:
     rfc3161_token_b64: str = ""
     tsa_cert_pem: str = ""
     tsa_mode: str = "INTERNAL_X509_TSA"
-    attestation_level: str = "SOFTWARE_X509_CA_DEV"
+    attestation_level: str = "SOFTWARE_X509_CA_LOCAL"
+    ltv_bundle: Optional[Dict[str, Any]] = None
 
 
 def _write_secure_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_bytes(data)
+    """Atomically create a file with strict POSIX permissions at open time (zero TOCTOU window)."""
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     try:
-        os.chmod(tmp, mode)
-    except OSError:
-        pass
-    os.replace(tmp, path)
+        try:
+            os.fchmod(fd, mode)
+        except OSError:
+            pass
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 # ---------------- ASN.1 Minimal DER Helpers for RFC 3161 TimeStampReq ----------------
@@ -148,7 +164,10 @@ class PKIManager:
         self._ensure_ca_hierarchy()
 
     def _safe_id(self, signer_key_id: str) -> str:
-        return "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in signer_key_id.lower())[:48]
+        raw = str(signer_key_id or "signer")
+        clean = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in raw.lower())[:28]
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+        return f"{clean}_{digest}"
 
     def _key_passphrase(self) -> bytes:
         env_pw = os.getenv("AEROFLOW_PKI_KEY_PASSPHRASE", "").strip()
@@ -406,9 +425,38 @@ class PKIManager:
         self._cert_cache[safe] = cert
         return priv, cert, pub_pem, fp
 
-    def revoke_signer_certificate(self, signer_key_id: str, reason: str = "key_compromise") -> Dict[str, Any]:
+    def revoke_signer_certificate(
+        self,
+        signer_key_id: str,
+        reason: str = "key_compromise",
+        *,
+        require_existing: bool = False,
+        expected_airline_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Revoke a signer's X.509 certificate and immediately republish the CA-signed X.509 CRL."""
-        _, cert, _, fp = self.get_or_create_signer_cert(signer_key_id)
+        safe = self._safe_id(signer_key_id)
+        cert_path = self.pki_dir / f"{safe}.cert.pem"
+        if require_existing:
+            if not cert_path.exists():
+                raise KeyError(f"Signer certificate not found on disk: {signer_key_id}")
+            cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
+            pub_pem = cert.public_key().public_bytes(
+                serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+            ).decode("ascii")
+            fp = hashlib.sha256(pub_pem.encode("ascii")).hexdigest()[:16]
+        else:
+            _, cert, _, fp = self.get_or_create_signer_cert(signer_key_id)
+
+        if expected_airline_id and expected_airline_id != "*":
+            org_attrs = cert.subject.get_attributes_for_oid(NameOID.ORGANIZATION_NAME)
+            cert_org = str(org_attrs[0].value) if org_attrs else ""
+            expected_org = f"Airline-{expected_airline_id.upper()}"
+            if cert_org.upper() != expected_org.upper():
+                raise PermissionError(
+                    f"Tenant isolation violation: certificate '{signer_key_id}' ({cert_org or 'unknown'}) "
+                    f"does not belong to airline '{expected_airline_id.upper()}'."
+                )
+
         recs = self._load_revoked_records()
         serial_int = cert.serial_number
         if not any(int(r["serial"]) == serial_int for r in recs):
@@ -422,7 +470,7 @@ class PKIManager:
                     "revoked_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 }
             )
-            self._revoked_serials_file.write_text(json.dumps(recs, indent=2), encoding="utf-8")
+            _write_secure_bytes(self._revoked_serials_file, json.dumps(recs, indent=2).encode("utf-8"), 0o600)
         self._rebuild_crl()
         return {
             "revoked": True,
@@ -474,10 +522,14 @@ class PKIManager:
         """
         Issue an RFC 3161 Time-Stamp Token over `imprint_sha256`.
         - If `AEROFLOW_RFC3161_TSA_URL` is configured, sends a real DER TimeStampReq over HTTP.
+          In production/staging (non dev/test), external TSA errors fail closed instead of silently
+          downgrading to local software timestamps.
         - Otherwise issues a cryptographically signed TSTInfo token signed by the dedicated X.509
           TSA certificate (ExtendedKeyUsage.TIME_STAMPING), verifiable offline.
         """
         tsa_url = os.environ.get("AEROFLOW_RFC3161_TSA_URL", "").strip()
+        env_name = os.environ.get("AEROFLOW_ENV", "development").strip().lower()
+        is_prod_like = env_name not in ("development", "dev", "test")
         gen_time = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         nonce = secrets.randbits(63)
         req_der = build_rfc3161_timestamp_request_der(imprint_sha256, nonce=nonce)
@@ -501,9 +553,11 @@ class PKIManager:
                     "tsa_cert_pem": self.tsa_cert_pem,
                     "gen_time_utc": gen_time,
                 }
-            except Exception:
-                # Fall through cleanly to internal X.509 TSA so local signing remains auditable
-                pass
+            except Exception as exc:
+                if is_prod_like:
+                    raise RuntimeError(
+                        f"External RFC 3161 TSA ({tsa_url}) failed in {env_name} mode (fail-closed): {exc}"
+                    ) from exc
 
         # Internal X.509 RFC 3161 TSTInfo envelope signed by dedicated TIME_STAMPING certificate
         tst_info = {
@@ -526,7 +580,7 @@ class PKIManager:
         }
         raw_tok = json.dumps(envelope, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return {
-            "tsa_mode": "INTERNAL_X509_TSA",
+            "tsa_mode": "INTERNAL_X509_TSA_FALLBACK" if tsa_url else "INTERNAL_X509_TSA",
             "tsa_url": None,
             "rfc3161_token_b64": base64.b64encode(raw_tok).decode("ascii"),
             "tsa_token_sha256": hashlib.sha256(raw_tok).hexdigest(),
@@ -563,7 +617,23 @@ class PKIManager:
         sig_b64 = base64.b64encode(sig_bytes).decode("ascii")
         imprint = hashlib.sha256(canonical.encode("utf-8") + sig_bytes).digest()
         tsa_res = self.issue_rfc3161_timestamp(imprint)
+        ocsp_snap = self.check_ocsp_status(cert)
         hsm = get_hsm_provider_status()
+
+        # v8.0 Long-Term Validation (PAdES-LTV style) archive snapshot:
+        # Persists signed CRL + signed OCSP response + CA chain at exact signing instant.
+        ltv_bundle = {
+            "schema": "AEROFLOW_PKI_LTV_V1",
+            "captured_at_utc": tsa_res["gen_time_utc"],
+            "cert_serial_hex": format(cert.serial_number, "x"),
+            "cert_not_before_utc": cert.not_valid_before_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "cert_not_after_utc": cert.not_valid_after_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "ocsp_status_at_signing": ocsp_snap["ocsp_status"],
+            "ocsp_response_b64": ocsp_snap["ocsp_response_b64"],
+            "crl_sha256": hashlib.sha256(self.get_crl_pem().encode("ascii")).hexdigest(),
+            "tsa_mode": tsa_res["tsa_mode"],
+            "tsa_token_sha256": tsa_res["tsa_token_sha256"],
+        }
 
         return DigitalSignatureEnvelope(
             canonical_payload=canonical,
@@ -580,6 +650,7 @@ class PKIManager:
             tsa_cert_pem=tsa_res["tsa_cert_pem"],
             tsa_mode=tsa_res["tsa_mode"],
             attestation_level=hsm["attestation_level"],
+            ltv_bundle=ltv_bundle,
         )
 
     def verify_certificate_chain_and_revocation(
@@ -589,9 +660,11 @@ class PKIManager:
         signed_at_utc: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Verify X.509 v3 chain (Signer -> Issuing CA -> Root CA), validity, KeyUsage, CRL, and OCSP.
-        When `signed_at_utc` is supplied (historical audit verification), a later revocation only
-        invalidates signatures created AT OR AFTER `revocation_date_utc`.
+        Verify X.509 v3 chain (Signer -> Issuing CA -> Root CA), LTV historical validity, KeyUsage, CRL, and OCSP.
+        When `signed_at_utc` is supplied (Long-Term Validation / historical audit verification):
+        - Certificate validity window is checked at `signed_at_utc` rather than current wall-clock time,
+          so historical archives remain verifiable after the signer's 2-year certificate naturally expires.
+        - A later revocation only invalidates signatures created AT OR AFTER `revocation_date_utc`.
         """
         if not signer_cert_pem:
             return {"valid": False, "reason": "Missing X.509 certificate", "ocsp_status": "UNKNOWN", "crl_revoked": False}
@@ -604,8 +677,19 @@ class PKIManager:
                     signed_dt = datetime.fromisoformat(signed_at_utc.replace("Z", "+00:00")).astimezone(timezone.utc)
                 except ValueError:
                     signed_dt = None
-            if not (cert.not_valid_before_utc <= now <= cert.not_valid_after_utc):
-                return {"valid": False, "reason": "Certificate expired or not yet valid", "ocsp_status": "EXPIRED", "crl_revoked": False}
+            cert_valid_now = cert.not_valid_before_utc <= now <= cert.not_valid_after_utc
+            cert_valid_at_signing = bool(
+                signed_dt is not None and cert.not_valid_before_utc <= signed_dt <= cert.not_valid_after_utc
+            )
+            if not (cert_valid_now or cert_valid_at_signing):
+                verify_ref = (signed_dt or now).strftime("%Y-%m-%dT%H:%M:%SZ")
+                return {
+                    "valid": False,
+                    "reason": f"Certificate expired or not yet valid at verification time {verify_ref}",
+                    "ocsp_status": "EXPIRED",
+                    "crl_revoked": False,
+                }
+            ltv_post_expiry = bool(cert_valid_at_signing and now > cert.not_valid_after_utc)
 
             # Verify cryptographic chain: Issuing CA -> Signer Cert, Root CA -> Issuing CA
             iss_pub = self._issuing_cert.public_key()
@@ -634,10 +718,11 @@ class PKIManager:
                 if signed_dt is not None and rev_dt is not None and signed_dt < rev_dt:
                     return {
                         "valid": True,
-                        "reason": f"Historically valid: signed at {signed_at_utc} prior to revocation at {rev_dt.strftime('%Y-%m-%dT%H:%M:%SZ')}",
+                        "reason": f"Historically valid (LTV): signed at {signed_at_utc} prior to revocation at {rev_dt.strftime('%Y-%m-%dT%H:%M:%SZ')}",
                         "ocsp_status": "REVOKED_AFTER_SIGNING",
                         "crl_revoked": True,
                         "historical_pre_revocation": True,
+                        "ltv_post_expiry_verified": ltv_post_expiry,
                         "revoked_at_utc": rev_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
                         "serial_hex": format(cert.serial_number, "x"),
                     }
@@ -651,9 +736,10 @@ class PKIManager:
 
             return {
                 "valid": True,
-                "reason": "X.509 Chain + CRL + OCSP Verified",
+                "reason": "X.509 Chain + CRL + OCSP Verified (LTV historical)" if ltv_post_expiry else "X.509 Chain + CRL + OCSP Verified",
                 "ocsp_status": "GOOD",
                 "crl_revoked": False,
+                "ltv_post_expiry_verified": ltv_post_expiry,
                 "serial_hex": format(cert.serial_number, "x"),
                 "subject": cert.subject.rfc4514_string(),
                 "issuer": cert.issuer.rfc4514_string(),
@@ -781,28 +867,49 @@ class PKIManager:
         rfc3161_token_b64: str = "",
         signed_at_utc: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Full 4-layer audit verification: Ed25519 sig + X.509 CA Chain + CRL/OCSP + RFC 3161 TSA."""
+        """Full 5-layer audit verification: Ed25519 sig + Cert/Key Binding + X.509 CA Chain + CRL/OCSP + RFC 3161 TSA."""
         sig_ok = verify_ed25519_envelope(payload, signature_ed25519_b64, public_key_pem)
         if not signer_cert_pem:
             # Backward compatibility for v3.0 legacy rows lacking X.509 cert column
             return {
                 "pki_verified": sig_ok,
                 "ed25519_ok": sig_ok,
+                "cert_pubkey_match": None,
                 "x509_chain_ok": None,
                 "ocsp_status": "LEGACY_RAW_KEY",
                 "rfc3161_ok": None,
             }
+        cert_pubkey_match = False
+        try:
+            cert_obj = x509.load_pem_x509_certificate(signer_cert_pem.encode("ascii"))
+            loaded_pub = serialization.load_pem_public_key(public_key_pem.encode("ascii"))
+            cert_pub_bytes = cert_obj.public_key().public_bytes(
+                serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+            )
+            loaded_pub_bytes = loaded_pub.public_bytes(
+                serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+            )
+            cert_pubkey_match = hmac.compare_digest(cert_pub_bytes, loaded_pub_bytes)
+        except Exception:
+            cert_pubkey_match = False
+
         chain_res = self.verify_certificate_chain_and_revocation(signer_cert_pem, signed_at_utc=signed_at_utc)
         tsa_res = self.verify_rfc3161_token(payload, signature_ed25519_b64, rfc3161_token_b64) if rfc3161_token_b64 else {"valid": True}
-        all_ok = sig_ok and bool(chain_res["valid"]) and bool(tsa_res["valid"])
+        all_ok = sig_ok and cert_pubkey_match and bool(chain_res["valid"]) and bool(tsa_res["valid"])
         return {
             "pki_verified": all_ok,
             "ed25519_ok": sig_ok,
+            "cert_pubkey_match": cert_pubkey_match,
             "x509_chain_ok": bool(chain_res["valid"]),
-            "x509_reason": chain_res.get("reason"),
+            "x509_reason": (
+                "Certificate public key does not match signature public_key_pem"
+                if not cert_pubkey_match
+                else chain_res.get("reason")
+            ),
             "ocsp_status": chain_res.get("ocsp_status", "UNKNOWN"),
             "crl_revoked": bool(chain_res.get("crl_revoked", False)),
             "historical_pre_revocation": bool(chain_res.get("historical_pre_revocation", False)),
+            "ltv_post_expiry_verified": bool(chain_res.get("ltv_post_expiry_verified", False)),
             "rfc3161_ok": bool(tsa_res["valid"]),
             "tsa_gen_time_utc": tsa_res.get("gen_time_utc"),
         }

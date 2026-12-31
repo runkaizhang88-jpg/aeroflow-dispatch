@@ -38,6 +38,45 @@ services:
       AEROFLOW_NOTAM_API_URL: "${AEROFLOW_NOTAM_API_URL:-}"
       AEROFLOW_FAA_CLIENT_ID: "${AEROFLOW_FAA_CLIENT_ID:-}"
       AEROFLOW_FAA_CLIENT_SECRET: "${AEROFLOW_FAA_CLIENT_SECRET:-}"
+      AEROFLOW_SCAP_BINARY: "${AEROFLOW_SCAP_BINARY:-}"
+      AEROFLOW_WORM_S3_BUCKET: "${AEROFLOW_WORM_S3_BUCKET:-}"
+    volumes:
+      - aeroflow_data:/var/lib/aeroflow
+
+  aeroflow-enterprise:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: aeroflow-dispatch-enterprise
+    profiles: ["enterprise"]
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "${AEROFLOW_ENTERPRISE_PORT:-8766}:8765"
+    environment:
+      AEROFLOW_ENV: "${AEROFLOW_ENV:-production}"
+      AEROFLOW_HOST: "0.0.0.0"
+      AEROFLOW_PORT: "8765"
+      AEROFLOW_DATA_DIR: "/var/lib/aeroflow"
+      AEROFLOW_ALLOW_LIVE_FETCH: "${AEROFLOW_ALLOW_LIVE_FETCH:-true}"
+      AEROFLOW_ALLOW_HOT_RELOAD: "false"
+      AEROFLOW_DATABASE_URL: "${AEROFLOW_DATABASE_URL:-postgresql://aeroflow_app:${POSTGRES_APP_PASSWORD:-change_me_in_production}@postgres:5432/${POSTGRES_DB:-aeroflow}}"
+      AEROFLOW_REDIS_URL: "${AEROFLOW_REDIS_URL:-redis://redis:6379/0}"
+      AEROFLOW_API_KEY: "${AEROFLOW_API_KEY:-}"
+      AEROFLOW_USERS_FILE: "${AEROFLOW_USERS_FILE:-}"
+      AEROFLOW_SESSION_SECRET: "${AEROFLOW_SESSION_SECRET:-}"
+      AEROFLOW_OIDC_ISSUER: "${AEROFLOW_OIDC_ISSUER:-}"
+      AEROFLOW_OIDC_AUDIENCE: "${AEROFLOW_OIDC_AUDIENCE:-}"
+      AEROFLOW_RFC3161_TSA_URL: "${AEROFLOW_RFC3161_TSA_URL:-}"
+      AEROFLOW_SCAP_BINARY: "${AEROFLOW_SCAP_BINARY:-}"
+      AEROFLOW_WORM_S3_BUCKET: "${AEROFLOW_WORM_S3_BUCKET:-}"
     volumes:
       - aeroflow_data:/var/lib/aeroflow
 

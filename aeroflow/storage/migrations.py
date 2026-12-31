@@ -222,7 +222,8 @@ def _m005_rls_and_tenant_snapshots(conn: Any) -> None:
         conn.execute("ALTER TABLE dataset_snapshots ADD COLUMN airline_id TEXT NOT NULL DEFAULT 'DEFAULT'")
     dialect = getattr(conn, "dialect", "sqlite")
     if dialect == "postgresql":
-        for tbl in ("releases", "audit_events", "occ_work_orders", "occ_events", "dataset_snapshots"):
+        # Note: dataset_snapshots is platform-wide shared aeronautical reference data (NOT tenant-RLS locked).
+        for tbl in ("releases", "audit_events", "occ_work_orders", "occ_events"):
             conn.execute(f"ALTER TABLE {tbl} ENABLE ROW LEVEL SECURITY")
             conn.execute(f"DROP POLICY IF EXISTS tenant_isolation_{tbl} ON {tbl}")
             conn.execute(
@@ -232,8 +233,14 @@ def _m005_rls_and_tenant_snapshots(conn: Any) -> None:
 
 
 def _m006_v7_persistent_opsspecs_aftn_efb(conn: Any) -> None:
+    dialect = getattr(conn, "dialect", "sqlite")
+    id_col = (
+        "BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY"
+        if dialect == "postgresql"
+        else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    )
     conn.executescript(
-        """
+        f"""
         CREATE TABLE IF NOT EXISTS opsspecs_rules (
             airline_id TEXT NOT NULL DEFAULT 'DEFAULT',
             level TEXT NOT NULL,
@@ -246,7 +253,7 @@ def _m006_v7_persistent_opsspecs_aftn_efb(conn: Any) -> None:
         );
 
         CREATE TABLE IF NOT EXISTS opsspecs_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {id_col},
             airline_id TEXT NOT NULL DEFAULT 'DEFAULT',
             version INTEGER NOT NULL,
             level TEXT NOT NULL,
@@ -293,14 +300,12 @@ def _m006_v7_persistent_opsspecs_aftn_efb(conn: Any) -> None:
         CREATE INDEX IF NOT EXISTS idx_efb_rel ON efb_packages(airline_id, release_id, created_at_utc DESC);
         """
     )
-    dialect = getattr(conn, "dialect", "sqlite")
     if dialect == "postgresql":
         for tbl in (
             "releases",
             "audit_events",
             "occ_work_orders",
             "occ_events",
-            "dataset_snapshots",
             "opsspecs_rules",
             "opsspecs_history",
             "aftn_filings",
@@ -311,7 +316,106 @@ def _m006_v7_persistent_opsspecs_aftn_efb(conn: Any) -> None:
             conn.execute(f"DROP POLICY IF EXISTS tenant_isolation_{tbl} ON {tbl}")
             conn.execute(
                 f"CREATE POLICY tenant_isolation_{tbl} ON {tbl} "
-                f"USING (airline_id = current_setting('app.airline_id', true))"
+                f"USING (airline_id = current_setting('app.airline_id', true)) "
+                f"WITH CHECK (airline_id = current_setting('app.airline_id', true))"
+            )
+
+
+def _m007_v8_child_rls_lmc_worm_airac_cms(conn: Any) -> None:
+    """
+    v8.0 enterprise persistence & RLS completeness:
+    - Adds `airline_id` + `ltv_bundle_json` to child tables (`signoffs`, `release_overrides`, `flight_following_reports`)
+    - Ensures `dataset_snapshots` is NOT locked by tenant RLS (shared platform aeronautical data)
+    - Adds immutable `lmc_amendments` (never mutates signed `releases.ofp_json` in place)
+    - Adds DB-backed `worm_chain_ledger`, `airac_cycles`, and `cms_crew_rosters`
+    """
+    for tbl in ("signoffs", "release_overrides", "flight_following_reports"):
+        if not _col_exists(conn, tbl, "airline_id"):
+            conn.execute(f"ALTER TABLE {tbl} ADD COLUMN airline_id TEXT NOT NULL DEFAULT 'DEFAULT'")
+    for tbl in ("signoffs", "release_overrides"):
+        if not _col_exists(conn, tbl, "ltv_bundle_json"):
+            conn.execute(f"ALTER TABLE {tbl} ADD COLUMN ltv_bundle_json TEXT NOT NULL DEFAULT '{{}}'")
+
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS lmc_amendments (
+            lmc_id TEXT PRIMARY KEY,
+            airline_id TEXT NOT NULL DEFAULT 'DEFAULT',
+            release_id TEXT NOT NULL REFERENCES releases(release_id) ON DELETE CASCADE,
+            pax_delta INTEGER NOT NULL DEFAULT 0,
+            cargo_delta_kg REAL NOT NULL DEFAULT 0,
+            zfw_delta_kg REAL NOT NULL DEFAULT 0,
+            new_zfw_kg REAL NOT NULL,
+            new_tow_kg REAL NOT NULL,
+            threshold_kg REAL NOT NULL,
+            actor_id TEXT NOT NULL,
+            pic_reack_required INTEGER NOT NULL DEFAULT 1,
+            created_at_utc TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_lmc_rel ON lmc_amendments(airline_id, release_id, created_at_utc DESC);
+
+        CREATE TABLE IF NOT EXISTS worm_chain_ledger (
+            seq INTEGER NOT NULL,
+            airline_id TEXT NOT NULL DEFAULT 'DEFAULT',
+            release_id TEXT NOT NULL,
+            prev_release_sha256 TEXT NOT NULL,
+            content_sha256 TEXT NOT NULL,
+            envelope_sha256 TEXT NOT NULL,
+            storage_mode TEXT NOT NULL,
+            worm_path TEXT NOT NULL,
+            retain_until_utc TEXT NOT NULL,
+            sealed_at_utc TEXT NOT NULL,
+            PRIMARY KEY (airline_id, seq)
+        );
+        CREATE INDEX IF NOT EXISTS idx_worm_rel ON worm_chain_ledger(airline_id, release_id);
+
+        CREATE TABLE IF NOT EXISTS airac_cycles (
+            cycle_id TEXT PRIMARY KEY,
+            state TEXT NOT NULL CHECK(state IN ('STAGED', 'ACTIVE', 'ARCHIVED')),
+            effective_from_utc TEXT NOT NULL,
+            effective_until_utc TEXT NOT NULL,
+            crc32_hex TEXT NOT NULL,
+            sha256_hex TEXT NOT NULL,
+            record_count INTEGER NOT NULL DEFAULT 0,
+            provider TEXT NOT NULL DEFAULT 'arinc424_132',
+            payload_json TEXT NOT NULL,
+            staged_at_utc TEXT NOT NULL,
+            activated_at_utc TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS cms_crew_rosters (
+            airline_id TEXT NOT NULL DEFAULT 'DEFAULT',
+            flight_no TEXT NOT NULL,
+            roster_json TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT 'cms',
+            updated_at_utc TEXT NOT NULL,
+            PRIMARY KEY (airline_id, flight_no)
+        );
+        """
+    )
+
+    dialect = getattr(conn, "dialect", "sqlite")
+    if dialect == "postgresql":
+        # Shared platform aeronautical reference snapshots remain readable across all tenants
+        conn.execute("ALTER TABLE dataset_snapshots NO FORCE ROW LEVEL SECURITY")
+        conn.execute("ALTER TABLE dataset_snapshots DISABLE ROW LEVEL SECURITY")
+        conn.execute("DROP POLICY IF EXISTS tenant_isolation_dataset_snapshots ON dataset_snapshots")
+
+        for tbl in (
+            "signoffs",
+            "release_overrides",
+            "flight_following_reports",
+            "lmc_amendments",
+            "worm_chain_ledger",
+            "cms_crew_rosters",
+        ):
+            conn.execute(f"ALTER TABLE {tbl} ENABLE ROW LEVEL SECURITY")
+            conn.execute(f"ALTER TABLE {tbl} FORCE ROW LEVEL SECURITY")
+            conn.execute(f"DROP POLICY IF EXISTS tenant_isolation_{tbl} ON {tbl}")
+            conn.execute(
+                f"CREATE POLICY tenant_isolation_{tbl} ON {tbl} "
+                f"USING (airline_id = current_setting('app.airline_id', true)) "
+                f"WITH CHECK (airline_id = current_setting('app.airline_id', true))"
             )
 
 
@@ -320,8 +424,9 @@ MIGRATIONS: List[Tuple[str, str, Callable[[Any], None]]] = [
     ("002_pki_overrides_and_tenants", "Ed25519 PKI signatures, multi-tenant airline_id, release expiry, code manifest, and audited overrides", _m002_pki_overrides_and_tenants),
     ("003_flight_following_and_revocations", "In-flight monitoring / Flight Following reports and JWT token revocation ledger", _m003_flight_following_and_revocations),
     ("004_x509_occ_and_amendments", "X.509 CA/CRL/OCSP & RFC 3161 TSA persistence, Amended Release lineage, M&E MEL/CDL work orders, and OCC event bus", _m004_x509_occ_and_amendments),
-    ("005_rls_and_tenant_snapshots", "Multi-tenant dataset_snapshots scoping and PostgreSQL Row Level Security (RLS) policies", _m005_rls_and_tenant_snapshots),
-    ("006_v7_persistent_opsspecs_aftn_efb", "Persistent OpsSpecs rules/history, tenant-isolated AFTN filings, EFB packages, and FORCE RLS", _m006_v7_persistent_opsspecs_aftn_efb),
+    ("005_rls_and_tenant_snapshots", "Multi-tenant RLS policies on core tables (platform-shared dataset_snapshots)", _m005_rls_and_tenant_snapshots),
+    ("006_v7_persistent_opsspecs_aftn_efb", "Dual-dialect persistent OpsSpecs rules/history, tenant-isolated AFTN filings, EFB packages, and FORCE RLS", _m006_v7_persistent_opsspecs_aftn_efb),
+    ("007_v8_child_rls_lmc_worm_airac_cms", "Child-table RLS + LTV evidence, immutable LMC amendments, DB WORM ledger, AIRAC dual-cycle & CMS crew rosters", _m007_v8_child_rls_lmc_worm_airac_cms),
 ]
 
 

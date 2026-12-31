@@ -314,3 +314,22 @@ export async function ingestAcarsOooiApi(payload: {
   });
 }
 
+export async function fetchFleetTimelineApi(limit = 80): Promise<{
+  ok: boolean;
+  airline_id: string;
+  flights: import("./types").FleetTimelineFlight[];
+}> {
+  return apiRequest(`/api/occ/fleet/timeline?limit=${encodeURIComponent(String(limit))}`);
+}
+
+export async function computeBlastRadiusApi(payload: {
+  airport_icao?: string;
+  runway_ident?: string;
+  aircraft_reg?: string;
+}): Promise<import("./types").BlastRadiusResponse> {
+  return apiRequest("/api/occ/blast-radius", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+

@@ -36,21 +36,26 @@ def generate_icao_fpl(ofp: Dict[str, Any]) -> Dict[str, Any]:
     altn2 = str(ofp.get("altn2_icao") or "").upper()
     to_altn = str(ofp.get("takeoff_altn_icao") or "").upper()
 
-    # ICAO type designator & Wake Turbulence Category
+    # ICAO type designator, Wake Turbulence Category, and Approach Performance Category (PER/)
     icao_type_map = {
-        "B737-800": ("B738", "M"),
-        "A320-214": ("A320", "M"),
-        "C919-STD": ("C919", "M"),
-        "B787-9":   ("B789", "H"),
+        "B737-800": ("B738", "M", "C"),
+        "A320-214": ("A320", "M", "C"),
+        "C919-STD": ("C919", "M", "C"),
+        "B787-9":   ("B789", "H", "D"),
     }
-    icao_type, wtc = icao_type_map.get(ac_code, (ac_code[:4], "M"))
+    icao_type, wtc, perf_cat = icao_type_map.get(ac_code, (ac_code[:4], "M", "C"))
 
     # Item 10a/10b Equipment & Surveillance dynamically reflects RVSM / PBN MEL status
     rvsm = bool(ofp.get("rvsm_capable", True))
     pbn_specs = list(ofp.get("pbn_specs") or ["RNAV5", "RNAV1", "RNP1"])
-    item10a = "SDE2E3FGHIJ3J5M1R" + ("W" if rvsm else "") + "XY"
+    has_pbn = len(pbn_specs) > 0
+    item10a = "SDE2E3FGHIJ3J5M1" + ("R" if has_pbn else "") + ("W" if rvsm else "") + "XY"
     item10b = "LB1D1"
-    pbn_str = _map_pbn_codes(pbn_specs)
+    pbn_str = _map_pbn_codes(pbn_specs) if has_pbn else ""
+
+    # Deterministic 24-bit ICAO Mode S hex address (CODE/) per registration (China CAAC block 78xxxx)
+    import hashlib
+    mode_s_hex = "78" + hashlib.sha256(reg.encode("ascii")).hexdigest()[:4].upper()
 
     # Item 13 EOBT
     ref_utc = str(ofp.get("reference_utc") or ofp.get("generated_utc") or "")
@@ -91,10 +96,8 @@ def generate_icao_fpl(ofp: Dict[str, Any]) -> Dict[str, Any]:
                 prev_awy = awy
                 continue
             if awy != prev_awy:
-                # Emit connecting waypoint before airway switch, or DCT
                 route_tokens.append(awy)
                 prev_awy = awy
-            # Emit speed/level change group on step climb or metric->imperial border change
             fix_tok = fix
             if cur_fl != prev_fl:
                 leg_tas = int(lg.get("tas") or tas_kt)
@@ -117,7 +120,7 @@ def generate_icao_fpl(ofp: Dict[str, Any]) -> Dict[str, Any]:
     eet_hhmm = f"{eh:02d}{em:02d}"
     item16 = f"{dest}{eet_hhmm} {altn1}" + (f" {altn2}" if altn2 else "")
 
-    # Item 18 FIR EETs & Remarks
+    # Item 18 FIR EETs, RIF/ (CCAR-121.631 / B044 Redispatch), PER/, CODE/ & Remarks
     firs_eet: List[str] = []
     seen_firs = set()
     for lg in navlog:
@@ -130,12 +133,22 @@ def generate_icao_fpl(ofp: Dict[str, Any]) -> Dict[str, Any]:
     to_altn_rmk = f" TALT/{to_altn}" if to_altn else ""
     step = ofp.get("step_climb") or {}
     step_rmk = f" STEP/FL{step['step_fl']}" if step.get("step_climb_recommended") else ""
-    item18 = f"PBN/{pbn_str} NAV/RNVD1E2A1 DOF/{dof} REG/{reg} {eet_field} OPR/AEROFLOW{to_altn_rmk}{step_rmk} RMK/TCAS EQUIPPED".strip()
+    redisp = ofp.get("redispatch") or {}
+    rif_field = ""
+    if redisp.get("active") and redisp.get("decision_point"):
+        dp_fix = str(redisp["decision_point"]).upper()
+        rif_field = f" RIF/{dp_fix} DCT {dest}"
+    pbn_field = f"PBN/{pbn_str} " if pbn_str else ""
+    item18 = (
+        f"{pbn_field}NAV/RNVD1E2A1 DOF/{dof} REG/{reg} {eet_field} "
+        f"PER/{perf_cat} CODE/{mode_s_hex} OPR/AEROFLOW{rif_field}{to_altn_rmk}{step_rmk} RMK/TCAS EQUIPPED"
+    ).strip()
+    item18 = " ".join(item18.split())
 
     # Item 19 Supplementary Info (held by dispatch/ATS for SAR RQS queries — NOT transmitted in routine AFTN FPL!)
     end_min = int(ofp.get("endurance_min") or (int(ofp.get("eet_min", 90)) + 90))
     end_h, end_m = divmod(end_min, 60)
-    pob = int(ofp.get("total_pax") or 150) + 6
+    pob = int(ofp.get("total_pax") or 150) + (11 if wtc == "H" else 6)
     item19 = f"E/{end_h:02d}{end_m:02d} P/{pob:03d} R/UVE S/M J/L D/02 100 C ORANGE A/WHITE BLUE"
 
     # Routine ICAO Doc 4444 FPL message (Items 3-18 ONLY)
