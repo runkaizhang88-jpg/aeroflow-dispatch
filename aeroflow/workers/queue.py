@@ -82,6 +82,7 @@ class DispatchJobQueue:
         fn: Callable[[Callable[[Dict[str, Any]], None], threading.Event], Dict[str, Any]],
         error_status_resolver: Optional[Callable[[Exception], int]] = None,
         airline_id: str = "DEFAULT",
+        on_item: Optional[Callable[[Any], None]] = None,
     ) -> Tuple[str, "queue.Queue[Any]", threading.Event, object]:
         job_id = f"JOB-{uuid.uuid4().hex[:10].upper()}"
         ev_queue: "queue.Queue[Any]" = queue.Queue()
@@ -101,9 +102,14 @@ class DispatchJobQueue:
                 "_submitted_mono": now_mono,
             }
 
+        def _dispatch_item(item: Any) -> None:
+            ev_queue.put(item)
+            if on_item is not None:
+                on_item(item)
+
         def _emit(ev: Dict[str, Any]) -> None:
             if not cancel_ev.is_set():
-                ev_queue.put(ev)
+                _dispatch_item(ev)
 
         def _runner() -> None:
             with self._lock:
@@ -111,12 +117,13 @@ class DispatchJobQueue:
                     self._jobs[job_id]["status"] = "RUNNING"
             try:
                 res = fn(_emit, cancel_ev)
+                was_cancelled = cancel_ev.is_set()
                 with self._lock:
                     if job_id in self._jobs:
-                        self._jobs[job_id]["status"] = "CANCELLED" if cancel_ev.is_set() else "COMPLETED"
+                        self._jobs[job_id]["status"] = "CANCELLED" if was_cancelled else "COMPLETED"
                         self._jobs[job_id]["_finished_mono"] = time.monotonic()
-                if not cancel_ev.is_set():
-                    ev_queue.put({"event": "final", "job_id": job_id, "worker_mode": self.mode, "result": res})
+                if not was_cancelled:
+                    _dispatch_item({"event": "final", "job_id": job_id, "worker_mode": self.mode, "result": res})
             except Exception as exc:
                 is_cancelled = cancel_ev.is_set() or exc.__class__.__name__ == "ExecutionCancelledError"
                 status_code = error_status_resolver(exc) if error_status_resolver else 500
@@ -126,11 +133,11 @@ class DispatchJobQueue:
                         self._jobs[job_id]["error"] = str(exc)
                         self._jobs[job_id]["_finished_mono"] = time.monotonic()
                 if not is_cancelled:
-                    ev_queue.put({"event": "error", "job_id": job_id, "status_code": status_code, "detail": str(exc)})
+                    _dispatch_item({"event": "error", "job_id": job_id, "status_code": status_code, "detail": str(exc)})
             finally:
                 with self._lock:
                     self._prune_locked()
-                ev_queue.put(sentinel)
+                _dispatch_item(sentinel)
 
         self._executor.submit(_runner)
         return job_id, ev_queue, cancel_ev, sentinel

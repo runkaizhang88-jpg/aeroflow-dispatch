@@ -697,7 +697,6 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
         worker_queue = get_default_worker_queue()
         loop = asyncio.get_running_loop()
         async_ev_queue: asyncio.Queue[Any] = asyncio.Queue()
-        async_sentinel = object()
 
         def _status_for_error(exc: Exception) -> int:
             if isinstance(exc, GraphValidationError):
@@ -713,46 +712,26 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
                 pass
 
         def _run_job(emit_ev, cancel_ev: threading.Event) -> Dict[str, Any]:
-            def _dual_emit(ev: Dict[str, Any]) -> None:
-                emit_ev(ev)
-                _push_async(ev)
+            return engine.execute(
+                req.workflow,
+                force_recompute=req.force_recompute,
+                reference_utc=req.reference_utc,
+                force_refresh_external=req.force_refresh_external,
+                airline_id=principal.airline_id,
+                on_event=emit_ev,
+                cancel_event=cancel_ev,
+            )
 
-            try:
-                res = engine.execute(
-                    req.workflow,
-                    force_recompute=req.force_recompute,
-                    reference_utc=req.reference_utc,
-                    force_refresh_external=req.force_refresh_external,
-                    airline_id=principal.airline_id,
-                    on_event=_dual_emit,
-                    cancel_event=cancel_ev,
-                )
-                _push_async({"event": "final", "job_id": job_id_holder[0], "result": res})
-                return res
-            except ExecutionCancelledError:
-                _push_async({"event": "cancelled", "job_id": job_id_holder[0]})
-                raise
-            except Exception as exc:
-                _push_async({
-                    "event": "error",
-                    "job_id": job_id_holder[0],
-                    "status_code": _status_for_error(exc),
-                    "detail": str(exc),
-                })
-                raise
-            finally:
-                _push_async(async_sentinel)
-
-        job_id_holder: List[str] = ["pending"]
-        job_id, _ev_q, cancel_ev, _sentinel = worker_queue.submit(
+        job_id, _ev_q, cancel_ev, sentinel = worker_queue.submit(
             _run_job,
             error_status_resolver=_status_for_error,
             airline_id=principal.airline_id,
+            on_item=_push_async,
         )
-        job_id_holder[0] = job_id
 
         async def event_generator():
             deadline = time.monotonic() + float(cfg.stream_timeout_sec)
+            stream_finished = False
             try:
                 while True:
                     if await request.is_disconnected():
@@ -767,15 +746,16 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
                         item = await asyncio.wait_for(async_ev_queue.get(), timeout=min(0.25, max(0.05, remain)))
                     except asyncio.TimeoutError:
                         continue
-                    if item is async_sentinel:
+                    if item is sentinel:
+                        stream_finished = True
                         break
-                    if isinstance(item, dict) and item.get("job_id") in (None, "pending"):
-                        item = {**item, "job_id": job_id}
                     yield f"data: {json.dumps(item, ensure_ascii=False, default=str)}\n\n"
                     if isinstance(item, dict) and item.get("event") in ("final", "error", "cancelled"):
+                        stream_finished = True
                         break
             finally:
-                cancel_ev.set()
+                if not stream_finished:
+                    cancel_ev.set()
 
         return StreamingResponse(
             event_generator(),
