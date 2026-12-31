@@ -113,13 +113,17 @@ jobs:
               # In-envelope LMC on signed release appends to lmc_amendments without mutating releases.ofp_json
               lmc = store.apply_dcs_lmc(release_id=rel_a["release_id"], actor_id="dcs_a", pax_delta=2, lmc_threshold_kg=500.0, airline_id="TENANT_A")
               assert lmc["amendment_triggered"] is False
-              # ANSI ON CONFLICT upserts (EFB, OpsSpecs, CMS, AIRAC, dataset_snapshots)
-              efb = store.save_efb_package(airline_id="TENANT_A", release_id=rel_a["release_id"], flight_no="CCA101", audit_hash="hash_pg_a", decision="GO", block_fuel_kg=8200.0, payload={"ok": True}, dispatched_by="disp_a")
-              efb2 = store.save_efb_package(airline_id="TENANT_A", release_id=rel_a["release_id"], flight_no="CCA101", audit_hash="hash_pg_a", decision="GO", block_fuel_kg=8200.0, payload={"ok": True, "v": 2}, dispatched_by="disp_a")
-              assert efb["package_id"] and efb2["package_id"]
-              store.upsert_opsspecs_rule(airline_id="TENANT_A", level="AIRLINE", rule_key="DEFAULT", rules={"contingency_pct": 0.05}, actor_id="chief_a")
-              store.upsert_cms_crew_roster(airline_id="TENANT_A", flight_no="CCA101", roster={"crew": [{"crew_id": "P1", "role": "PIC", "duty_hours_7d": 20.0}]}, actor_id="cms_a")
-              store.save_dataset_snapshot("airports", "v1", "sha_snap", {"count": 1}, {"ZBAA": {}})
+              # ANSI ON CONFLICT upserts (EFB, OpsSpecs, CMS, dataset_snapshots) exercised twice each!
+              efb_pkg = {"package_id": "EFB-PG-1", "flight_no": "CCA101", "audit_hash": "hash_pg_a", "decision": "GO", "block_fuel_kg": 8200.0, "dispatched_by": "disp_a", "status": "SENT"}
+              efb1 = store.save_efb_package(airline_id="TENANT_A", release_id=rel_a["release_id"], pkg=efb_pkg)
+              efb2 = store.save_efb_package(airline_id="TENANT_A", release_id=rel_a["release_id"], pkg={**efb_pkg, "status": "DISPATCHED"})
+              assert efb1["package_id"] == "EFB-PG-1" and efb2["package_id"] == "EFB-PG-1"
+              store.save_opsspecs_override(airline_id="TENANT_A", level="AIRLINE", rule_key="DEFAULT", rules={"contingency_min_pct": 0.05}, actor_id="chief_a")
+              store.save_opsspecs_override(airline_id="TENANT_A", level="AIRLINE", rule_key="DEFAULT", rules={"contingency_min_pct": 0.06}, actor_id="chief_a")
+              store.upsert_cms_crew_roster(airline_id="TENANT_A", flight_no="CCA101", roster={"crew_members": [{"crew_id": "P1", "role": "PIC", "duty_7d_hr": 20.0}]}, actor_id="cms_a")
+              store.upsert_cms_crew_roster(airline_id="TENANT_A", flight_no="CCA101", roster={"crew_members": [{"crew_id": "P1", "role": "PIC", "duty_7d_hr": 22.0}]}, actor_id="cms_a")
+              store.save_dataset_snapshot("airports", {"ZBAA": {}}, {"dataset_version": "v1", "content_sha256": "sha_snap"})
+              store.save_dataset_snapshot("airports", {"ZBAA": {"elev_ft": 116}}, {"dataset_version": "v2", "content_sha256": "sha_snap2"})
 
               # Cross-tenant RLS isolation proof under TENANT_B (enforced at PostgreSQL engine level!)
               assert store.get_release(rel_a["release_id"], airline_id="TENANT_B") is None
@@ -139,7 +143,7 @@ jobs:
                   conn_b.close()
               # Shared dataset_snapshots remains readable without tenant RLS lockout
               snap = store.get_dataset_snapshot("airports")
-              assert snap is not None and snap["dataset_version"] == "v1"
+              assert snap is not None and snap[1]["dataset_version"] == "v2"
               print("PostgreSQL 16 FORCE RLS + Migrations 001-007 + ANSI upserts VERIFIED!")
           PY
 
