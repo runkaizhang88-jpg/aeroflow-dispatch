@@ -15,7 +15,7 @@
         "altn2_icao": "NONE",
         "takeoff_altn_icao": "ZBAD",
         "redispatch_dest_icao": "PANC",
-        "cruise_fl": 350,
+        "cruise_fl": 330,
         "cost_index": 45,
         "pbn_spec": "RNP4",
         "etops_rule_min": "180",
@@ -23,7 +23,8 @@
         "wind_comp_kt": 35,
         "route_factor": 1.05,
         "crew_augmented": true,
-        "crew_size": 4
+        "crew_size": 4,
+        "rest_facility_class": "CLASS_1"
       }
     },
     {
@@ -49,7 +50,9 @@
         "altn_metar": "METAR KSFO 241700Z 28012KT 10SM SCT030 15/09 A3008",
         "altn_taf": "TAF KSFO 241500Z 2416/2522 28012KT P6SM SCT030",
         "to_altn_metar": "METAR ZBAD 241700Z 34008KT 8000 FEW030 M01/M05 Q1024 NOSIG",
-        "to_altn_taf": "TAF ZBAD 241500Z 2418/2518 34008KT 8000 FEW030"
+        "to_altn_taf": "TAF ZBAD 241500Z 2418/2518 34008KT 8000 FEW030",
+        "dest1_metar": "METAR PANC 241700Z 02008KT 10SM FEW035 M04/M09 A2992",
+        "dest1_taf": "TAF PANC 241500Z 2416/2522 02010KT P6SM SCT035"
       }
     },
     {
@@ -67,7 +70,7 @@
       "position": { "x": 360, "y": 255 },
       "params": {
         "enabled": false,
-        "mel_id": "MEL-49-11-01",
+        "mel_id": "MEL-49-10-01",
         "extra_burn_pct": 0
       }
     },
@@ -95,11 +98,11 @@
       "type": "PayloadManifest",
       "position": { "x": 700, "y": 445 },
       "params": {
-        "pax_fwd": 58,
+        "pax_fwd": 68,
         "pax_mid": 60,
-        "pax_aft": 58,
-        "cargo_fwd_kg": 5500,
-        "cargo_aft_kg": 5500,
+        "pax_aft": 48,
+        "cargo_fwd_kg": 9000,
+        "cargo_aft_kg": 2000,
         "baggage_adjust_kg": 3500
       }
     },

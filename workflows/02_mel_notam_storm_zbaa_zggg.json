@@ -60,7 +60,8 @@
       "position": { "x": 360, "y": 255 },
       "params": {
         "enabled": true,
-        "mel_id": "MEL-49-11-01",
+        "mel_id": "MEL-49-10-01",
+        "om_verified": true,
         "extra_burn_pct": 0
       }
     },
@@ -71,6 +72,7 @@
       "params": {
         "enabled": true,
         "mel_id": "MEL-32-42-01",
+        "om_verified": true,
         "extra_burn_pct": 0
       }
     },

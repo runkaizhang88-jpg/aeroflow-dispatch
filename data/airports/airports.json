@@ -751,14 +751,14 @@
       "lat": 53.1687,
       "lon": 158.4511,
       "elev_ft": 131,
-      "primary_rwy": "16R",
-      "rwy_hdg_deg": 157,
+      "primary_rwy": "34R",
+      "rwy_hdg_deg": 337,
       "longest_rwy_m": 3400,
       "runways": [
         {
-          "ident": "16R/34L",
-          "le_ident": "16R",
-          "he_ident": "34L",
+          "ident": "16L/34R",
+          "le_ident": "16L",
+          "he_ident": "34R",
           "length_m": 3400,
           "le_hdg_deg": 157,
           "surface": "CON"
@@ -1815,18 +1815,10 @@
       "lat": 29.298,
       "lon": 90.912,
       "elev_ft": 11713,
-      "primary_rwy": "09",
-      "rwy_hdg_deg": 90,
+      "primary_rwy": "10L",
+      "rwy_hdg_deg": 100,
       "longest_rwy_m": 4000,
       "runways": [
-        {
-          "ident": "09/27",
-          "le_ident": "09",
-          "he_ident": "27",
-          "length_m": 4000,
-          "le_hdg_deg": 90,
-          "surface": "Concrete"
-        },
         {
           "ident": "10L/28R",
           "le_ident": "10L",
@@ -1840,13 +1832,13 @@
           "le_ident": "10R",
           "he_ident": "28L",
           "length_m": 4000,
-          "le_hdg_deg": 89,
+          "le_hdg_deg": 100,
           "surface": "ASPH"
         }
       ],
-      "precision_runways": 3,
-      "landing_min_ceiling_m": 60,
-      "landing_min_vis_m": 800
+      "precision_runways": 2,
+      "landing_min_ceiling_m": 150,
+      "landing_min_vis_m": 1600
     },
     "ZUUU": {
       "icao": "ZUUU",

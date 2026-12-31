@@ -36,7 +36,7 @@ class MELDeviationNode(DispatchNode):
             {"name": "mel_id", "label": "保留故障 / CDL 项", "type": "select", "default": "MEL-21-51-01", "options": options},
             {"name": "enabled", "label": "启用此偏离修正", "type": "boolean", "default": True},
             {"name": "deferred_utc", "label": "保留起始时间 (可选 ISO UTC)", "type": "string", "default": ""},
-            {"name": "om_verified", "label": "(O)/(M) 放行程序已完成", "type": "boolean", "default": True},
+            {"name": "om_verified", "label": "(O)/(M) 放行程序已完成", "type": "boolean", "default": False},
         ]
 
     def cache_key_extras(self, params: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any]:
@@ -53,17 +53,17 @@ class MELDeviationNode(DispatchNode):
     ) -> Dict[str, Any]:
         ac = copy.deepcopy(inputs["aircraft"])
         catalog = load_mel_catalog()
-        mel_id = str(params.get("mel_id", "NONE"))
+        mel_id = str(params.get("mel_id", "NONE")).strip().upper()
         enabled = bool(params.get("enabled", True))
         deferred_str = str(params.get("deferred_utc") or "").strip()
-        om_verified = bool(params.get("om_verified", True))
+        om_verified = bool(params.get("om_verified", False))
 
-        item = catalog.get(mel_id, catalog["NONE"])
         if not enabled or mel_id == "NONE":
+            item_none = catalog.get(mel_id, catalog["NONE"])
             return {
                 "aircraft": ac,
                 "_kpi": [{"k": "STATUS", "v": "BYPASSED"}, {"k": "ITEM", "v": mel_id}],
-                "_ui": {"active": False, "mel_id": mel_id, "title": item["title"], "tags": ["BYPASSED"]},
+                "_ui": {"active": False, "mel_id": mel_id, "title": item_none["title"], "tags": ["BYPASSED"]},
                 "_summary": f"BYPASS · {mel_id}",
             }
 
@@ -79,15 +79,20 @@ class MELDeviationNode(DispatchNode):
             om_verified=om_verified,
             source="MEL_NODE",
         )
+        item = applied["item"]
         tags = applied["tags"]
         is_expired = applied["is_expired"]
+        is_unknown = applied.get("is_unknown", False)
         conflicts_here = applied["conflicts"]
 
+        status_lbl = (
+            "UNKNOWN" if is_unknown else ("EXPIRED" if is_expired else ("CONFLICT" if conflicts_here else item["category"]))
+        )
         return {
             "aircraft": ac,
             "_kpi": [
                 {"k": "ACTIVE", "v": mel_id},
-                {"k": "STATUS", "v": "EXPIRED" if is_expired else ("CONFLICT" if conflicts_here else item["category"])},
+                {"k": "STATUS", "v": status_lbl},
             ],
             "_ui": {"active": True, "mel_id": mel_id, "title": item["title"], "tags": tags},
             "_summary": f"ACTIVE {mel_id} · {' | '.join(tags)}",

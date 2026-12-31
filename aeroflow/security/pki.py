@@ -170,12 +170,21 @@ class PKIManager:
         return f"{clean}_{digest}"
 
     def _key_passphrase(self) -> bytes:
-        env_pw = os.getenv("AEROFLOW_PKI_KEY_PASSPHRASE", "").strip()
+        env_pw = (
+            os.getenv("AEROFLOW_PKI_KEY_PASSPHRASE", "").strip()
+            or os.getenv("AEROFLOW_PKI_KEK_PASSPHRASE", "").strip()
+        )
         if env_pw:
             return env_pw.encode("utf-8")
+        env_name = os.getenv("AEROFLOW_ENV", "development").strip().lower()
+        if env_name not in ("", "development", "dev", "test"):
+            raise RuntimeError(
+                "Production PKI Fail-Closed: AEROFLOW_PKI_KEY_PASSPHRASE (or HSM/KMS) must be configured "
+                "in production; plaintext .pki_kek co-located on disk is forbidden."
+            )
         kek_file = self.pki_dir / ".pki_kek"
         if not kek_file.exists():
-            _write_secure_bytes(kek_file, os.urandom(32).hex().encode("ascii"))
+            _write_secure_bytes(kek_file, os.urandom(32).hex().encode("ascii"), 0o600)
         return kek_file.read_bytes().strip()
 
     def _load_or_gen_ed25519(self, filename: str) -> Ed25519PrivateKey:
@@ -202,11 +211,8 @@ class PKIManager:
 
     def _ensure_ca_hierarchy(self) -> None:
         now = datetime.now(timezone.utc)
-        root_key_p = self.pki_dir / "root_ca.ed25519.pem"
         root_cert_p = self.pki_dir / "root_ca.cert.pem"
-        iss_key_p = self.pki_dir / "issuing_ca.ed25519.pem"
         iss_cert_p = self.pki_dir / "issuing_ca.cert.pem"
-        tsa_key_p = self.pki_dir / "tsa_authority.ed25519.pem"
         tsa_cert_p = self.pki_dir / "tsa_authority.cert.pem"
 
         self._root_key = self._load_or_gen_ed25519("root_ca.ed25519.pem")
@@ -434,6 +440,10 @@ class PKIManager:
         expected_airline_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Revoke a signer's X.509 certificate and immediately republish the CA-signed X.509 CRL."""
+        # P0-23: Reject wildcard tenant bypass ("*") strictly!
+        if expected_airline_id is not None and str(expected_airline_id).strip() in ("", "*"):
+            raise PermissionError("Wildcard or empty expected_airline_id is prohibited for certificate revocation.")
+
         safe = self._safe_id(signer_key_id)
         cert_path = self.pki_dir / f"{safe}.cert.pem"
         if require_existing:
@@ -447,7 +457,7 @@ class PKIManager:
         else:
             _, cert, _, fp = self.get_or_create_signer_cert(signer_key_id)
 
-        if expected_airline_id and expected_airline_id != "*":
+        if expected_airline_id:
             org_attrs = cert.subject.get_attributes_for_oid(NameOID.ORGANIZATION_NAME)
             cert_org = str(org_attrs[0].value) if org_attrs else ""
             expected_org = f"Airline-{expected_airline_id.upper()}"
@@ -521,15 +531,17 @@ class PKIManager:
     def issue_rfc3161_timestamp(self, imprint_sha256: bytes) -> Dict[str, Any]:
         """
         Issue an RFC 3161 Time-Stamp Token over `imprint_sha256`.
-        - If `AEROFLOW_RFC3161_TSA_URL` is configured, sends a real DER TimeStampReq over HTTP.
+        - If `AEROFLOW_RFC3161_TSA_URL` is configured, sends a real DER TimeStampReq via SSRF-safe HTTP.
           In production/staging (non dev/test), external TSA errors fail closed instead of silently
           downgrading to local software timestamps.
         - Otherwise issues a cryptographically signed TSTInfo token signed by the dedicated X.509
           TSA certificate (ExtendedKeyUsage.TIME_STAMPING), verifiable offline.
         """
+        from aeroflow.adapters.base import safe_urlopen
+
         tsa_url = os.environ.get("AEROFLOW_RFC3161_TSA_URL", "").strip()
         env_name = os.environ.get("AEROFLOW_ENV", "development").strip().lower()
-        is_prod_like = env_name not in ("development", "dev", "test")
+        is_prod_like = env_name not in ("", "development", "dev", "test")
         gen_time = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         nonce = secrets.randbits(63)
         req_der = build_rfc3161_timestamp_request_der(imprint_sha256, nonce=nonce)
@@ -542,8 +554,14 @@ class PKIManager:
                     headers={"Content-Type": "application/timestamp-query"},
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=6.0) as resp:
-                    resp_der = resp.read()
+                status, resp_der = safe_urlopen(
+                    req,
+                    timeout=6.0,
+                    max_bytes=2 * 1024 * 1024,
+                    allow_localhost=not is_prod_like,
+                )
+                if status >= 400:
+                    raise RuntimeError(f"TSA HTTP status {status}")
                 tok_b64 = base64.b64encode(resp_der).decode("ascii")
                 return {
                     "tsa_mode": "EXTERNAL_RFC3161_TSA",
@@ -620,8 +638,7 @@ class PKIManager:
         ocsp_snap = self.check_ocsp_status(cert)
         hsm = get_hsm_provider_status()
 
-        # v8.0 Long-Term Validation (PAdES-LTV style) archive snapshot:
-        # Persists signed CRL + signed OCSP response + CA chain at exact signing instant.
+        # PAdES-LTV style archive snapshot: signed OCSP response + CRL hash + CA chain at exact signing instant.
         ltv_bundle = {
             "schema": "AEROFLOW_PKI_LTV_V1",
             "captured_at_utc": tsa_res["gen_time_utc"],
@@ -661,10 +678,6 @@ class PKIManager:
     ) -> Dict[str, Any]:
         """
         Verify X.509 v3 chain (Signer -> Issuing CA -> Root CA), LTV historical validity, KeyUsage, CRL, and OCSP.
-        When `signed_at_utc` is supplied (Long-Term Validation / historical audit verification):
-        - Certificate validity window is checked at `signed_at_utc` rather than current wall-clock time,
-          so historical archives remain verifiable after the signer's 2-year certificate naturally expires.
-        - A later revocation only invalidates signatures created AT OR AFTER `revocation_date_utc`.
         """
         if not signer_cert_pem:
             return {"valid": False, "reason": "Missing X.509 certificate", "ocsp_status": "UNKNOWN", "crl_revoked": False}
@@ -747,8 +760,39 @@ class PKIManager:
         except Exception as exc:
             return {"valid": False, "reason": f"Chain verification failed: {exc}", "ocsp_status": "ERROR", "crl_revoked": False}
 
-    def verify_rfc3161_token(self, payload: Dict[str, Any], signature_ed25519_b64: str, rfc3161_token_b64: str) -> Dict[str, Any]:
-        """Independently verify RFC 3161 Time-Stamp Token signature & SHA-256 message imprint."""
+    def _load_tsa_trust_anchors(self, extra_anchors: Optional[List[x509.Certificate]] = None) -> List[x509.Certificate]:
+        anchors: List[x509.Certificate] = [self._root_cert, self._issuing_cert]
+        if extra_anchors:
+            anchors.extend(extra_anchors)
+        bundle_path = os.getenv("AEROFLOW_RFC3161_TSA_CA_BUNDLE", "").strip()
+        if bundle_path and Path(bundle_path).exists():
+            raw_pem = Path(bundle_path).read_bytes()
+            for part in raw_pem.split(b"-----END CERTIFICATE-----"):
+                if b"-----BEGIN CERTIFICATE-----" in part:
+                    cert_bytes = part[part.index(b"-----BEGIN CERTIFICATE-----") :] + b"-----END CERTIFICATE-----\n"
+                    try:
+                        anchors.append(x509.load_pem_x509_certificate(cert_bytes))
+                    except Exception:
+                        continue
+        return anchors
+
+    def verify_rfc3161_token(
+        self,
+        payload: Dict[str, Any],
+        signature_ed25519_b64: str,
+        rfc3161_token_b64: str,
+        *,
+        expected_nonce: Optional[int] = None,
+        extra_trust_anchors: Optional[List[x509.Certificate]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Independently & cryptographically verify an RFC 3161 Time-Stamp Token (P0-18):
+        - Internal format: verifies TSA cert chain -> Issuing CA, TIME_STAMPING EKU, Ed25519 sig & SHA-256 imprint.
+        - External ASN.1 DER TimeStampResp: parses full CMS SignedData -> encapContentInfo(TSTInfo) -> SignerInfo,
+          cryptographically verifies SignerInfo signature over signedAttrs/TSTInfo using TSA X.509 cert public key,
+          verifies TSA cert chains to a trusted CA anchor & holds TIME_STAMPING EKU, validates genTime window,
+          compares exact SHA-256 messageImprint bytes (and optional nonce). ZERO substring shortcuts!
+        """
         if not rfc3161_token_b64:
             return {"valid": False, "reason": "No RFC 3161 token attached"}
         try:
@@ -762,12 +806,11 @@ class PKIManager:
                 env = json.loads(raw.decode("utf-8"))
                 if env.get("format") == "RFC3161_TST_ENVELOPE_V1":
                     tst = env["tst_info"]
-                    if tst.get("message_imprint_hex") != expected_imprint:
+                    if not hmac.compare_digest(str(tst.get("message_imprint_hex") or ""), expected_imprint):
                         return {"valid": False, "reason": "RFC 3161 message imprint mismatch"}
                     tsa_pub = self._tsa_cert.public_key()
                     if not isinstance(tsa_pub, Ed25519PublicKey):
                         return {"valid": False, "reason": "Invalid TSA public key"}
-                    # Verify TSA cert signed by Issuing CA and has TIME_STAMPING EKU
                     iss_pub = self._issuing_cert.public_key()
                     assert isinstance(iss_pub, Ed25519PublicKey)
                     iss_pub.verify(self._tsa_cert.signature, self._tsa_cert.tbs_certificate_bytes)
@@ -786,74 +829,12 @@ class PKIManager:
                     }
                 return {"valid": False, "reason": "Unsupported JSON timestamp envelope format"}
 
-            # External ASN.1 DER TimeStampResp + CMS/PKCS#7 SignedData validation (v6.0):
-            # 1) Outer TimeStampResp must be a DER SEQUENCE (0x30)
-            # 2) Inner PKIStatusInfo SEQUENCE must start with INTEGER 0 (granted) or 1 (grantedWithMods)
-            # 3) Must contain CMS SignedData OID (1.2.840.113549.1.7.2) + id-ct-TSTInfo OID (1.2.840.113549.1.9.16.1.4)
-            # 4) Must extract real X.509 TSA certificate from PKCS#7 SignedData with TIME_STAMPING EKU
-            # 5) Must contain the exact 32-byte SHA-256 message imprint
-            from cryptography.hazmat.primitives.serialization import pkcs7 as _pkcs7
-
-            def _read_tlv(buf: bytes, offset: int) -> Tuple[int, int, int]:
-                if offset + 2 > len(buf):
-                    raise ValueError("Truncated ASN.1 DER TLV")
-                tag = buf[offset]
-                lb = buf[offset + 1]
-                if lb & 0x80:
-                    n = lb & 0x7F
-                    if n == 0 or offset + 2 + n > len(buf):
-                        raise ValueError("Invalid ASN.1 DER length")
-                    length = int.from_bytes(buf[offset + 2 : offset + 2 + n], "big")
-                    val_start = offset + 2 + n
-                else:
-                    length = lb
-                    val_start = offset + 2
-                val_end = val_start + length
-                if val_end > len(buf):
-                    raise ValueError("ASN.1 DER element overflows buffer")
-                return tag, val_start, val_end
-
-            if len(raw) < 60 or raw[0] != 0x30:
-                return {"valid": False, "reason": "External RFC 3161 token is not a valid ASN.1 DER SEQUENCE"}
-            _, resp_start, resp_end = _read_tlv(raw, 0)
-            st_tag, st_start, st_end = _read_tlv(raw, resp_start)
-            if st_tag != 0x30:
-                return {"valid": False, "reason": "External RFC 3161 TimeStampResp missing PKIStatusInfo SEQUENCE"}
-            if st_start + 3 > st_end or raw[st_start] != 0x02 or raw[st_start + 1] != 0x01 or raw[st_start + 2] not in (0, 1):
-                return {"valid": False, "reason": "External RFC 3161 PKIStatus is not granted (0) or grantedWithMods (1)"}
-
-            # Extract TimeStampToken (CMS ContentInfo) immediately following PKIStatusInfo
-            if st_end >= resp_end:
-                return {"valid": False, "reason": "External RFC 3161 TimeStampResp missing CMS TimeStampToken"}
-            tst_tag, _, tst_end = _read_tlv(raw, st_end)
-            if tst_tag != 0x30:
-                return {"valid": False, "reason": "External RFC 3161 TimeStampToken is not a CMS ContentInfo SEQUENCE"}
-            cms_der = raw[st_end:tst_end]
-
-            # Verify CMS SignedData OID (1.2.840.113549.1.7.2)
-            oid_signed_data = bytes([0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02])
-            if oid_signed_data not in cms_der:
-                return {"valid": False, "reason": "External RFC 3161 token lacks CMS SignedData OID"}
-
-            # Parse X.509 certificates embedded in PKCS#7 SignedData and verify TIME_STAMPING EKU
-            certs = _pkcs7.load_der_pkcs7_certificates(cms_der)
-            if not certs:
-                return {"valid": False, "reason": "External RFC 3161 CMS SignedData contains no TSA X.509 certificate"}
-            has_tsa_eku = False
-            for cert in certs:
-                try:
-                    eku = cert.extensions.get_extension_for_oid(ExtensionOID.EXTENDED_KEY_USAGE).value
-                    if ExtendedKeyUsageOID.TIME_STAMPING in eku:
-                        has_tsa_eku = True
-                        break
-                except x509.ExtensionNotFound:
-                    continue
-            if not has_tsa_eku:
-                return {"valid": False, "reason": "External RFC 3161 CMS certificate lacks id-kp-timeStamping EKU"}
-
-            if expected_imprint_bytes not in cms_der:
-                return {"valid": False, "reason": "External RFC 3161 CMS response does not contain expected SHA-256 message imprint"}
-            return {"valid": True, "tsa_mode": "EXTERNAL_RFC3161_CMS_VERIFIED", "cms_cert_count": len(certs)}
+            return verify_external_rfc3161_cms_der(
+                raw,
+                expected_imprint_bytes=expected_imprint_bytes,
+                trust_anchors=self._load_tsa_trust_anchors(extra_trust_anchors),
+                expected_nonce=expected_nonce,
+            )
         except Exception as exc:
             return {"valid": False, "reason": f"RFC 3161 verification error: {exc}"}
 
@@ -866,20 +847,36 @@ class PKIManager:
         signer_cert_pem: str = "",
         rfc3161_token_b64: str = "",
         signed_at_utc: Optional[str] = None,
+        ltv_bundle: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Full 5-layer audit verification: Ed25519 sig + Cert/Key Binding + X.509 CA Chain + CRL/OCSP + RFC 3161 TSA."""
+        """Full 6-layer fail-closed audit verification: Ed25519 + Cert/Key Binding + X.509 CA Chain + CRL/OCSP + RFC 3161 TSA + LTV Bundle."""
         sig_ok = verify_ed25519_envelope(payload, signature_ed25519_b64, public_key_pem)
+        # P0-18: Fail closed on missing X.509 certificate or missing RFC 3161 timestamp token!
         if not signer_cert_pem:
-            # Backward compatibility for v3.0 legacy rows lacking X.509 cert column
             return {
-                "pki_verified": sig_ok,
+                "pki_verified": False,
                 "ed25519_ok": sig_ok,
-                "cert_pubkey_match": None,
-                "x509_chain_ok": None,
-                "ocsp_status": "LEGACY_RAW_KEY",
-                "rfc3161_ok": None,
+                "cert_pubkey_match": False,
+                "x509_chain_ok": False,
+                "x509_reason": "Missing signer X.509 certificate (fail-closed)",
+                "ocsp_status": "MISSING_CERT",
+                "rfc3161_ok": False,
+                "ltv_bundle_verified": False,
             }
+        if not rfc3161_token_b64:
+            return {
+                "pki_verified": False,
+                "ed25519_ok": sig_ok,
+                "cert_pubkey_match": False,
+                "x509_chain_ok": False,
+                "x509_reason": "Missing RFC 3161 timestamp token (fail-closed)",
+                "ocsp_status": "MISSING_TSA",
+                "rfc3161_ok": False,
+                "ltv_bundle_verified": False,
+            }
+
         cert_pubkey_match = False
+        cert_obj: Optional[x509.Certificate] = None
         try:
             cert_obj = x509.load_pem_x509_certificate(signer_cert_pem.encode("ascii"))
             loaded_pub = serialization.load_pem_public_key(public_key_pem.encode("ascii"))
@@ -893,9 +890,42 @@ class PKIManager:
         except Exception:
             cert_pubkey_match = False
 
+        # Use caller/verifier-supplied historical timestamp (never untrusted backdated client payload fields!)
         chain_res = self.verify_certificate_chain_and_revocation(signer_cert_pem, signed_at_utc=signed_at_utc)
-        tsa_res = self.verify_rfc3161_token(payload, signature_ed25519_b64, rfc3161_token_b64) if rfc3161_token_b64 else {"valid": True}
-        all_ok = sig_ok and cert_pubkey_match and bool(chain_res["valid"]) and bool(tsa_res["valid"])
+        tsa_res = self.verify_rfc3161_token(payload, signature_ed25519_b64, rfc3161_token_b64)
+
+        # Verify persisted LTV bundle (signed RFC 6960 OCSP response + cert serial match) if supplied
+        ltv_ok = True
+        ltv_reason = "NOT_PROVIDED"
+        if isinstance(ltv_bundle, dict) and ltv_bundle:
+            ltv_ok = False
+            try:
+                if cert_obj is None:
+                    ltv_reason = "INVALID_CERT"
+                elif str(ltv_bundle.get("cert_serial_hex", "")).lower() != format(cert_obj.serial_number, "x").lower():
+                    ltv_reason = "LTV_SERIAL_MISMATCH"
+                elif ltv_bundle.get("ocsp_response_b64"):
+                    ocsp_der = base64.b64decode(str(ltv_bundle["ocsp_response_b64"]).encode("ascii"))
+                    ocsp_parsed = ocsp.load_der_ocsp_response(ocsp_der)
+                    iss_pub = self._issuing_cert.public_key()
+                    if isinstance(iss_pub, Ed25519PublicKey):
+                        iss_pub.verify(ocsp_parsed.signature, ocsp_parsed.tbs_response_bytes)
+                    if (
+                        ocsp_parsed.response_status == ocsp.OCSPResponseStatus.SUCCESSFUL
+                        and ocsp_parsed.certificate_status == ocsp.OCSPCertStatus.GOOD
+                        and ocsp_parsed.serial_number == cert_obj.serial_number
+                    ):
+                        ltv_ok = True
+                        ltv_reason = "LTV_OCSP_CRYPTO_VERIFIED"
+                    else:
+                        ltv_reason = "LTV_OCSP_STATUS_NOT_GOOD"
+                else:
+                    ltv_reason = "LTV_MISSING_OCSP_RESPONSE"
+            except Exception as exc:
+                ltv_ok = False
+                ltv_reason = f"LTV_VERIFY_ERROR:{exc}"
+
+        all_ok = sig_ok and cert_pubkey_match and bool(chain_res["valid"]) and bool(tsa_res["valid"]) and ltv_ok
         return {
             "pki_verified": all_ok,
             "ed25519_ok": sig_ok,
@@ -910,9 +940,478 @@ class PKIManager:
             "crl_revoked": bool(chain_res.get("crl_revoked", False)),
             "historical_pre_revocation": bool(chain_res.get("historical_pre_revocation", False)),
             "ltv_post_expiry_verified": bool(chain_res.get("ltv_post_expiry_verified", False)),
+            "ltv_bundle_verified": ltv_ok,
+            "ltv_reason": ltv_reason,
             "rfc3161_ok": bool(tsa_res["valid"]),
+            "tsa_mode": tsa_res.get("tsa_mode"),
             "tsa_gen_time_utc": tsa_res.get("gen_time_utc"),
         }
+
+
+# ---------------- Real ASN.1 DER CMS SignedData + RFC 3161 TSTInfo Cryptographic Verifier (P0-18) ----------------
+
+_OID_CMS_SIGNED_DATA = bytes([0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02])
+_OID_CT_TST_INFO = bytes([0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x10, 0x01, 0x04])
+_OID_CONTENT_TYPE = bytes([0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x03])
+_OID_MSG_DIGEST = bytes([0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x04])
+_OID_SHA256 = bytes([0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01])
+_OID_SHA384 = bytes([0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02])
+_OID_SHA512 = bytes([0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03])
+_HASH_OID_MAP = {
+    _OID_SHA256: (hashlib.sha256, hashes.SHA256),
+    _OID_SHA384: (hashlib.sha384, hashes.SHA384),
+    _OID_SHA512: (hashlib.sha512, hashes.SHA512),
+}
+
+
+def _der_read_tlv(buf: bytes, offset: int) -> Tuple[int, int, int]:
+    if offset + 2 > len(buf):
+        raise ValueError("Truncated ASN.1 DER TLV")
+    tag = buf[offset]
+    lb = buf[offset + 1]
+    if lb & 0x80:
+        n = lb & 0x7F
+        if n == 0 or offset + 2 + n > len(buf):
+            raise ValueError("Invalid ASN.1 DER length (indefinite length rejected)")
+        length = int.from_bytes(buf[offset + 2 : offset + 2 + n], "big")
+        val_start = offset + 2 + n
+    else:
+        length = lb
+        val_start = offset + 2
+    val_end = val_start + length
+    if val_end > len(buf):
+        raise ValueError("ASN.1 DER element overflows buffer")
+    return tag, val_start, val_end
+
+
+def _der_iter_children(buf: bytes, start: int, end: int) -> List[Tuple[int, int, int, int]]:
+    items: List[Tuple[int, int, int, int]] = []
+    pos = start
+    while pos < end:
+        tag, vs, ve = _der_read_tlv(buf, pos)
+        items.append((tag, pos, vs, ve))
+        pos = ve
+    return items
+
+
+def _parse_asn1_gen_time(raw_bytes: bytes) -> datetime:
+    s = raw_bytes.decode("ascii").strip()
+    if not s.endswith("Z"):
+        raise ValueError(f"RFC 3161 genTime must be UTC ('Z'): {s}")
+    core = s[:-1]
+    if "." in core:
+        core = core.split(".", 1)[0]
+    return datetime.strptime(core, "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+
+
+def _verify_public_key_signature(pub: Any, signature: bytes, data: bytes, hash_cls: Any) -> None:
+    from cryptography.hazmat.primitives.asymmetric import ec, padding as _pad, rsa
+
+    if isinstance(pub, Ed25519PublicKey):
+        pub.verify(signature, data)
+    elif isinstance(pub, rsa.RSAPublicKey):
+        pub.verify(signature, data, _pad.PKCS1v15(), hash_cls())
+    elif isinstance(pub, ec.EllipticCurvePublicKey):
+        pub.verify(signature, data, ec.ECDSA(hash_cls()))
+    else:
+        raise ValueError(f"Unsupported CMS signature public key type: {type(pub).__name__}")
+
+
+def _verify_cert_signed_by(subject_cert: x509.Certificate, issuer_cert: x509.Certificate) -> bool:
+    from cryptography.hazmat.primitives.asymmetric import ec, padding as _pad, rsa
+
+    pub = issuer_cert.public_key()
+    try:
+        if isinstance(pub, Ed25519PublicKey):
+            pub.verify(subject_cert.signature, subject_cert.tbs_certificate_bytes)
+        elif isinstance(pub, rsa.RSAPublicKey):
+            pub.verify(subject_cert.signature, subject_cert.tbs_certificate_bytes, _pad.PKCS1v15(), subject_cert.signature_hash_algorithm)
+        elif isinstance(pub, ec.EllipticCurvePublicKey):
+            pub.verify(subject_cert.signature, subject_cert.tbs_certificate_bytes, ec.ECDSA(subject_cert.signature_hash_algorithm))
+        else:
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _verify_tsa_chain_to_anchors(
+    leaf: x509.Certificate,
+    pool: List[x509.Certificate],
+    trust_anchors: List[x509.Certificate],
+) -> bool:
+    """Cryptographically walk leaf -> intermediate(s) -> trusted CA anchor (rejects untrusted self-signed certs)."""
+    if not trust_anchors:
+        return False
+    cur = leaf
+    visited = set()
+    for _ in range(6):
+        if cur.serial_number in visited:
+            return False
+        visited.add(cur.serial_number)
+        # Direct match against trust anchor
+        for anchor in trust_anchors:
+            if cur.subject == anchor.subject and cur.public_key().public_bytes(
+                serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+            ) == anchor.public_key().public_bytes(
+                serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+            ):
+                return True
+            if cur.issuer == anchor.subject and _verify_cert_signed_by(cur, anchor):
+                return True
+        # Step to an intermediate cert in pool
+        next_cert = None
+        for cand in pool:
+            if cand.serial_number == cur.serial_number:
+                continue
+            if cur.issuer == cand.subject and _verify_cert_signed_by(cur, cand):
+                next_cert = cand
+                break
+        if next_cert is None:
+            return False
+        cur = next_cert
+    return False
+
+
+def verify_external_rfc3161_cms_der(
+    raw: bytes,
+    *,
+    expected_imprint_bytes: bytes,
+    trust_anchors: List[x509.Certificate],
+    expected_nonce: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Full cryptographic RFC 3161 TimeStampResp / CMS SignedData verifier (P0-18):
+    1. Parses TimeStampResp -> PKIStatusInfo (0 or 1) + ContentInfo(id-signedData) -> SignedData.
+    2. Parses encapContentInfo(id-ct-TSTInfo) -> TSTInfo (messageImprint, serialNumber, genTime, optional nonce).
+    3. Parses embedded X.509 certificates and SignerInfo(s).
+    4. Matches SignerInfo SID (IssuerAndSerialNumber) to TSA certificate, verifies TIME_STAMPING EKU,
+       verifies cert validity at genTime, and verifies cryptographic CA chain to `trust_anchors`.
+    5. Cryptographically verifies SignerInfo signature over signedAttrs (re-tagged as SET 0x31) or TSTInfo,
+       including signedAttrs content-type == id-ct-TSTInfo and message-digest == hash(TSTInfo).
+    """
+    if len(raw) < 60 or raw[0] != 0x30:
+        return {"valid": False, "reason": "External RFC 3161 token is not a valid ASN.1 DER SEQUENCE"}
+
+    _, resp_s, resp_e = _der_read_tlv(raw, 0)
+    resp_children = _der_iter_children(raw, resp_s, resp_e)
+    if len(resp_children) < 2:
+        return {"valid": False, "reason": "TimeStampResp missing PKIStatusInfo or TimeStampToken"}
+
+    st_tag, _, st_s, st_e = resp_children[0]
+    if st_tag != 0x30:
+        return {"valid": False, "reason": "PKIStatusInfo is not a SEQUENCE"}
+    st_elems = _der_iter_children(raw, st_s, st_e)
+    if not st_elems or st_elems[0][0] != 0x02:
+        return {"valid": False, "reason": "PKIStatusInfo missing status INTEGER"}
+    status_val = int.from_bytes(raw[st_elems[0][2] : st_elems[0][3]], "big")
+    if status_val not in (0, 1):
+        return {"valid": False, "reason": f"RFC 3161 PKIStatus rejected ({status_val})"}
+
+    # TimeStampToken ::= ContentInfo SEQUENCE { contentType OID, content [0] EXPLICIT SignedData }
+    ci_tag, _, ci_s, ci_e = resp_children[1]
+    if ci_tag != 0x30:
+        return {"valid": False, "reason": "TimeStampToken is not a CMS ContentInfo SEQUENCE"}
+    ci_elems = _der_iter_children(raw, ci_s, ci_e)
+    if len(ci_elems) < 2 or ci_elems[0][0] != 0x06 or raw[ci_elems[0][2] : ci_elems[0][3]] != _OID_CMS_SIGNED_DATA:
+        return {"valid": False, "reason": "CMS ContentInfo contentType is not id-signedData"}
+    if ci_elems[1][0] != 0xA0:
+        return {"valid": False, "reason": "CMS SignedData missing [0] EXPLICIT wrapper"}
+
+    sd_tag, sd_s, sd_e = _der_read_tlv(raw, ci_elems[1][2])
+    if sd_tag != 0x30:
+        return {"valid": False, "reason": "CMS SignedData is not a SEQUENCE"}
+    sd_elems = _der_iter_children(raw, sd_s, sd_e)
+    if len(sd_elems) < 4:
+        return {"valid": False, "reason": "CMS SignedData truncated"}
+
+    # SignedData: [0] version, [1] digestAlgorithms, [2] encapContentInfo, optional [0] certs, optional [1] crls, last signerInfos
+    eci_tag, _, eci_s, eci_e = sd_elems[2]
+    if eci_tag != 0x30:
+        return {"valid": False, "reason": "CMS encapContentInfo is not a SEQUENCE"}
+    eci_elems = _der_iter_children(raw, eci_s, eci_e)
+    if len(eci_elems) < 2 or eci_elems[0][0] != 0x06 or raw[eci_elems[0][2] : eci_elems[0][3]] != _OID_CT_TST_INFO:
+        return {"valid": False, "reason": "CMS encapContentInfo eContentType is not id-ct-TSTInfo"}
+    if eci_elems[1][0] != 0xA0:
+        return {"valid": False, "reason": "CMS encapContentInfo missing [0] eContent"}
+    ec_tag, ec_s, ec_e = _der_read_tlv(raw, eci_elems[1][2])
+    if ec_tag != 0x04:
+        return {"valid": False, "reason": "CMS eContent is not an OCTET STRING"}
+    tst_info_der = raw[ec_s:ec_e]
+
+    # Parse TSTInfo SEQUENCE { version, policy, messageImprint, serialNumber, genTime, ..., nonce? }
+    ti_tag, ti_s, ti_e = _der_read_tlv(tst_info_der, 0)
+    if ti_tag != 0x30:
+        return {"valid": False, "reason": "TSTInfo is not a DER SEQUENCE"}
+    ti_elems = _der_iter_children(tst_info_der, ti_s, ti_e)
+    if len(ti_elems) < 5:
+        return {"valid": False, "reason": "TSTInfo missing required fields"}
+
+    # messageImprint ::= SEQUENCE { hashAlgorithm AlgorithmIdentifier, hashedMessage OCTET STRING }
+    mi_tag, _, mi_s, mi_e = ti_elems[2]
+    if mi_tag != 0x30:
+        return {"valid": False, "reason": "TSTInfo messageImprint is not a SEQUENCE"}
+    mi_elems = _der_iter_children(tst_info_der, mi_s, mi_e)
+    if len(mi_elems) != 2 or mi_elems[0][0] != 0x30 or mi_elems[1][0] != 0x04:
+        return {"valid": False, "reason": "TSTInfo messageImprint malformed"}
+    mi_alg_elems = _der_iter_children(tst_info_der, mi_elems[0][2], mi_elems[0][3])
+    if not mi_alg_elems or mi_alg_elems[0][0] != 0x06 or tst_info_der[mi_alg_elems[0][2] : mi_alg_elems[0][3]] != _OID_SHA256:
+        return {"valid": False, "reason": "TSTInfo messageImprint hashAlgorithm is not SHA-256"}
+    token_imprint = tst_info_der[mi_elems[1][2] : mi_elems[1][3]]
+    if not hmac.compare_digest(token_imprint, expected_imprint_bytes):
+        return {"valid": False, "reason": "TSTInfo messageImprint SHA-256 mismatch"}
+
+    if ti_elems[3][0] != 0x02 or ti_elems[4][0] != 0x18:
+        return {"valid": False, "reason": "TSTInfo missing serialNumber INTEGER or genTime GeneralizedTime"}
+    tst_serial = format(int.from_bytes(tst_info_der[ti_elems[3][2] : ti_elems[3][3]], "big"), "x")
+    gen_dt = _parse_asn1_gen_time(tst_info_der[ti_elems[4][2] : ti_elems[4][3]])
+
+    # Optional nonce check
+    if expected_nonce is not None:
+        found_nonce = None
+        for tag_i, _, s_i, e_i in ti_elems[5:]:
+            if tag_i == 0x02:
+                found_nonce = int.from_bytes(tst_info_der[s_i:e_i], "big")
+                break
+        if found_nonce != expected_nonce:
+            return {"valid": False, "reason": "TSTInfo nonce mismatch"}
+
+    # Extract embedded X.509 certificates ([0] IMPLICIT) and signerInfos (SET 0x31)
+    certs: List[x509.Certificate] = []
+    signer_infos_span: Optional[Tuple[int, int]] = None
+    for tag_k, _, s_k, e_k in sd_elems[3:]:
+        if tag_k == 0xA0:
+            for c_tag, c_pos, _, c_end in _der_iter_children(raw, s_k, e_k):
+                if c_tag == 0x30:
+                    certs.append(x509.load_der_x509_certificate(raw[c_pos:c_end]))
+        elif tag_k == 0x31:
+            signer_infos_span = (s_k, e_k)
+
+    if not certs:
+        return {"valid": False, "reason": "CMS SignedData contains no embedded X.509 TSA certificates"}
+    if signer_infos_span is None:
+        return {"valid": False, "reason": "CMS SignedData missing SignerInfos SET"}
+
+    si_list = _der_iter_children(raw, signer_infos_span[0], signer_infos_span[1])
+    if not si_list:
+        return {"valid": False, "reason": "CMS SignerInfos SET is empty"}
+
+    # Cryptographically verify at least one valid SignerInfo matching a trusted TSA cert
+    last_err = "No SignerInfo verified"
+    for si_tag, _, si_s, si_e in si_list:
+        if si_tag != 0x30:
+            continue
+        si_elems = _der_iter_children(raw, si_s, si_e)
+        if len(si_elems) < 5:
+            last_err = "SignerInfo truncated"
+            continue
+
+        # SignerInfo: version, sid, digestAlgorithm, [signedAttrs 0xA0], signatureAlgorithm, signature OCTET STRING
+        sid_tag, _, sid_s, sid_e = si_elems[1]
+        matched_cert: Optional[x509.Certificate] = None
+        if sid_tag == 0x30:
+            # IssuerAndSerialNumber SEQUENCE { issuer Name, serialNumber INTEGER }
+            ias_elems = _der_iter_children(raw, sid_s, sid_e)
+            if len(ias_elems) == 2 and ias_elems[1][0] == 0x02:
+                sid_serial = int.from_bytes(raw[ias_elems[1][2] : ias_elems[1][3]], "big")
+                for c in certs:
+                    if c.serial_number == sid_serial:
+                        matched_cert = c
+                        break
+        elif sid_tag == 0x80:
+            ski_bytes = raw[sid_s:sid_e]
+            for c in certs:
+                try:
+                    if c.extensions.get_extension_for_class(x509.SubjectKeyIdentifier).value.digest == ski_bytes:
+                        matched_cert = c
+                        break
+                except x509.ExtensionNotFound:
+                    continue
+
+        if matched_cert is None:
+            last_err = "SignerInfo SID does not match any embedded X.509 certificate"
+            continue
+
+        # Verify TIME_STAMPING EKU, validity window at genTime, and trusted CA chain!
+        try:
+            eku = matched_cert.extensions.get_extension_for_oid(ExtensionOID.EXTENDED_KEY_USAGE).value
+            if ExtendedKeyUsageOID.TIME_STAMPING not in eku:
+                last_err = "TSA certificate lacks id-kp-timeStamping EKU"
+                continue
+        except x509.ExtensionNotFound:
+            last_err = "TSA certificate missing ExtendedKeyUsage extension"
+            continue
+
+        if not (matched_cert.not_valid_before_utc <= gen_dt <= matched_cert.not_valid_after_utc):
+            last_err = "TSA certificate not valid at TSTInfo genTime"
+            continue
+
+        if not _verify_tsa_chain_to_anchors(matched_cert, certs, trust_anchors):
+            last_err = "TSA certificate does not chain to a trusted CA anchor"
+            continue
+
+        # Digest algorithm
+        da_elems = _der_iter_children(raw, si_elems[2][2], si_elems[2][3])
+        if not da_elems or da_elems[0][0] != 0x06:
+            last_err = "SignerInfo digestAlgorithm malformed"
+            continue
+        da_oid = raw[da_elems[0][2] : da_elems[0][3]]
+        if da_oid not in _HASH_OID_MAP:
+            last_err = "Unsupported SignerInfo digestAlgorithm OID"
+            continue
+        py_hash_fn, crypto_hash_cls = _HASH_OID_MAP[da_oid]
+
+        idx_ptr = 3
+        signed_attrs_span: Optional[Tuple[int, int]] = None
+        if idx_ptr < len(si_elems) and si_elems[idx_ptr][0] == 0xA0:
+            signed_attrs_span = (si_elems[idx_ptr][2], si_elems[idx_ptr][3])
+            idx_ptr += 1
+
+        if idx_ptr + 1 >= len(si_elems):
+            last_err = "SignerInfo missing signatureAlgorithm or signature"
+            continue
+        sig_el = si_elems[idx_ptr + 1]
+        if sig_el[0] != 0x04:
+            last_err = "SignerInfo signature is not an OCTET STRING"
+            continue
+        cms_sig_bytes = raw[sig_el[2] : sig_el[3]]
+
+        if signed_attrs_span is not None:
+            sa_s, sa_e = signed_attrs_span
+            # Verify signedAttrs content-type == id-ct-TSTInfo AND message-digest == hash(tst_info_der)
+            ct_ok = False
+            md_ok = False
+            expected_ec_digest = py_hash_fn(tst_info_der).digest()
+            for a_tag, _, a_s, a_e in _der_iter_children(raw, sa_s, sa_e):
+                if a_tag != 0x30:
+                    continue
+                a_parts = _der_iter_children(raw, a_s, a_e)
+                if len(a_parts) < 2 or a_parts[0][0] != 0x06 or a_parts[1][0] != 0x31:
+                    continue
+                a_oid = raw[a_parts[0][2] : a_parts[0][3]]
+                vals = _der_iter_children(raw, a_parts[1][2], a_parts[1][3])
+                if not vals:
+                    continue
+                if a_oid == _OID_CONTENT_TYPE and vals[0][0] == 0x06:
+                    if raw[vals[0][2] : vals[0][3]] == _OID_CT_TST_INFO:
+                        ct_ok = True
+                elif a_oid == _OID_MSG_DIGEST and vals[0][0] == 0x04:
+                    if hmac.compare_digest(raw[vals[0][2] : vals[0][3]], expected_ec_digest):
+                        md_ok = True
+            if not (ct_ok and md_ok):
+                last_err = "CMS signedAttrs missing valid content-type or message-digest for TSTInfo"
+                continue
+            # RFC 5652 §5.4: Re-tag IMPLICIT [0] (0xA0) as EXPLICIT SET OF (0x31) before verifying signature
+            signed_attrs_set = _der_tlv(0x31, raw[sa_s:sa_e])
+            try:
+                _verify_public_key_signature(matched_cert.public_key(), cms_sig_bytes, signed_attrs_set, crypto_hash_cls)
+            except Exception as exc:
+                last_err = f"CMS SignerInfo cryptographic signature verification failed: {exc}"
+                continue
+        else:
+            try:
+                _verify_public_key_signature(matched_cert.public_key(), cms_sig_bytes, tst_info_der, crypto_hash_cls)
+            except Exception as exc:
+                last_err = f"CMS direct TSTInfo cryptographic signature verification failed: {exc}"
+                continue
+
+        return {
+            "valid": True,
+            "tsa_mode": "EXTERNAL_RFC3161_CMS_CRYPTO_VERIFIED",
+            "gen_time_utc": gen_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "serial_number": tst_serial,
+            "cms_cert_count": len(certs),
+            "tsa_subject": matched_cert.subject.rfc4514_string(),
+        }
+
+    return {"valid": False, "reason": last_err}
+
+
+def build_rfc3161_cms_timestamp_response_der(
+    *,
+    imprint_sha256: bytes,
+    tsa_private_key: Any,
+    tsa_cert: x509.Certificate,
+    extra_certs: Optional[List[x509.Certificate]] = None,
+    gen_time: Optional[datetime] = None,
+    nonce: Optional[int] = None,
+) -> bytes:
+    """Build a standards-compliant DER RFC 3161 TimeStampResp containing a CMS SignedData SignerInfo."""
+    dt = (gen_time or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    gen_str = dt.strftime("%Y%m%d%H%M%SZ").encode("ascii")
+
+    # TSTInfo
+    sha256_alg = _der_tlv(0x30, _der_tlv(0x06, _OID_SHA256) + b"\x05\x00")
+    msg_imprint = _der_tlv(0x30, sha256_alg + _der_tlv(0x04, imprint_sha256))
+    ser_int = secrets.randbits(63) or 1
+    ser_b = ser_int.to_bytes((ser_int.bit_length() + 8) // 8, "big")
+    if ser_b[0] & 0x80:
+        ser_b = b"\x00" + ser_b
+    tst_parts = [
+        _der_tlv(0x02, b"\x01"),
+        _der_tlv(0x06, bytes([0x2B, 0x06, 0x01, 0x04, 0x01, 0x83, 0xD4, 0x5F, 0x01, 0x18, 0x61])),
+        msg_imprint,
+        _der_tlv(0x02, ser_b),
+        _der_tlv(0x18, gen_str),
+    ]
+    if nonce is not None:
+        nb = nonce.to_bytes(max(1, (nonce.bit_length() + 8) // 8), "big")
+        if nb[0] & 0x80:
+            nb = b"\x00" + nb
+        tst_parts.append(_der_tlv(0x02, nb))
+    tst_info_der = _der_tlv(0x30, b"".join(tst_parts))
+
+    # SignedAttributes (content-type + message-digest)
+    attr_ct = _der_tlv(0x30, _der_tlv(0x06, _OID_CONTENT_TYPE) + _der_tlv(0x31, _der_tlv(0x06, _OID_CT_TST_INFO)))
+    attr_md = _der_tlv(0x30, _der_tlv(0x06, _OID_MSG_DIGEST) + _der_tlv(0x31, _der_tlv(0x04, hashlib.sha256(tst_info_der).digest())))
+    sa_body = attr_ct + attr_md
+    sa_set_for_sig = _der_tlv(0x31, sa_body)
+
+    if isinstance(tsa_private_key, Ed25519PrivateKey):
+        sig_bytes = tsa_private_key.sign(sa_set_for_sig)
+        sig_alg = _der_tlv(0x30, _der_tlv(0x06, bytes([0x2B, 0x65, 0x70])))  # id-Ed25519
+    else:
+        from cryptography.hazmat.primitives.asymmetric import ec, padding as _pad, rsa
+
+        if isinstance(tsa_private_key, rsa.RSAPrivateKey):
+            sig_bytes = tsa_private_key.sign(sa_set_for_sig, _pad.PKCS1v15(), hashes.SHA256())
+            sig_alg = _der_tlv(0x30, _der_tlv(0x06, bytes([0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B])) + b"\x05\x00")
+        elif isinstance(tsa_private_key, ec.EllipticCurvePrivateKey):
+            sig_bytes = tsa_private_key.sign(sa_set_for_sig, ec.ECDSA(hashes.SHA256()))
+            sig_alg = _der_tlv(0x30, _der_tlv(0x06, bytes([0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02])))
+        else:
+            raise ValueError("Unsupported TSA signing key type")
+
+    # IssuerAndSerialNumber
+    c_ser = tsa_cert.serial_number
+    c_ser_b = c_ser.to_bytes((c_ser.bit_length() + 8) // 8, "big")
+    if c_ser_b[0] & 0x80:
+        c_ser_b = b"\x00" + c_ser_b
+    issuer_and_serial = _der_tlv(0x30, tsa_cert.issuer.public_bytes() + _der_tlv(0x02, c_ser_b))
+    signer_info = _der_tlv(
+        0x30,
+        _der_tlv(0x02, b"\x01")
+        + issuer_and_serial
+        + sha256_alg
+        + _der_tlv(0xA0, sa_body)
+        + sig_alg
+        + _der_tlv(0x04, sig_bytes),
+    )
+
+    all_certs = [tsa_cert] + list(extra_certs or [])
+    certs_der = b"".join(c.public_bytes(serialization.Encoding.DER) for c in all_certs)
+    encap_ci = _der_tlv(0x30, _der_tlv(0x06, _OID_CT_TST_INFO) + _der_tlv(0xA0, _der_tlv(0x04, tst_info_der)))
+    signed_data = _der_tlv(
+        0x30,
+        _der_tlv(0x02, b"\x03")
+        + _der_tlv(0x31, sha256_alg)
+        + encap_ci
+        + _der_tlv(0xA0, certs_der)
+        + _der_tlv(0x31, signer_info),
+    )
+    content_info = _der_tlv(0x30, _der_tlv(0x06, _OID_CMS_SIGNED_DATA) + _der_tlv(0xA0, signed_data))
+    pki_status = _der_tlv(0x30, _der_tlv(0x02, b"\x00"))
+    return _der_tlv(0x30, pki_status + content_info)
 
 
 def verify_ed25519_envelope(
@@ -955,6 +1454,10 @@ def verify_password(password: str, stored_hash: str) -> bool:
         return False
 
 
+# Pre-computed dummy PBKDF2 hash used to equalize timing when login user_id does not exist (P0-24)
+DUMMY_PBKDF2_HASH = hash_password("__aeroflow_constant_time_dummy_guard__", iterations=200_000)
+
+
 # ---------------- Expiring HMAC-SHA256 Session Tokens (JWT-Compact) ----------------
 
 
@@ -988,6 +1491,7 @@ def issue_session_token(
         "lic": license_no,
         "tid": airline_id.upper(),
         "iat": now,
+        "nbf": now,
         "exp": exp,
         "jti": jti,
     }
@@ -1000,19 +1504,25 @@ def issue_session_token(
 
 
 def verify_session_token(token: str, secret: str) -> Optional[Dict[str, Any]]:
-    """Verify signature and expiration of a session token; returns claims dict or None."""
+    """Strictly verify header alg/typ, HMAC-SHA256 signature, nbf, and exp of a session token."""
     try:
         parts = token.split(".")
         if len(parts) != 3:
             return None
         h_seg, c_seg, s_seg = parts
+        header = json.loads(_b64u_decode(h_seg).decode("utf-8"))
+        if not isinstance(header, dict) or header.get("alg") != "HS256" or str(header.get("typ", "")).upper() != "JWT":
+            return None
         signing_input = f"{h_seg}.{c_seg}".encode("ascii")
         expected_sig = hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).digest()
         actual_sig = _b64u_decode(s_seg)
         if not hmac.compare_digest(expected_sig, actual_sig):
             return None
         claims = json.loads(_b64u_decode(c_seg).decode("utf-8"))
-        if int(claims.get("exp", 0)) < int(time.time()):
+        now = int(time.time())
+        if int(claims.get("exp", 0)) < now:
+            return None
+        if claims.get("nbf") is not None and int(claims["nbf"]) > now + 30:
             return None
         return claims
     except Exception:

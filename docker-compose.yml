@@ -67,14 +67,28 @@ services:
       AEROFLOW_DATA_DIR: "/var/lib/aeroflow"
       AEROFLOW_ALLOW_LIVE_FETCH: "${AEROFLOW_ALLOW_LIVE_FETCH:-true}"
       AEROFLOW_ALLOW_HOT_RELOAD: "false"
+      AEROFLOW_STREAM_TIMEOUT_SEC: "${AEROFLOW_STREAM_TIMEOUT_SEC:-90}"
+      AEROFLOW_CORS_ORIGINS: "${AEROFLOW_CORS_ORIGINS:-http://localhost:8766,http://127.0.0.1:8766}"
       AEROFLOW_DATABASE_URL: "${AEROFLOW_DATABASE_URL:-postgresql://aeroflow_app:${POSTGRES_APP_PASSWORD:-change_me_in_production}@postgres:5432/${POSTGRES_DB:-aeroflow}}"
-      AEROFLOW_REDIS_URL: "${AEROFLOW_REDIS_URL:-redis://redis:6379/0}"
+      AEROFLOW_REDIS_URL: "${AEROFLOW_REDIS_URL:-redis://:${REDIS_PASSWORD:-change_me_redis_pw}@redis:6379/0}"
       AEROFLOW_API_KEY: "${AEROFLOW_API_KEY:-}"
       AEROFLOW_USERS_FILE: "${AEROFLOW_USERS_FILE:-}"
+      AEROFLOW_USERS_JSON: "${AEROFLOW_USERS_JSON:-}"
       AEROFLOW_SESSION_SECRET: "${AEROFLOW_SESSION_SECRET:-}"
+      AEROFLOW_SESSION_TTL_SEC: "${AEROFLOW_SESSION_TTL_SEC:-3600}"
       AEROFLOW_OIDC_ISSUER: "${AEROFLOW_OIDC_ISSUER:-}"
       AEROFLOW_OIDC_AUDIENCE: "${AEROFLOW_OIDC_AUDIENCE:-}"
+      AEROFLOW_OIDC_JWKS_JSON: "${AEROFLOW_OIDC_JWKS_JSON:-}"
+      AEROFLOW_HSM_PROVIDER: "${AEROFLOW_HSM_PROVIDER:-LOCAL_SOFTWARE_VAULT}"
+      AEROFLOW_KMS_KEY_ID: "${AEROFLOW_KMS_KEY_ID:-}"
+      AEROFLOW_PKI_KEK_PASSPHRASE: "${AEROFLOW_PKI_KEK_PASSPHRASE:-}"
       AEROFLOW_RFC3161_TSA_URL: "${AEROFLOW_RFC3161_TSA_URL:-}"
+      AEROFLOW_WAFS_GRIB2_PATH: "${AEROFLOW_WAFS_GRIB2_PATH:-}"
+      AEROFLOW_OPEN_METEO_URL: "${AEROFLOW_OPEN_METEO_URL:-}"
+      AEROFLOW_OPEN_METEO_API_KEY: "${AEROFLOW_OPEN_METEO_API_KEY:-}"
+      AEROFLOW_NOTAM_API_URL: "${AEROFLOW_NOTAM_API_URL:-}"
+      AEROFLOW_FAA_CLIENT_ID: "${AEROFLOW_FAA_CLIENT_ID:-}"
+      AEROFLOW_FAA_CLIENT_SECRET: "${AEROFLOW_FAA_CLIENT_SECRET:-}"
       AEROFLOW_SCAP_BINARY: "${AEROFLOW_SCAP_BINARY:-}"
       AEROFLOW_WORM_S3_BUCKET: "${AEROFLOW_WORM_S3_BUCKET:-}"
     volumes:
@@ -91,8 +105,9 @@ services:
       POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-change_me_in_production}"
     volumes:
       - aeroflow_pgdata:/var/lib/postgresql/data
+      - ./docker/postgres/init-rls-role.sql:/docker-entrypoint-initdb.d/01-init-rls-role.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-aeroflow}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-aeroflow} -d ${POSTGRES_DB:-aeroflow}"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -102,11 +117,11 @@ services:
     container_name: aeroflow-redis
     profiles: ["enterprise"]
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes"]
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:-change_me_redis_pw}"]
     volumes:
       - aeroflow_redis:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli -a ${REDIS_PASSWORD:-change_me_redis_pw} ping | grep -q PONG"]
       interval: 10s
       timeout: 3s
       retries: 5

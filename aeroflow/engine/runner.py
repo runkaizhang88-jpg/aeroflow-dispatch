@@ -37,25 +37,35 @@ class ExecutionCancelledError(RuntimeError):
 
 def compute_digest(payload: Any) -> str:
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 class DAGExecutionEngine:
     def __init__(self, registry: NodeRegistry, allow_live_fetch: bool = True):
         self.registry = registry
         self.allow_live_fetch = allow_live_fetch
-        self._cache: "OrderedDict[Tuple[str, str, str], Dict[str, Any]]" = OrderedDict()
+        self._cache: "OrderedDict[Tuple[str, str, str, str], Dict[str, Any]]" = OrderedDict()
         self._cache_lock = threading.RLock()
         self._external_refresh_epoch: int = 0
+        self._tenant_external_epochs: Dict[str, int] = defaultdict(int)
 
-    def clear_cache(self) -> None:
+    def clear_cache(self, airline_id: Optional[str] = None) -> None:
         with self._cache_lock:
-            self._cache.clear()
+            if airline_id is None:
+                self._cache.clear()
+            else:
+                tenant = (airline_id or "DEFAULT").strip().upper()
+                for ck in [k for k in self._cache.keys() if k[0] == tenant]:
+                    self._cache.pop(ck, None)
 
-    def bump_external_epoch(self) -> int:
+    def bump_external_epoch(self, airline_id: Optional[str] = None) -> int:
         with self._cache_lock:
-            self._external_refresh_epoch += 1
-            return self._external_refresh_epoch
+            if airline_id is None:
+                self._external_refresh_epoch += 1
+                return self._external_refresh_epoch
+            tenant = (airline_id or "DEFAULT").strip().upper()
+            self._tenant_external_epochs[tenant] += 1
+            return self._external_refresh_epoch + self._tenant_external_epochs[tenant]
 
     def execute(
         self,
@@ -69,10 +79,11 @@ class DAGExecutionEngine:
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
+        tenant_id = (airline_id or "DEFAULT").strip().upper()
         if force_recompute:
-            self.clear_cache()
+            self.clear_cache(airline_id=tenant_id)
         if force_refresh_external:
-            self.bump_external_epoch()
+            self.bump_external_epoch(airline_id=tenant_id)
 
         nodes_cfg: List[Dict[str, Any]] = workflow.get("nodes", [])
         edges_cfg: List[Dict[str, Any]] = workflow.get("edges", [])
@@ -93,7 +104,9 @@ class DAGExecutionEngine:
         live_enabled = self.allow_live_fetch if allow_live_fetch is None else bool(allow_live_fetch)
         dataset_versions = get_registry_versions()
         code_manifest = self.registry.get_code_manifest()
-        tenant_id = (airline_id or "DEFAULT").strip().upper()
+
+        with self._cache_lock:
+            eff_epoch = self._external_refresh_epoch + self._tenant_external_epochs.get(tenant_id, 0)
 
         # Shared read-only external snapshot map across all nodes/branches in this execution
         external_snapshot: Dict[str, Any] = {}
@@ -105,7 +118,7 @@ class DAGExecutionEngine:
             "clock_bucket": clock_bucket,
             "allow_live_fetch": live_enabled,
             "force_refresh_external": force_refresh_external,
-            "external_refresh_epoch": self._external_refresh_epoch,
+            "external_refresh_epoch": eff_epoch,
             "dataset_versions": dataset_versions,
             "code_manifest": code_manifest,
             "external_snapshot": external_snapshot,
@@ -133,7 +146,9 @@ class DAGExecutionEngine:
             src_port = str(edge["source_port"])
             dst_port = str(edge["target_port"])
             if src not in node_map or dst not in node_map:
-                continue
+                raise GraphValidationError(
+                    f"Dangling edge detected: '{src}.{src_port}' -> '{dst}.{dst_port}' references unknown node ID."
+                )
 
             src_node = instances[src]
             dst_node = instances[dst]
@@ -176,6 +191,7 @@ class DAGExecutionEngine:
         executed_nids: set[str] = set()
         cached_nids: set[str] = set()
         total_evaluations = 0
+        max_coupled_iters = 1
 
         def _emit(payload: Dict[str, Any]) -> None:
             if on_event is not None:
@@ -254,7 +270,7 @@ class DAGExecutionEngine:
                     }
                 )
 
-            cache_key = (tenant_id, nid, inst.NODE_TYPE)
+            cache_key = (tenant_id, nid, inst.NODE_TYPE, input_sig)
             with self._cache_lock:
                 cached = self._cache.get(cache_key)
                 if (
@@ -405,102 +421,116 @@ class DAGExecutionEngine:
             }
         )
 
-        # Pass 1: Standard topological pass
         last_entries: Dict[str, Dict[str, Any]] = {}
         last_extras: Dict[str, Any] = {}
-        for idx, nid in enumerate(topo_order, start=1):
-            _run_single_node(nid, allow_cache=True, phase="topo", step_index=idx)
-
-        # Pass 2: Bidirectional Closed-Loop Coupled Convergence (Route <-> RunwayPerf <-> Fuel <-> W&B)
-        # Only triggers when upstream nodes were freshly executed (preserves 100% cache hit on identical replays)
         coupled_reports: List[Dict[str, Any]] = []
-        max_coupled_iters = 1
-        if enable_coupled_convergence:
-            chains = find_coupled_chains(topo_order, node_types, incoming)
-            downstream_to_refresh: List[str] = []
-            converged_chain_nodes: List[str] = []
-            for ch in chains:
-                _check_cancel()
-                chain_ids = [x for x in (ch["route"], ch["rwy"], ch["fuel"], ch["wb"]) if x]
-                if any(not results[cid]["cache_hit"] for cid in chain_ids):
-                    rep = run_coupled_convergence(
-                        chain=ch,
-                        execute_node_fn=lambda target_nid, hints: _run_single_node(
-                            target_nid, allow_cache=False, extra_ctx=hints, phase="coupled"
-                        ),
-                        outputs_store=outputs_store,
-                        on_iteration=_emit,
-                        cancel_event=cancel_event,
-                    )
-                    coupled_reports.append(rep)
-                    wb_nid = ch.get("wb")
-                    if wb_nid and wb_nid in results:
-                        if isinstance(results[wb_nid].get("ui"), dict):
-                            results[wb_nid]["ui"]["coupled_convergence"] = copy.deepcopy(rep)
-                        if isinstance(results[wb_nid].get("outputs", {}).get("loadsheet", {}).get("value"), dict):
-                            results[wb_nid]["outputs"]["loadsheet"]["value"]["coupled_convergence"] = copy.deepcopy(rep)
-                        if wb_nid in last_entries and isinstance(last_entries[wb_nid].get("ui"), dict):
-                            last_entries[wb_nid]["ui"]["coupled_convergence"] = copy.deepcopy(rep)
-                    for cid in chain_ids:
-                        if cid not in converged_chain_nodes:
-                            converged_chain_nodes.append(cid)
-                    max_coupled_iters = max(max_coupled_iters, int(rep.get("iterations", 1)))
-                    # Mark downstream ReleaseGate / OFPBuilder / ScenarioDiff / FlightWatch / Divert nodes to refresh
-                    q_down = deque(chain_ids)
-                    seen_down = set(chain_ids)
-                    while q_down:
-                        cur = q_down.popleft()
-                        for nxt in adj[cur]:
-                            if nxt not in seen_down:
-                                seen_down.add(nxt)
-                                if nxt not in downstream_to_refresh:
-                                    downstream_to_refresh.append(nxt)
-                                q_down.append(nxt)
-            if downstream_to_refresh:
-                for idx, nid in enumerate(topo_order, start=1):
-                    if nid in downstream_to_refresh:
-                        _run_single_node(nid, allow_cache=False, phase="refresh", step_index=idx)
+        coupled_by_wb: Dict[str, Dict[str, Any]] = {}
 
-            # Commit converged coupled-chain & refreshed downstream entries into the LRU cache
-            # keyed by their Pass-1-compatible input_signature (with converged upstream signatures)
-            # so warm-cache replays return bit-identical converged outputs and audit_hash.
-            nodes_to_commit = [nid for nid in topo_order if nid in converged_chain_nodes or nid in downstream_to_refresh]
-            if nodes_to_commit:
-                with self._cache_lock:
-                    for nid in nodes_to_commit:
-                        entry_final = last_entries.get(nid)
-                        if entry_final is None:
-                            continue
-                        inst = instances[nid]
-                        raw_user_params = dict(node_map[nid].get("params", {}) or {})
-                        params = self._resolve_params(inst, raw_user_params)
-                        upstream_sigs: Dict[str, str] = {}
-                        for port in inst.INPUTS:
-                            pname = port["name"]
-                            if pname in incoming[nid]:
-                                src_id, src_port = incoming[nid][pname]
-                                upstream_sigs[pname] = f"{signatures[src_id]}:{src_port}"
-                            else:
-                                upstream_sigs[pname] = "NULL"
-                        replay_input_sig = compute_digest(
-                            {
-                                "type": inst.NODE_TYPE,
-                                "code_sha256": self.registry.get_code_hash(inst.NODE_TYPE),
-                                "kernel_sha256": code_manifest["kernel_sha256"],
-                                "params": params,
-                                "raw_user_params": raw_user_params,
-                                "upstream": upstream_sigs,
-                                "extras": last_extras.get(nid),
-                                "coupled_tow": None,
-                            }
+        try:
+            # Pass 1: Standard topological pass
+            for idx, nid in enumerate(topo_order, start=1):
+                _run_single_node(nid, allow_cache=True, phase="topo", step_index=idx)
+
+            # Pass 2: Bidirectional Closed-Loop Coupled Convergence (Route <-> RunwayPerf <-> Fuel <-> W&B)
+            # Only triggers when upstream nodes were freshly executed (preserves 100% cache hit on identical replays)
+            if enable_coupled_convergence:
+                chains = find_coupled_chains(topo_order, node_types, incoming)
+                downstream_to_refresh: List[str] = []
+                converged_chain_nodes: List[str] = []
+                for ch in chains:
+                    _check_cancel()
+                    chain_ids = [x for x in (ch["route"], ch["rwy"], ch["fuel"], ch["wb"]) if x]
+                    if any(not results[cid]["cache_hit"] for cid in chain_ids):
+                        rep = run_coupled_convergence(
+                            chain=ch,
+                            execute_node_fn=lambda target_nid, hints: _run_single_node(
+                                target_nid, allow_cache=False, extra_ctx=hints, phase="coupled"
+                            ),
+                            outputs_store=outputs_store,
+                            on_iteration=_emit,
+                            cancel_event=cancel_event,
                         )
-                        committed = dict(entry_final)
-                        committed["input_signature"] = replay_input_sig
-                        ck = (tenant_id, nid, inst.NODE_TYPE)
-                        self._cache[ck] = committed
-                        self._cache.move_to_end(ck)
-                        while len(self._cache) > MAX_NODE_CACHE_ENTRIES:
-                            self._cache.popitem(last=False)
+                        coupled_reports.append(rep)
+                        wb_nid = ch.get("wb")
+                        if wb_nid:
+                            coupled_by_wb[wb_nid] = rep
+                        if wb_nid and wb_nid in results:
+                            if isinstance(results[wb_nid].get("ui"), dict):
+                                results[wb_nid]["ui"]["coupled_convergence"] = copy.deepcopy(rep)
+                            if isinstance(results[wb_nid].get("outputs", {}).get("loadsheet", {}).get("value"), dict):
+                                results[wb_nid]["outputs"]["loadsheet"]["value"]["coupled_convergence"] = copy.deepcopy(rep)
+                            if wb_nid in last_entries and isinstance(last_entries[wb_nid].get("ui"), dict):
+                                last_entries[wb_nid]["ui"]["coupled_convergence"] = copy.deepcopy(rep)
+                        for cid in chain_ids:
+                            if cid not in converged_chain_nodes:
+                                converged_chain_nodes.append(cid)
+                        max_coupled_iters = max(max_coupled_iters, int(rep.get("iterations", 1)))
+                        # Mark downstream ReleaseGate / OFPBuilder / ScenarioDiff / FlightWatch / Divert nodes to refresh
+                        q_down = deque(chain_ids)
+                        seen_down = set(chain_ids)
+                        while q_down:
+                            cur = q_down.popleft()
+                            for nxt in adj[cur]:
+                                if nxt not in seen_down:
+                                    seen_down.add(nxt)
+                                    if nxt not in downstream_to_refresh:
+                                        downstream_to_refresh.append(nxt)
+                                    q_down.append(nxt)
+                if downstream_to_refresh:
+                    for idx, nid in enumerate(topo_order, start=1):
+                        if nid in downstream_to_refresh:
+                            _run_single_node(nid, allow_cache=False, phase="refresh", step_index=idx)
+
+                # Commit converged coupled-chain & refreshed downstream entries into the LRU cache
+                # keyed by their Pass-1-compatible input_signature (with converged upstream signatures)
+                # so warm-cache replays return bit-identical converged outputs and audit_hash.
+                nodes_to_commit = [nid for nid in topo_order if nid in converged_chain_nodes or nid in downstream_to_refresh]
+                if nodes_to_commit:
+                    with self._cache_lock:
+                        for nid in nodes_to_commit:
+                            entry_final = last_entries.get(nid)
+                            if entry_final is None:
+                                continue
+                            inst = instances[nid]
+                            raw_user_params = dict(node_map[nid].get("params", {}) or {})
+                            params = self._resolve_params(inst, raw_user_params)
+                            upstream_sigs: Dict[str, str] = {}
+                            for port in inst.INPUTS:
+                                pname = port["name"]
+                                if pname in incoming[nid]:
+                                    src_id, src_port = incoming[nid][pname]
+                                    upstream_sigs[pname] = f"{signatures[src_id]}:{src_port}"
+                                else:
+                                    upstream_sigs[pname] = "NULL"
+                            replay_input_sig = compute_digest(
+                                {
+                                    "type": inst.NODE_TYPE,
+                                    "code_sha256": self.registry.get_code_hash(inst.NODE_TYPE),
+                                    "kernel_sha256": code_manifest["kernel_sha256"],
+                                    "params": params,
+                                    "raw_user_params": raw_user_params,
+                                    "upstream": upstream_sigs,
+                                    "extras": last_extras.get(nid),
+                                    "coupled_tow": None,
+                                }
+                            )
+                            committed = dict(entry_final)
+                            committed["input_signature"] = replay_input_sig
+                            ck = (tenant_id, nid, inst.NODE_TYPE, replay_input_sig)
+                            self._cache[ck] = committed
+                            self._cache.move_to_end(ck)
+                            while len(self._cache) > MAX_NODE_CACHE_ENTRIES:
+                                self._cache.popitem(last=False)
+        except Exception:
+            fail_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            METRICS.record_execution(
+                duration_ms=fail_ms,
+                cached=len(cached_nids),
+                executed=len(executed_nids),
+                coupled_iters=max_coupled_iters,
+                ok=False,
+            )
+            raise
 
         provenance_ledger = [provenance_by_node[nid] for nid in topo_order if nid in provenance_by_node]
         total_ms = round((time.perf_counter() - started) * 1000.0, 2)
@@ -525,8 +555,22 @@ class DAGExecutionEngine:
             ok=True,
         )
 
-        # Attach full audit metadata & coupled convergence report to OFPBuilder results
-        for r in results.values():
+        # Helper to find the specific upstream WeightBalance node feeding each OFPBuilder
+        def _find_upstream_wb(target_nid: str) -> Optional[str]:
+            seen = {target_nid}
+            q_up = deque([target_nid])
+            while q_up:
+                cur = q_up.popleft()
+                for src_id, _ in incoming.get(cur, {}).values():
+                    if node_types.get(src_id) == "WeightBalance":
+                        return src_id
+                    if src_id not in seen:
+                        seen.add(src_id)
+                        q_up.append(src_id)
+            return None
+
+        # Attach full audit metadata & branch-specific coupled convergence report to each OFPBuilder result
+        for nid, r in results.items():
             if r["node_type"] == "OFPBuilder" and isinstance(r.get("ui"), dict):
                 r["ui"]["provenance_ledger"] = provenance_ledger
                 r["ui"]["reference_utc"] = context["reference_utc"]
@@ -543,8 +587,14 @@ class DAGExecutionEngine:
                         ofp_val["acars_uplink"] = ofp_val["acars_uplink"].replace(
                             "AUDIT #00000000", f"AUDIT #{audit_hash[:12]}"
                         )
-                if coupled_reports:
-                    r["ui"]["coupled_convergence"] = coupled_reports[0]
+                up_wb = _find_upstream_wb(nid)
+                branch_rep = coupled_by_wb.get(up_wb) if up_wb else None
+                if branch_rep is None and up_wb and isinstance(outputs_store.get(up_wb, {}).get("loadsheet"), dict):
+                    branch_rep = outputs_store[up_wb]["loadsheet"].get("coupled_convergence")
+                if branch_rep is not None:
+                    r["ui"]["coupled_convergence"] = copy.deepcopy(branch_rep)
+                elif coupled_reports:
+                    r["ui"]["coupled_convergence"] = copy.deepcopy(coupled_reports[0])
 
         return {
             "ok": True,

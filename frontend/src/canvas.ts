@@ -5,7 +5,7 @@
 import { autoLayoutApi } from "./api";
 import { showContextMenu } from "./context_menu";
 import { renderInstrument } from "./instruments";
-import { esc, getDom, state, toast, uid } from "./state";
+import { esc, getDom, safeCssColor, state, toast, uid } from "./state";
 import type { WorkflowNode } from "./types";
 
 export interface CanvasCallbacks {
@@ -242,10 +242,11 @@ function buildNodeElement(node: WorkflowNode): HTMLDivElement | null {
     inCol.className = "port-col in";
     for (const p of schema.inputs) {
       const meta = state.socketTypes[p.type] || { color: "#64748b", label_zh: p.type };
+      const dotColor = safeCssColor(meta.color, "#64748b");
       const row = document.createElement("div");
       row.className = "port-row in";
       row.innerHTML = `
-        <span class="port-dot" data-nid="${esc(node.id)}" data-port="${esc(p.name)}" data-type="${esc(p.type)}" data-dir="in" style="background:${meta.color}" title="${esc(p.label)} (${esc(p.type)})"></span>
+        <span class="port-dot" data-nid="${esc(node.id)}" data-port="${esc(p.name)}" data-type="${esc(p.type)}" data-dir="in" style="background:${dotColor}" title="${esc(p.label)} (${esc(p.type)})"></span>
         <span class="port-name">${esc(p.label)}${p.optional ? "?" : ""}</span>
       `;
       const dot = row.querySelector<HTMLElement>(".port-dot");
@@ -261,14 +262,15 @@ function buildNodeElement(node: WorkflowNode): HTMLDivElement | null {
     outCol.className = "port-col out";
     for (const p of schema.outputs) {
       const meta = state.socketTypes[p.type] || { color: "#64748b", label_zh: p.type };
+      const dotColor = safeCssColor(meta.color, "#64748b");
       const row = document.createElement("div");
       row.className = "port-row out";
       row.innerHTML = `
-        <span class="port-dot" data-nid="${esc(node.id)}" data-port="${esc(p.name)}" data-type="${esc(p.type)}" data-dir="out" style="background:${meta.color}" title="Drag to connect · ${esc(p.type)}"></span>
+        <span class="port-dot" data-nid="${esc(node.id)}" data-port="${esc(p.name)}" data-type="${esc(p.type)}" data-dir="out" style="background:${dotColor}" title="Drag to connect · ${esc(p.type)}"></span>
         <span class="port-name">${esc(p.label)}</span>
       `;
       row.querySelector<HTMLElement>(".port-dot")?.addEventListener("mousedown", (ev) =>
-        startWire(ev, node.id, p.name, p.type, meta.color)
+        startWire(ev, node.id, p.name, p.type, dotColor)
       );
       outCol.appendChild(row);
     }

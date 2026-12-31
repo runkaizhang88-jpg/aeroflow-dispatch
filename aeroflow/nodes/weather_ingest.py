@@ -57,6 +57,8 @@ class WeatherIngestNode(DispatchNode):
         {"name": "altn2_taf", "label": "第二备降场 TAF (ALTN 2, 可选)", "type": "textarea", "default": ""},
         {"name": "to_altn_metar", "label": "起飞备降场 METAR (T/O ALTN, 可选)", "type": "textarea", "default": ""},
         {"name": "to_altn_taf", "label": "起飞备降场 TAF (T/O ALTN, 可选)", "type": "textarea", "default": ""},
+        {"name": "dest1_metar", "label": "二次放行初始目的地 METAR (DEST1, 可选)", "type": "textarea", "default": ""},
+        {"name": "dest1_taf", "label": "二次放行初始目的地 TAF (DEST1, 可选)", "type": "textarea", "default": ""},
         {"name": "special_advisories", "label": "特情通告 (VAA / TCA / SWXA, 可选)", "type": "textarea", "default": ""},
     ]
 
@@ -80,7 +82,9 @@ class WeatherIngestNode(DispatchNode):
         if task:
             gc = haversine_nm(task["dep"]["lat"], task["dep"]["lon"], task["dest"]["lat"], task["dest"]["lon"])
             est_eet_min = max(45, round((gc * float(task.get("route_factor", 1.07)) / 440.0) * 60.0 + 25.0))
-        dest_eta_dt = ref_dt + timedelta(minutes=est_eet_min)
+        std_dt = parse_iso_utc(task.get("std_utc")) if (task and task.get("std_utc")) else None
+        dep_anchor_dt = std_dt or ref_dt
+        dest_eta_dt = dep_anchor_dt + timedelta(minutes=est_eet_min)
 
         roles = [
             ("dep", "DEP", task["dep"] if task else None, str(params.get("dep_metar") or ""), ""),
@@ -96,6 +100,15 @@ class WeatherIngestNode(DispatchNode):
             roles.append(("to_altn", "TO_ALTN", task["takeoff_altn"], str(params.get("to_altn_metar") or ""), str(params.get("to_altn_taf") or "")))
         elif str(params.get("to_altn_metar") or "").strip():
             roles.append(("to_altn", "TO_ALTN", None, str(params.get("to_altn_metar") or ""), str(params.get("to_altn_taf") or "")))
+
+        # P0-14 Fix: wire B044 Redispatch DEST_1 weather ingestion whenever configured (never fail-open!)
+        if task and task.get("redispatch_enabled") and task.get("redispatch_dest1"):
+            d1_metar = str(params.get("dest1_metar") or "").strip()
+            d1_taf = str(params.get("dest1_taf") or "").strip()
+            if mode == "LIVE_NOAA" or d1_metar or d1_taf:
+                roles.append(("dest1", "DEST1", task["redispatch_dest1"], d1_metar, d1_taf))
+        elif str(params.get("dest1_metar") or "").strip():
+            roles.append(("dest1", "DEST1", None, str(params.get("dest1_metar") or ""), str(params.get("dest1_taf") or "")))
 
         live_stations: Dict[str, Any] = {}
         feed_prov: Optional[Dict[str, Any]] = None
@@ -173,6 +186,9 @@ class WeatherIngestNode(DispatchNode):
                             parsed["wind_dir_deg"],
                             parsed["wind_kt"],
                             parsed["gust_kt"],
+                            wind_variable=bool(parsed.get("wind_variable")),
+                            var_from_deg=parsed.get("wind_var_from_deg"),
+                            var_to_deg=parsed.get("wind_var_to_deg"),
                         )
                         if recip_wc["headwind_kt"] > parsed["wind_components"]["headwind_kt"]:
                             parsed["wind_components"] = recip_wc
@@ -181,10 +197,42 @@ class WeatherIngestNode(DispatchNode):
                 parsed["runway"] = active_rwy
                 parsed["density_alt_ft"] = density_altitude_ft(apt["elev_ft"], parsed["qnh_hpa"], parsed["temp_c"])
 
-            # Asymmetric TAF evaluation with role-differentiated TEMPO/PROB30/BECMG rules & forecast winds
-            eval_eta = ref_dt + timedelta(minutes=30) if key in ("dep", "to_altn") else dest_eta_dt
+            # Compute role-specific ETA anchored on STD (including DEST->ALTN diversion time for alternates!)
+            if key == "dep":
+                eval_eta = dep_anchor_dt
+            elif key == "to_altn":
+                eval_eta = dep_anchor_dt + timedelta(minutes=45)
+            elif key == "dest1" and task and apt:
+                d1_gc = haversine_nm(task["dep"]["lat"], task["dep"]["lon"], apt["lat"], apt["lon"])
+                d1_eet = max(45, round((d1_gc * float(task.get("route_factor", 1.07)) / 440.0) * 60.0 + 25.0))
+                eval_eta = dep_anchor_dt + timedelta(minutes=d1_eet)
+            elif key in ("altn", "altn2") and task and apt:
+                div_nm = haversine_nm(task["dest"]["lat"], task["dest"]["lon"], apt["lat"], apt["lon"])
+                div_min = max(20, round((div_nm / 360.0) * 60.0 + 15.0))
+                eval_eta = dest_eta_dt + timedelta(minutes=div_min)
+            else:
+                eval_eta = dest_eta_dt
+
+            parsed["eval_eta_utc"] = iso_utc(eval_eta)
             taf_role = "TO_ALTN" if key == "to_altn" else ("ALTN" if key in ("altn", "altn2") else "DEST")
-            eff_vis = parsed["lowest_rvr_m"] if (parsed.get("lowest_rvr_m") is not None and parsed["is_valid"]) else parsed["vis_m"]
+            # Per-runway RVR takes precedence when active runway has explicit RVR report
+            rwy_rvr = (parsed.get("rvr_by_runway") or {}).get(str(parsed.get("runway") or "").upper())
+            best_rvr = rwy_rvr if rwy_rvr is not None else parsed.get("lowest_rvr_m")
+            eff_vis = best_rvr if (best_rvr is not None and parsed["is_valid"]) else parsed["vis_m"]
+            eff_ceil = parsed["ceiling_m"]
+            eff_ts = bool(parsed["has_thunderstorm"])
+            eff_wet = bool(parsed["is_wet_runway"])
+
+            # Fold METAR 2-hour TREND (TEMPO/BECMG) conservatively for departure / short-leg arrivals
+            tr_ev = parsed.get("trend_eval")
+            if isinstance(tr_ev, dict) and tr_ev.get("kind") in ("TEMPO", "BECMG") and parsed["is_valid"]:
+                if tr_ev.get("vis_m") is not None:
+                    eff_vis = min(eff_vis, int(tr_ev["vis_m"]))
+                if tr_ev.get("ceiling_m") is not None:
+                    eff_ceil = min(eff_ceil, int(tr_ev["ceiling_m"]))
+                eff_ts = eff_ts or bool(tr_ev.get("has_ts"))
+                eff_wet = eff_wet or bool(tr_ev.get("is_wet"))
+
             taf_missing_for_long_leg = False
             eta_wc = dict(parsed["wind_components"])
 
@@ -208,8 +256,7 @@ class WeatherIngestNode(DispatchNode):
                     body_c = int(taf_eval.get("body_ceiling_m", taf_eval["worst_ceiling_m"]))
                     temp_v = int(taf_eval.get("temp_vis_m", taf_eval["worst_vis_m"]))
                     temp_c_m = int(taf_eval.get("temp_ceiling_m", taf_eval["worst_ceiling_m"]))
-                    if key in ("dest", "altn", "altn2") and est_eet_min > 120:
-                        # For >2h flights, arrival weather is governed by ETA±1h TAF (not stale departure-time METAR)
+                    if key in ("dest", "altn", "altn2", "dest1") and est_eet_min > 120:
                         parsed["eta_body_vis_m"] = body_v
                         parsed["eta_body_ceiling_m"] = body_c
                         parsed["eta_temp_vis_m"] = temp_v
@@ -219,17 +266,15 @@ class WeatherIngestNode(DispatchNode):
                         parsed["eta_has_ts"] = bool(taf_eval.get("has_thunderstorm"))
                         parsed["eta_is_wet"] = bool(taf_eval.get("is_wet_runway"))
                     else:
-                        # Short legs (<=2h): conservatively combine current METAR and TAF ETA window
                         parsed["eta_body_vis_m"] = min(eff_vis, body_v)
-                        parsed["eta_body_ceiling_m"] = min(parsed["ceiling_m"], body_c)
+                        parsed["eta_body_ceiling_m"] = min(eff_ceil, body_c)
                         parsed["eta_temp_vis_m"] = temp_v
                         parsed["eta_temp_ceiling_m"] = temp_c_m
                         parsed["eta_vis_m"] = min(eff_vis, int(taf_eval["worst_vis_m"]))
-                        parsed["eta_ceiling_m"] = min(parsed["ceiling_m"], int(taf_eval["worst_ceiling_m"]))
-                        parsed["eta_has_ts"] = bool(parsed["has_thunderstorm"] or taf_eval.get("has_thunderstorm"))
-                        parsed["eta_is_wet"] = bool(parsed["is_wet_runway"] or taf_eval.get("is_wet_runway"))
+                        parsed["eta_ceiling_m"] = min(eff_ceil, int(taf_eval["worst_ceiling_m"]))
+                        parsed["eta_has_ts"] = bool(eff_ts or taf_eval.get("has_thunderstorm"))
+                        parsed["eta_is_wet"] = bool(eff_wet or taf_eval.get("is_wet_runway"))
 
-                    # Forecast wind components from TAF (if forecast wind present and runway heading known)
                     if active_rwy_hdg is not None and taf_eval.get("worst_wind_kt"):
                         taf_wc = compute_runway_wind_components(
                             active_rwy_hdg,
@@ -245,27 +290,37 @@ class WeatherIngestNode(DispatchNode):
                         if taf_wc["tailwind_kt"] > eta_wc["tailwind_kt"]:
                             eta_wc["tailwind_kt"] = taf_wc["tailwind_kt"]
                 else:
-                    parsed["eta_body_vis_m"] = eff_vis
-                    parsed["eta_body_ceiling_m"] = parsed["ceiling_m"]
-                    parsed["eta_temp_vis_m"] = eff_vis
-                    parsed["eta_temp_ceiling_m"] = parsed["ceiling_m"]
-                    parsed["eta_vis_m"] = eff_vis
-                    parsed["eta_ceiling_m"] = parsed["ceiling_m"]
-                    parsed["eta_has_ts"] = parsed["has_thunderstorm"]
-                    parsed["eta_is_wet"] = parsed["is_wet_runway"]
-                    if key == "dest" and est_eet_min > 180:
+                    # Cancelled TAF (CNL/NIL) or out-of-window TAF on long leg -> fail closed!
+                    if taf_eval.get("cancelled"):
+                        parsed["eta_body_vis_m"] = 0
+                        parsed["eta_body_ceiling_m"] = 0
+                        parsed["eta_temp_vis_m"] = 0
+                        parsed["eta_temp_ceiling_m"] = 0
+                        parsed["eta_vis_m"] = 0
+                        parsed["eta_ceiling_m"] = 0
+                        taf_missing_for_long_leg = True
+                    else:
+                        parsed["eta_body_vis_m"] = eff_vis
+                        parsed["eta_body_ceiling_m"] = eff_ceil
+                        parsed["eta_temp_vis_m"] = eff_vis
+                        parsed["eta_temp_ceiling_m"] = eff_ceil
+                        parsed["eta_vis_m"] = eff_vis
+                        parsed["eta_ceiling_m"] = eff_ceil
+                    parsed["eta_has_ts"] = eff_ts
+                    parsed["eta_is_wet"] = eff_wet
+                    if key in ("dest", "altn", "altn2", "dest1") and est_eet_min > 180:
                         taf_missing_for_long_leg = True
             else:
                 parsed["taf_eval"] = {"available": False, "valid_for_eta": False}
                 parsed["eta_body_vis_m"] = eff_vis
-                parsed["eta_body_ceiling_m"] = parsed["ceiling_m"]
+                parsed["eta_body_ceiling_m"] = eff_ceil
                 parsed["eta_temp_vis_m"] = eff_vis
-                parsed["eta_temp_ceiling_m"] = parsed["ceiling_m"]
+                parsed["eta_temp_ceiling_m"] = eff_ceil
                 parsed["eta_vis_m"] = eff_vis
-                parsed["eta_ceiling_m"] = parsed["ceiling_m"]
-                parsed["eta_has_ts"] = parsed["has_thunderstorm"]
-                parsed["eta_is_wet"] = parsed["is_wet_runway"]
-                if key == "dest" and est_eet_min > 180:
+                parsed["eta_ceiling_m"] = eff_ceil
+                parsed["eta_has_ts"] = eff_ts
+                parsed["eta_is_wet"] = eff_wet
+                if key in ("dest", "altn", "altn2", "dest1") and est_eet_min > 180:
                     taf_missing_for_long_leg = True
 
             parsed["eta_wind_components"] = eta_wc
@@ -280,7 +335,11 @@ class WeatherIngestNode(DispatchNode):
 
             bundle[key] = parsed
 
-        advisories = screen_special_advisories(str(params.get("special_advisories") or ""))
+        rel_icaos = [apt["icao"] for _, _, apt, _, _ in roles if apt and apt.get("icao")]
+        advisories = screen_special_advisories(
+            str(params.get("special_advisories") or ""),
+            relevant_icaos=rel_icaos,
+        )
 
         overall_status = "VALID"
         if invalid_roles:

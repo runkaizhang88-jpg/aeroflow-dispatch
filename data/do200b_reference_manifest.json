@@ -2,66 +2,66 @@
   "entries": {
     "aircraft:A320-214": {
       "authority": "AEROFLOW_COMMITTED_DQR_MANIFEST",
-      "byte_length": 2985,
-      "crc32": "334988CA",
+      "byte_length": 3079,
+      "crc32": "51706133",
       "dataset_id": "aircraft:A320-214",
       "rel_path": "aircraft/A320-214.json",
-      "sha256": "3c719185e4e29fcacf3a0466caaa91c1726b04d05fb3213c5ba79dd0a1475dfe",
-      "version": "AIRCRAFT:A320-214-3c719185"
+      "sha256": "2ae288d9afbb4930907a6ceafea3ce2cb31f4673a4e62a24ad9044ab3269b18d",
+      "version": "AIRCRAFT:A320-214-2ae288d9"
     },
     "aircraft:B737-800": {
       "authority": "AEROFLOW_COMMITTED_DQR_MANIFEST",
-      "byte_length": 2987,
-      "crc32": "75A7ADD1",
+      "byte_length": 3079,
+      "crc32": "E5DF66BF",
       "dataset_id": "aircraft:B737-800",
       "rel_path": "aircraft/B737-800.json",
-      "sha256": "7c108504235c131facf6e6c9e069ce68d692ccf15a78e0fa4d3b4ace91bf8bae",
-      "version": "AIRCRAFT:B737-800-7c108504"
+      "sha256": "eb95d9083177aea8d9ee2e017a83d5c2fc932389f685b52d8865f86d3be6a50b",
+      "version": "AIRCRAFT:B737-800-eb95d908"
     },
     "aircraft:B787-9": {
       "authority": "AEROFLOW_COMMITTED_DQR_MANIFEST",
-      "byte_length": 3194,
-      "crc32": "1CB1009A",
+      "byte_length": 3255,
+      "crc32": "51FD7195",
       "dataset_id": "aircraft:B787-9",
       "rel_path": "aircraft/B787-9.json",
-      "sha256": "734f7ad45889367b675be2b177d98c6055f796b6504ba129ea4e4968a6226fd3",
-      "version": "AIRCRAFT:B787-9-734f7ad4"
+      "sha256": "a61d606af471cb7a1f441ae118c12a1cd95044d00190601f7270357021a6c1a1",
+      "version": "AIRCRAFT:B787-9-a61d606a"
     },
     "aircraft:C919-STD": {
       "authority": "AEROFLOW_COMMITTED_DQR_MANIFEST",
-      "byte_length": 2984,
-      "crc32": "BAB839EA",
+      "byte_length": 3073,
+      "crc32": "CFEE402A",
       "dataset_id": "aircraft:C919-STD",
       "rel_path": "aircraft/C919-STD.json",
-      "sha256": "05a37295c46b19c101190bcaa31bc4fa022e7b2790a57b3502c3df2f2db71e6b",
-      "version": "AIRCRAFT:C919-STD-05a37295"
+      "sha256": "6b3205692be7c08760c77991366758a86ffef0b9ab00603cd4accd432e4447e7",
+      "version": "AIRCRAFT:C919-STD-6b320569"
     },
     "airports": {
       "authority": "AEROFLOW_COMMITTED_DQR_MANIFEST",
-      "byte_length": 48659,
-      "crc32": "452E2F92",
+      "byte_length": 48471,
+      "crc32": "759114D6",
       "dataset_id": "airports",
       "rel_path": "airports/airports.json",
-      "sha256": "feb00b9bd49442587303e586ddac1eae5b8a5455a25b824edebb52265e0912b4",
-      "version": "AIRPORTS-feb00b9b"
+      "sha256": "7e5fe2f3a0d5b66ad769f8ef65c4a5fb34bb93ddba42d19363b512dcad1d442c",
+      "version": "AIRPORTS-7e5fe2f3"
     },
     "mel": {
       "authority": "AEROFLOW_COMMITTED_DQR_MANIFEST",
-      "byte_length": 6361,
-      "crc32": "7C0111F5",
+      "byte_length": 7721,
+      "crc32": "DFFBC7CD",
       "dataset_id": "mel",
       "rel_path": "mel/mel_items.json",
-      "sha256": "629f7ec24083625fc3317b4d7d909111931586268d8b6587c1f03607635af9e1",
-      "version": "MEL-629f7ec2"
+      "sha256": "c821c9c50d28b44b09dadf39e8dab84c5017bdae83183ef35a2efeaf637bcd4d",
+      "version": "MEL-c821c9c5"
     },
     "navdata": {
       "authority": "AEROFLOW_COMMITTED_DQR_MANIFEST",
       "byte_length": 20702,
-      "crc32": "6EB320CD",
+      "crc32": "1A862AA3",
       "dataset_id": "navdata",
       "rel_path": "navdata/airways.json",
-      "sha256": "4e443c7b422a1a38aaacba30213115f3a849ac869d5465662b9f38acdf304882",
-      "version": "NAVDATA-4e443c7b"
+      "sha256": "038227247730d4fd2193a12e8a71f966a56f168fb1badb0b60e660157df335cc",
+      "version": "NAVDATA-03822724"
     }
   },
   "schema_version": "1.0",

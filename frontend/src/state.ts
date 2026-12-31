@@ -249,7 +249,15 @@ export function esc(val: unknown): string {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+const SAFE_CSS_COLOR_RE = /^(#[0-9a-fA-F]{3,8}|var\(--[a-zA-Z0-9-]+\)|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\))$/;
+
+export function safeCssColor(val: unknown, fallback = "#38bdf8"): string {
+  const s = String(val ?? "").trim();
+  return SAFE_CSS_COLOR_RE.test(s) ? s : fallback;
 }
 
 export function toast(msg: string, kind: "info" | "success" | "error" = "info", ttl = 2800): void {

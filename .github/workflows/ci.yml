@@ -37,7 +37,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Install dependencies
         run: pip install -r requirements.txt
-      - name: Run full v8.0 backend, security, wiring, physics & V&V benchmark suite
+      - name: Run full v9.0 backend, security, wiring, physics, fuzzing & V&V benchmark suite
         env:
           AEROFLOW_ALLOW_LIVE_FETCH: "false"
         run: python -m unittest discover -s tests -v
@@ -76,7 +76,7 @@ jobs:
               conn.execute("ALTER SCHEMA public OWNER TO aeroflow_app")
           print("Bootstrapped non-superuser NOBYPASSRLS role aeroflow_app")
           PY
-      - name: Execute PostgreSQL 16 Migrations 001-007, FORCE RLS isolation & upsert integration suite
+      - name: Execute PostgreSQL 16 Migrations 001-008, FORCE RLS isolation & full v9.0 integration suite
         env:
           AEROFLOW_DATABASE_URL: "postgresql://aeroflow_app:aeroflow_app_ci_pw@127.0.0.1:5432/aeroflow_ci"
           AEROFLOW_ALLOW_LIVE_FETCH: "false"
@@ -89,12 +89,20 @@ jobs:
           dsn = os.environ["AEROFLOW_DATABASE_URL"]
           with tempfile.TemporaryDirectory() as td:
               store = DispatchStore(Path(td) / "unused.db", pki_dir=Path(td) / "pki", database_url=dsn)
-              rls_status = store.backend.verify_pg_rls_role()
+              assert store.is_ready() is True, "is_ready() must return True via SELECT 1 on PostgreSQL!"
+              rls_status = store.verify_pg_rls_role()
               assert rls_status["enforced"] is True, f"RLS must be enforced for app role: {rls_status}"
-              assert "007_v8_child_rls_lmc_worm_airac_cms" in store.schema_versions()
+              versions = store.schema_versions()
+              assert "007_v8_child_rls_lmc_worm_airac_cms" in versions
+              assert "008_v9_flight_legs_notam_state_and_indexes" in versions
 
-              # Save release + dual-sign + WORM + LMC + EFB + AFTN + OpsSpecs + CMS under TENANT_A
-              ofp = {"flight_no": "CCA101", "aircraft_code": "B737-800", "registration": "B-5421", "dep_icao": "ZBAA", "dest_icao": "ZSSS", "zfw_kg": 58000, "tow_kg": 66000, "lw_kg": 62000, "underload_kg": 4000, "block_fuel_kg": 8200, "eet_min": 100}
+              # Save release + dual-sign + WORM + cumulative LMC + M&E WO close/reopen + EFB + OpsSpecs + CMS + AIRAC under TENANT_A
+              ofp = {
+                  "flight_no": "CCA101", "aircraft_code": "B737-800", "registration": "B-5421",
+                  "dep_icao": "ZBAA", "dest_icao": "ZSSS", "altn_icao": "ZSHC", "altn2_icao": "ZSPD",
+                  "dep_runway": "36R", "dest_runway": "36L", "std_utc": "2026-12-24T18:00:00Z", "dof_utc": "2026-12-24",
+                  "zfw_kg": 58000, "tow_kg": 66000, "lw_kg": 62000, "underload_kg": 4000, "block_fuel_kg": 8200, "eet_min": 100,
+              }
               wf = {"name": "pg-test", "nodes": [], "edges": []}
               rel_a = store.save_release(
                   flight_no="CCA101", dep_icao="ZBAA", dest_icao="ZSSS", audit_hash="hash_pg_a",
@@ -110,9 +118,24 @@ jobs:
                   release_id=rel_a["release_id"], role="CAPTAIN", signer_id="pic_a",
                   signer_name="Capt A", license_no="ATPL-A", expected_audit_hash="hash_pg_a", airline_id="TENANT_A",
               )
-              # In-envelope LMC on signed release appends to lmc_amendments without mutating releases.ofp_json
-              lmc = store.apply_dcs_lmc(release_id=rel_a["release_id"], actor_id="dcs_a", pax_delta=2, lmc_threshold_kg=500.0, airline_id="TENANT_A")
-              assert lmc["amendment_triggered"] is False
+              # Cumulative LMC test: +300 kg in-envelope, then +300 kg -> cumulative +600 kg > 500 kg triggers amendment!
+              lmc1 = store.apply_dcs_lmc(release_id=rel_a["release_id"], actor_id="dcs_a", cargo_delta_kg=300.0, lmc_threshold_kg=500.0, airline_id="TENANT_A")
+              assert lmc1["amendment_triggered"] is False
+              assert lmc1["cumulative_delta_kg"] == 300.0
+              lmc2 = store.apply_dcs_lmc(release_id=rel_a["release_id"], actor_id="dcs_a", cargo_delta_kg=300.0, lmc_threshold_kg=500.0, airline_id="TENANT_A")
+              assert lmc2["amendment_triggered"] is True
+              assert lmc2["cumulative_delta_kg"] == 600.0
+
+              # M&E Work Order open -> close in place via wo_id -> verify closed!
+              wo = store.upsert_me_work_order(aircraft_reg="B-5421", mel_code="MEL-49-10-01", status="OPEN", airline_id="TENANT_A", actor_id="me_a")
+              assert len(store.list_me_work_orders(aircraft_reg="B-5421", airline_id="TENANT_A", only_open=True)) == 1
+              store.upsert_me_work_order(wo_id=wo["wo_id"], aircraft_reg="B-5421", mel_code="MEL-49-10-01", status="CLOSED", airline_id="TENANT_A", actor_id="me_a")
+              assert len(store.list_me_work_orders(aircraft_reg="B-5421", airline_id="TENANT_A", only_open=True)) == 0
+
+              # Blast radius matches indexed secondary alternate & runway
+              br = store.compute_blast_radius(airline_id="TENANT_A", airport_icao="ZSPD")
+              assert br["impacted_count"] >= 1
+
               # ANSI ON CONFLICT upserts (EFB, OpsSpecs, CMS, dataset_snapshots) exercised twice each!
               efb_pkg = {"package_id": "EFB-PG-1", "flight_no": "CCA101", "audit_hash": "hash_pg_a", "decision": "GO", "block_fuel_kg": 8200.0, "dispatched_by": "disp_a", "status": "SENT"}
               efb1 = store.save_efb_package(airline_id="TENANT_A", release_id=rel_a["release_id"], pkg=efb_pkg)
@@ -125,6 +148,15 @@ jobs:
               store.save_dataset_snapshot("airports", {"ZBAA": {}}, {"dataset_version": "v1", "content_sha256": "sha_snap"})
               store.save_dataset_snapshot("airports", {"ZBAA": {"elev_ft": 116}}, {"dataset_version": "v2", "content_sha256": "sha_snap2"})
 
+              # AIRAC dual-cycle atomic stage & activate
+              store.stage_airac_cycle(
+                  cycle_id="2701", effective_utc="2027-01-21T00:00:00Z", expires_utc="2027-02-18T00:00:00Z",
+                  navdata={"waypoints": {"CIWPT": {"lat": 40.0, "lon": 116.5}}, "airways": [], "procedures": {}},
+                  actor_id="admin_a", airline_id="TENANT_A",
+              )
+              act = store.activate_airac_cycle(cycle_id="2701", actor_id="admin_a", airline_id="TENANT_A")
+              assert act["status"] == "ACTIVE"
+
               # Cross-tenant RLS isolation proof under TENANT_B (enforced at PostgreSQL engine level!)
               assert store.get_release(rel_a["release_id"], airline_id="TENANT_B") is None
               assert store.list_releases(airline_id="TENANT_B") == []
@@ -132,18 +164,19 @@ jobs:
               assert store.get_cms_crew_roster(airline_id="TENANT_B", flight_no="CCA101") is None
               assert store.verify_tenant_worm_ledger("TENANT_A")["length"] == 1
               assert store.verify_tenant_worm_ledger("TENANT_B")["length"] == 0
-              # Direct raw SQL check proving child tables (`signoffs`, `lmc_amendments`, `worm_chain_ledger`) are RLS-blocked!
+              # Direct raw SQL check proving child & v9 tables are RLS-blocked!
               conn_b = store._connect_tenant("TENANT_B")
               try:
                   with conn_b:
                       assert conn_b.execute("SELECT COUNT(*) FROM signoffs").fetchone()[0] == 0
                       assert conn_b.execute("SELECT COUNT(*) FROM lmc_amendments").fetchone()[0] == 0
                       assert conn_b.execute("SELECT COUNT(*) FROM worm_chain_ledger").fetchone()[0] == 0
+                      assert conn_b.execute("SELECT COUNT(*) FROM flight_legs").fetchone()[0] == 0
               finally:
                   conn_b.close()
               # Shared dataset_snapshots remains readable without tenant RLS lockout
               snap = store.get_dataset_snapshot("airports")
               assert snap is not None and snap[1]["dataset_version"] == "v2"
-              print("PostgreSQL 16 FORCE RLS + Migrations 001-007 + ANSI upserts VERIFIED!")
+              print("PostgreSQL 16 FORCE RLS + Migrations 001-008 + Cumulative LMC + M&E WO + AIRAC VERIFIED!")
           PY
 

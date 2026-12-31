@@ -6,6 +6,7 @@ multi-tenant airline isolation, X-Request-ID tracing, and hardened security head
 from __future__ import annotations
 
 import hmac
+import re
 import uuid
 from dataclasses import dataclass
 from typing import Callable, Optional, Tuple
@@ -15,16 +16,18 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from aeroflow.config import AppSettings, RBACUser
 from aeroflow.observability import METRICS
-from aeroflow.security.oidc import OIDCVerifier
+from aeroflow.security.oidc import ALLOWED_OIDC_ROLES, OIDCVerifier
 from aeroflow.security.pki import verify_session_token
 from aeroflow.storage.db import DispatchStore
+
+_VALID_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._\-]{1,64}$")
 
 
 @dataclass(frozen=True)
 class Principal:
     user_id: str
     name: str
-    role: str  # ADMIN | CHIEF_DISPATCHER | DISPATCHER | CAPTAIN | VIEWER
+    role: str  # PLATFORM_ADMIN | ADMIN | CHIEF_DISPATCHER | DISPATCHER | CAPTAIN | VIEWER
     license_no: str
     airline_id: str = "DEFAULT"
     jti: Optional[str] = None
@@ -92,7 +95,8 @@ def build_principal_resolver(
                         detail="OIDC token has been revoked.",
                         headers={"WWW-Authenticate": "Bearer"},
                     )
-                role = str(oidc_claims.get("role") or oidc_claims.get("aeroflow_role") or "VIEWER").upper()
+                raw_role = str(oidc_claims.get("role") or oidc_claims.get("aeroflow_role") or "VIEWER").strip().upper()
+                role = raw_role if raw_role in ALLOWED_OIDC_ROLES else "VIEWER"
                 return Principal(
                     user_id=str(oidc_claims.get("sub", "oidc_user")),
                     name=str(oidc_claims.get("name") or oidc_claims.get("preferred_username") or "OIDC Principal"),
@@ -114,10 +118,12 @@ def build_principal_resolver(
                         detail="Session token has been revoked. Please sign in again.",
                         headers={"WWW-Authenticate": "Bearer"},
                     )
+                raw_role = str(claims.get("role", "VIEWER")).strip().upper()
+                role = raw_role if raw_role in (ALLOWED_OIDC_ROLES | {"ADMIN", "PLATFORM_ADMIN"}) else "VIEWER"
                 return Principal(
                     user_id=str(claims.get("sub", "usr")),
                     name=str(claims.get("name", "User")),
-                    role=str(claims.get("role", "VIEWER")).upper(),
+                    role=role,
                     license_no=str(claims.get("lic", "N/A")),
                     airline_id=str(claims.get("tid", "DEFAULT")).upper(),
                     jti=jti or None,
@@ -168,10 +174,11 @@ def build_role_dependency(
 
 
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
-    """Apply hardened security headers, correlation X-Request-ID, and HTTP metrics."""
+    """Apply hardened security headers, sanitized correlation X-Request-ID, and HTTP metrics."""
 
     async def dispatch(self, request: Request, call_next):
-        req_id = request.headers.get("x-request-id") or f"req_{uuid.uuid4().hex[:12]}"
+        raw_req_id = (request.headers.get("x-request-id") or "").strip()
+        req_id = raw_req_id if _VALID_REQUEST_ID_RE.fullmatch(raw_req_id) else f"req_{uuid.uuid4().hex[:12]}"
         response = await call_next(request)
         METRICS.record_http(response.status_code)
         response.headers["X-Request-ID"] = req_id

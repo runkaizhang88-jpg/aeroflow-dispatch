@@ -270,7 +270,7 @@ def load_settings() -> AppSettings:
         database_url=os.environ.get("AEROFLOW_DATABASE_URL", "").strip(),
         redis_url=os.environ.get("AEROFLOW_REDIS_URL", "").strip(),
         allow_live_fetch=_parse_bool(os.environ.get("AEROFLOW_ALLOW_LIVE_FETCH"), True),
-        allow_hot_reload=_parse_bool(os.environ.get("AEROFLOW_ALLOW_HOT_RELOAD"), env != "production"),
+        allow_hot_reload=_parse_bool(os.environ.get("AEROFLOW_ALLOW_HOT_RELOAD"), is_dev_like),
         live_cache_ttl_sec=int(os.environ.get("AEROFLOW_LIVE_CACHE_TTL_SEC", "300")),
         max_metar_age_min=int(os.environ.get("AEROFLOW_MAX_METAR_AGE_MIN", "90")),
         max_nodes_per_request=int(os.environ.get("AEROFLOW_MAX_NODES", "200")),

@@ -4,9 +4,10 @@
   "wake_category": "M",
   "seats": 164,
   "limits": {
-    "oew_kg": 45700,
-    "mzfw_kg": 63500,
-    "mtow_kg": 75100,
+    "oew_kg": 42100,
+    "mzfw_kg": 61500,
+    "mtow_kg": 72500,
+    "mrw_kg": 72900,
     "mlw_kg": 66600,
     "max_fuel_kg": 19560,
     "max_cruise_fl": 390,
@@ -14,13 +15,15 @@
     "min_runway_m": 2200,
     "max_crosswind_dry_kt": 32,
     "max_crosswind_wet_kt": 25,
-    "max_tailwind_kt": 10
+    "max_tailwind_kt": 10,
+    "etops_certified_min": 0,
+    "cargo_fire_suppression_min": 60
   },
   "performance": {
     "mach_lrc": 0.780,
     "mach_high_speed": 0.805,
     "cruise_fuel_burn_kg_hr": 2260,
-    "ref_cruise_mass_kg": 62500,
+    "ref_cruise_mass_kg": 60500,
     "burn_sensitivity_per_1000kg": 0.020,
     "fl_burn_penalty_per_1000ft": 0.014,
     "climb_fuel_kg": 1120,
@@ -57,39 +60,39 @@
       "aft_cabin_arm_m": 25.1,
       "fwd_cargo_arm_m": 12.4,
       "aft_cargo_arm_m": 23.8,
-      "wing_fuel_arm_m": 17.85,
-      "center_fuel_arm_m": 17.35,
+      "wing_fuel_arm_m": 18.15,
+      "center_fuel_arm_m": 17.85,
       "wing_tank_cap_kg": 12600
     },
     "envelope_polygon": [
-      { "mac": 16.0, "weight_kg": 44000 },
-      { "mac": 16.0, "weight_kg": 58000 },
-      { "mac": 20.0, "weight_kg": 75100 },
-      { "mac": 36.5, "weight_kg": 75100 },
+      { "mac": 16.0, "weight_kg": 41000 },
+      { "mac": 16.0, "weight_kg": 57000 },
+      { "mac": 20.0, "weight_kg": 72500 },
+      { "mac": 36.5, "weight_kg": 72500 },
       { "mac": 39.0, "weight_kg": 66600 },
-      { "mac": 39.0, "weight_kg": 44000 }
+      { "mac": 39.0, "weight_kg": 41000 }
     ],
     "zfw_envelope": [
-      { "mac": 16.5, "weight_kg": 44000 },
-      { "mac": 16.5, "weight_kg": 57000 },
-      { "mac": 18.5, "weight_kg": 63500 },
-      { "mac": 38.5, "weight_kg": 63500 },
-      { "mac": 39.0, "weight_kg": 44000 }
+      { "mac": 16.5, "weight_kg": 41000 },
+      { "mac": 16.5, "weight_kg": 56000 },
+      { "mac": 18.5, "weight_kg": 61500 },
+      { "mac": 38.5, "weight_kg": 61500 },
+      { "mac": 39.0, "weight_kg": 41000 }
     ],
     "tow_envelope": [
-      { "mac": 16.0, "weight_kg": 44000 },
-      { "mac": 16.0, "weight_kg": 58000 },
-      { "mac": 20.0, "weight_kg": 75100 },
-      { "mac": 36.5, "weight_kg": 75100 },
+      { "mac": 16.0, "weight_kg": 41000 },
+      { "mac": 16.0, "weight_kg": 57000 },
+      { "mac": 20.0, "weight_kg": 72500 },
+      { "mac": 36.5, "weight_kg": 72500 },
       { "mac": 39.0, "weight_kg": 66600 },
-      { "mac": 39.0, "weight_kg": 44000 }
+      { "mac": 39.0, "weight_kg": 41000 }
     ],
     "lw_envelope": [
-      { "mac": 16.0, "weight_kg": 44000 },
-      { "mac": 16.0, "weight_kg": 58000 },
+      { "mac": 16.0, "weight_kg": 41000 },
+      { "mac": 16.0, "weight_kg": 57000 },
       { "mac": 18.5, "weight_kg": 66600 },
       { "mac": 38.5, "weight_kg": 66600 },
-      { "mac": 39.0, "weight_kg": 44000 }
+      { "mac": 39.0, "weight_kg": 41000 }
     ]
   }
 }

@@ -36,15 +36,25 @@ def apply_mel_item(
     mutual conflicts, and (O)/(M) procedures consistently.
     """
     mcode = (mel_id or "NONE").strip().upper()
+    # Normalize shorthand ATA codes from M&E (e.g., "32-42-01" -> "MEL-32-42-01") if catalog has prefixed entry
+    if mcode != "NONE" and mcode not in catalog:
+        prefixed = f"MEL-{mcode}"
+        cdl_prefixed = f"CDL-{mcode}"
+        if prefixed in catalog:
+            mcode = prefixed
+        elif cdl_prefixed in catalog:
+            mcode = cdl_prefixed
+
+    is_unknown_mel = mcode != "NONE" and mcode not in catalog
     item = catalog.get(mcode) or {
         "id": mcode,
         "kind": override_kind or "MEL",
-        "title": override_title or mcode,
+        "title": override_title or f"UNCATALOGED {mcode}",
         "category": override_category or "C",
         "cat_days": {"A": 1, "B": 3, "C": 10, "D": 120}.get((override_category or "C").upper(), 10),
         "penalties": {},
         "conflicts_with": [],
-        "procedures": [],
+        "procedures": ["(O)/(M) Uncataloged MEL/CDL — requires approved DDG lookup and engineering clearance"],
     }
     now_dt = ref_dt or utc_now()
 
@@ -60,7 +70,9 @@ def apply_mel_item(
     elif deferred_utc and cat_days > 0:
         def_dt = parse_iso_utc(deferred_utc)
         if def_dt is not None:
-            due_dt = def_dt + timedelta(days=cat_days)
+            # CCAR-121 / MMEL calendar day rule: excludes day of discovery; starts 00:00 UTC next calendar day
+            next_midnight = (def_dt + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+            due_dt = next_midnight + timedelta(days=cat_days)
             due_utc_str = due_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
             if now_dt > due_dt:
                 is_expired = True
@@ -83,13 +95,16 @@ def apply_mel_item(
     kind = str(override_kind or item.get("kind", "MEL")).upper()
     if kind == "CDL":
         tags.append("CDL")
+    if is_unknown_mel:
+        ac.setdefault("unknown_mels", []).append({"id": mcode, "source": source, "wo_id": wo_id})
+        tags.append("UNKNOWN MEL!")
     if is_expired:
         ac.setdefault("expired_mels", []).append({"id": mcode, "due_utc": due_utc_str, "source": source})
         tags.append("EXPIRED!")
     if conflicts_here:
         ac.setdefault("mel_conflicts", []).extend(conflicts_here)
         tags.append("CONFLICT!")
-    if not om_verified and item.get("procedures"):
+    if not om_verified and (item.get("procedures") or is_unknown_mel):
         ac.setdefault("unverified_om_mels", []).append(mcode)
         tags.append("O/M UNVERIFIED")
 
@@ -103,11 +118,12 @@ def apply_mel_item(
         eff["cruise_burn_multiplier"] = round(float(eff["cruise_burn_multiplier"]) * float(burn_mult), 4)
         tags.append(f"BURN x{burn_mult}")
 
+    oew_floor = int(eff.get("oew_kg", 0))
     if p.get("mtow_penalty_kg"):
-        eff["mtow_kg"] = max(int(eff["mzfw_kg"]), int(eff["mtow_kg"]) - int(p["mtow_penalty_kg"]))
+        eff["mtow_kg"] = max(oew_floor, int(eff["mtow_kg"]) - int(p["mtow_penalty_kg"]))
         tags.append(f"MTOW -{p['mtow_penalty_kg']}kg")
     if p.get("mlw_penalty_kg"):
-        eff["mlw_kg"] = max(int(eff["mzfw_kg"]), int(eff["mlw_kg"]) - int(p["mlw_penalty_kg"]))
+        eff["mlw_kg"] = max(oew_floor, int(eff["mlw_kg"]) - int(p["mlw_penalty_kg"]))
         tags.append(f"MLW -{p['mlw_penalty_kg']}kg")
     if p.get("min_runway_m"):
         eff["min_runway_m"] = max(int(eff["min_runway_m"]), int(p["min_runway_m"]))
@@ -153,6 +169,7 @@ def apply_mel_item(
         "due_utc": due_utc_str,
         "due_at_utc": due_utc_str,
         "is_expired": is_expired,
+        "is_unknown": is_unknown_mel,
         "om_verified": om_verified,
         "conflicts_with": list(item.get("conflicts_with") or []),
         "procedures": list(item.get("procedures") or []),
@@ -169,5 +186,6 @@ def apply_mel_item(
         "record": record,
         "tags": tags,
         "is_expired": is_expired,
+        "is_unknown": is_unknown_mel,
         "conflicts": conflicts_here,
     }

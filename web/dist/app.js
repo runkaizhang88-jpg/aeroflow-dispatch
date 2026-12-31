@@ -158,7 +158,12 @@
     return _dom;
   }
   function esc(val) {
-    return String(val ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    return String(val ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  }
+  var SAFE_CSS_COLOR_RE = /^(#[0-9a-fA-F]{3,8}|var\(--[a-zA-Z0-9-]+\)|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\))$/;
+  function safeCssColor(val, fallback = "#38bdf8") {
+    const s = String(val ?? "").trim();
+    return SAFE_CSS_COLOR_RE.test(s) ? s : fallback;
   }
   function toast(msg, kind = "info", ttl = 2800) {
     const el = document.createElement("div");
@@ -1171,10 +1176,11 @@
       inCol.className = "port-col in";
       for (const p of schema.inputs) {
         const meta = state.socketTypes[p.type] || { color: "#64748b", label_zh: p.type };
+        const dotColor = safeCssColor(meta.color, "#64748b");
         const row = document.createElement("div");
         row.className = "port-row in";
         row.innerHTML = `
-        <span class="port-dot" data-nid="${esc(node.id)}" data-port="${esc(p.name)}" data-type="${esc(p.type)}" data-dir="in" style="background:${meta.color}" title="${esc(p.label)} (${esc(p.type)})"></span>
+        <span class="port-dot" data-nid="${esc(node.id)}" data-port="${esc(p.name)}" data-type="${esc(p.type)}" data-dir="in" style="background:${dotColor}" title="${esc(p.label)} (${esc(p.type)})"></span>
         <span class="port-name">${esc(p.label)}${p.optional ? "?" : ""}</span>
       `;
         const dot = row.querySelector(".port-dot");
@@ -1189,15 +1195,16 @@
       outCol.className = "port-col out";
       for (const p of schema.outputs) {
         const meta = state.socketTypes[p.type] || { color: "#64748b", label_zh: p.type };
+        const dotColor = safeCssColor(meta.color, "#64748b");
         const row = document.createElement("div");
         row.className = "port-row out";
         row.innerHTML = `
-        <span class="port-dot" data-nid="${esc(node.id)}" data-port="${esc(p.name)}" data-type="${esc(p.type)}" data-dir="out" style="background:${meta.color}" title="Drag to connect \xB7 ${esc(p.type)}"></span>
+        <span class="port-dot" data-nid="${esc(node.id)}" data-port="${esc(p.name)}" data-type="${esc(p.type)}" data-dir="out" style="background:${dotColor}" title="Drag to connect \xB7 ${esc(p.type)}"></span>
         <span class="port-name">${esc(p.label)}</span>
       `;
         row.querySelector(".port-dot")?.addEventListener(
           "mousedown",
-          (ev) => startWire(ev, node.id, p.name, p.type, meta.color)
+          (ev) => startWire(ev, node.id, p.name, p.type, dotColor)
         );
         outCol.appendChild(row);
       }
@@ -1688,13 +1695,20 @@
       const ganttFlights = mapTimelineToGanttFlights(timelineFlights);
       const alertFlights = ganttFlights.filter((f) => f.decision === "NO-GO" || f.decision === "CAUTION");
       const alertBanner = alertFlights.length > 0 ? `<div style="background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.45);border-radius:6px;padding:8px 12px;margin-bottom:12px;font-size:12px;color:#fecaca"><strong>\u26A0 \u5F02\u5E38\u9A71\u52A8\u544A\u8B66\u961F\u5217 (${alertFlights.length})\uFF1A</strong> ${alertFlights.map((a) => `${esc(a.flightNo)} [${esc(a.decision)}]`).join(" \xB7 ")}</div>` : `<div style="background:rgba(16,185,129,0.10);border:1px solid rgba(16,185,129,0.35);border-radius:6px;padding:8px 12px;margin-bottom:12px;font-size:12px;color:#a7f3d0"><strong>\u2713 \u5F02\u5E38\u9A71\u52A8\u544A\u8B66\u961F\u5217\u6E05\u96F6\uFF1A</strong> \u5F53\u524D\u6570\u636E\u5E93\u6D3B\u8DC3\u5F52\u6863\u65E0\u5F85\u5904\u7406 NO-GO / CAUTION \u544A\u8B66\uFF08\u5171 ${timelineFlights.length} \u73ED\u771F\u5B9E\u5F52\u6863\uFF09\u3002</div>`;
+      const timelineById = new Map(timelineFlights.map((tf) => [tf.release_id, tf]));
       const releaseRows = releases.length === 0 ? `<tr><td colspan="7" style="text-align:center;color:var(--ink-3);padding:16px">\u6682\u65E0\u5F52\u6863\u653E\u884C\u5355 \u2014 \u53EF\u5728\u4E0B\u65B9\u9884\u8BBE\u822A\u73ED\u5E2D\u4F4D\u6279\u91CF\u89E3\u7B97\u6216\u6253\u5F00\u4EFB\u610F\u822A\u73ED\u5F52\u6863\u3002</td></tr>` : releases.map((r) => {
         const lc = String(r.lifecycle_state || r.status || "PLANNED");
         const reg = String(r.aircraft_reg || "-");
+        const tf = timelineById.get(r.release_id);
+        const depRwy = tf?.dep_runway ? `/${tf.dep_runway}` : "";
+        const destRwy = tf?.dest_runway ? `/${tf.dest_runway}` : "";
+        const stdStr = tf && Number.isFinite(tf.std_utc_hr) ? ` \xB7 STD ${String(Math.floor(tf.std_utc_hr)).padStart(2, "0")}:${String(
+          Math.round(tf.std_utc_hr % 1 * 60) % 60
+        ).padStart(2, "0")}Z` : "";
         return `
                 <tr>
                   <td><strong>${esc(r.flight_no)}</strong> <span class="mono-chip">v${r.version}</span></td>
-                  <td>${esc(r.dep_icao)} \u2192 ${esc(r.dest_icao)}</td>
+                  <td>${esc(r.dep_icao)}${esc(depRwy)} \u2192 ${esc(r.dest_icao)}${esc(destRwy)}<span style="color:var(--ink-3);font-size:10.5px">${esc(stdStr)}</span></td>
                   <td>${esc(reg)}</td>
                   <td><span class="verdict-chip ${esc(r.decision)}">${esc(r.decision)}</span></td>
                   <td><span class="mono-chip">${esc(lc)}</span></td>
@@ -2641,7 +2655,7 @@
   }
 
   // src/releases_modal.ts
-  var OVERRIDABLE_CHECKS = /* @__PURE__ */ new Set(["DATA-VAL", "SIG-AIR", "NTM-ILS", "NTM-AMB", "WX-DEST", "WX-ALTN", "WX-ADV"]);
+  var OVERRIDABLE_CHECKS = /* @__PURE__ */ new Set(["SIG-AIR", "NTM-ILS", "NTM-AMB", "WND-LIM"]);
   var _cb2 = {
     onReplayWorkflow: async () => {
     }
@@ -2695,7 +2709,7 @@
     }
   }
   function signoffChip(status, expired) {
-    if (expired && status !== "JOINT_RELEASED") return `<span class="tag-chip danger">EXPIRED</span>`;
+    if (expired) return `<span class="tag-chip danger">EXPIRED (121.687)</span>`;
     if (status === "JOINT_RELEASED") return `<span class="tag-chip ok">JOINT RELEASED</span>`;
     if (status === "DISPATCHER_SIGNED") return `<span class="tag-chip live">DISP SIGNED</span>`;
     return `<span class="tag-chip muted">DRAFT</span>`;
@@ -3213,13 +3227,20 @@
     for (const meta of Object.values(state.socketTypes)) {
       const span = document.createElement("span");
       span.className = "legend-item";
-      span.innerHTML = `<span class="legend-dot" style="background:${meta.color}"></span><span>${esc(meta.label_zh)}</span>`;
+      span.innerHTML = `<span class="legend-dot" style="background:${safeCssColor(meta.color)}"></span><span>${esc(meta.label_zh)}</span>`;
       el.appendChild(span);
     }
   }
-  var _isExecuting = false;
+  var _activeExecController = null;
+  var _execSeq = 0;
   var _paletteMatches = [];
   var _paletteFocusIdx = 0;
+  function abortActiveExecution() {
+    if (_activeExecController) {
+      _activeExecController.abort();
+      _activeExecController = null;
+    }
+  }
   function scheduleAutoRun() {
     if (!getDom().chkAutoRun.checked) return;
     if (state.autoTimer !== null) window.clearTimeout(state.autoTimer);
@@ -3228,8 +3249,10 @@
     }, 320);
   }
   async function executeGraph(force = false, refreshExternal = false) {
-    if (_isExecuting) return;
-    _isExecuting = true;
+    abortActiveExecution();
+    const controller = new AbortController();
+    _activeExecController = controller;
+    const seq = ++_execSeq;
     const dom = getDom();
     dom.btnRun.classList.add("is-busy");
     dom.btnForceRun.classList.add("is-busy");
@@ -3243,6 +3266,7 @@
         force,
         refreshExternal,
         (ev) => {
+          if (seq !== _execSeq) return;
           if (ev.event === "node_start" && ev.node_id) {
             setNodeLiveStatus(ev.node_id, "running", "RUN...");
             dom.telemetryPill.innerHTML = `<span class="tele-run">SSE ${ev.index || 0}/${ev.total || state.workflow.nodes.length}</span><span>\xB7</span><span>${esc(ev.title || ev.node_type || "")}</span>`;
@@ -3257,8 +3281,10 @@
           } else if (ev.event === "coupled_iteration") {
             dom.telemetryPill.innerHTML = `<span class="tele-run">COUPLED IT#${ev.iteration || 1}</span><span>\xB7</span><span>\u0394${ev.delta_tow_kg ?? 0}kg</span>`;
           }
-        }
+        },
+        controller.signal
       );
+      if (seq !== _execSeq) return;
       state.results = resp.results || {};
       state.telemetry = resp.telemetry || null;
       state.provenanceLedger = resp.provenance_ledger || [];
@@ -3289,15 +3315,22 @@
         }
       }
     } catch (err) {
-      toast(err instanceof Error ? err.message : String(err), "error", 5e3);
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return;
+      }
+      if (seq === _execSeq) {
+        toast(err instanceof Error ? err.message : String(err), "error", 5e3);
+      }
     } finally {
-      _isExecuting = false;
-      dom.btnRun.classList.remove("is-busy");
-      dom.btnForceRun.classList.remove("is-busy");
-      dom.btnRefreshLive.classList.remove("is-busy");
-      dom.btnRun.disabled = false;
-      dom.btnForceRun.disabled = false;
-      dom.btnRefreshLive.disabled = false;
+      if (seq === _execSeq) {
+        _activeExecController = null;
+        dom.btnRun.classList.remove("is-busy");
+        dom.btnForceRun.classList.remove("is-busy");
+        dom.btnRefreshLive.classList.remove("is-busy");
+        dom.btnRun.disabled = false;
+        dom.btnForceRun.disabled = false;
+        dom.btnRefreshLive.disabled = false;
+      }
     }
   }
   function openPalette(stagePos = null) {

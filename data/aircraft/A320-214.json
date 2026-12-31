@@ -7,6 +7,7 @@
     "oew_kg": 42400,
     "mzfw_kg": 61000,
     "mtow_kg": 77000,
+    "mrw_kg": 77400,
     "mlw_kg": 64500,
     "max_fuel_kg": 18730,
     "max_cruise_fl": 390,
@@ -14,7 +15,9 @@
     "min_runway_m": 2100,
     "max_crosswind_dry_kt": 35,
     "max_crosswind_wet_kt": 29,
-    "max_tailwind_kt": 10
+    "max_tailwind_kt": 10,
+    "etops_certified_min": 120,
+    "cargo_fire_suppression_min": 135
   },
   "performance": {
     "mach_lrc": 0.772,
@@ -57,8 +60,8 @@
       "aft_cabin_arm_m": 24.9,
       "fwd_cargo_arm_m": 12.1,
       "aft_cargo_arm_m": 23.6,
-      "wing_fuel_arm_m": 17.6,
-      "center_fuel_arm_m": 17.1,
+      "wing_fuel_arm_m": 17.90,
+      "center_fuel_arm_m": 17.65,
       "wing_tank_cap_kg": 12400
     },
     "envelope_polygon": [

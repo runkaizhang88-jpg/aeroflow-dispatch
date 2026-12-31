@@ -40,6 +40,11 @@ class AircraftConfigNode(DispatchNode):
     def cache_key_extras(self, params: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any]:
         code = str(params.get("aircraft_code", "B737-800"))
         reg = str(params.get("registration") or "").strip().upper()
+        if not reg:
+            try:
+                reg = str(load_aircraft(code).get("default_reg", "B-1000")).strip().upper()
+            except Exception:
+                reg = "B-1000"
         me_sig = "NONE"
         try:
             from aeroflow.storage.db import get_default_store
@@ -49,9 +54,14 @@ class AircraftConfigNode(DispatchNode):
                 airline_id = str((context or {}).get("airline_id") or "DEFAULT")
                 wos = store.list_me_work_orders(aircraft_reg=reg, airline_id=airline_id, only_open=True)
                 if wos:
-                    me_sig = ",".join(sorted(f"{w.get('wo_id')}:{w.get('mel_code')}:{w.get('status')}:{w.get('due_at_utc')}" for w in wos))
-        except Exception:
-            me_sig = "ERR"
+                    me_sig = ",".join(
+                        sorted(
+                            f"{w.get('wo_id')}:{w.get('mel_code')}:{w.get('status')}:{w.get('due_at_utc')}:{w.get('om_verified', False)}"
+                            for w in wos
+                        )
+                    )
+        except Exception as exc:
+            me_sig = f"ERR:{type(exc).__name__}"
         return {
             "aircraft_version": context.get("dataset_versions", {}).get(f"aircraft:{code}", ""),
             "mel_version": context.get("dataset_versions", {}).get("mel", ""),
@@ -76,7 +86,10 @@ class AircraftConfigNode(DispatchNode):
         wb = ac["weight_balance"]
         eff_oew = round(float(lim["oew_kg"]) + dow_delta)
         eff_doi = round(float(wb["doi"]) + doi_delta, 2)
-        etops_cert = int(lim.get("etops_certified_min", 180 if float(lim["mtow_kg"]) > 150000 else 120))
+        if "etops_certified_min" in lim:
+            etops_cert = int(lim["etops_certified_min"])
+        else:
+            etops_cert = 180 if float(lim["mtow_kg"]) > 150000 else (0 if "C919" in code.upper() else 120)
         pbn_list = list(lim.get("pbn_specs", ["RNAV5", "RNAV1", "RNP1", "RNP4"]))
         ac["effective"] = {
             "oew_kg": eff_oew,
@@ -84,6 +97,7 @@ class AircraftConfigNode(DispatchNode):
             "performance_factor_pct": pf_pct,
             "mzfw_kg": lim["mzfw_kg"],
             "mtow_kg": lim["mtow_kg"],
+            "mrw_kg": int(lim.get("mrw_kg", int(lim["mtow_kg"]) + 350)),
             "mlw_kg": lim["mlw_kg"],
             "max_cruise_fl": lim["max_cruise_fl"],
             "max_crosswind_dry_kt": lim["max_crosswind_dry_kt"],
@@ -102,23 +116,27 @@ class AircraftConfigNode(DispatchNode):
             "pbn_specs": pbn_list,
             "etops_certified_min": etops_cert,
             "etops_max_min": etops_cert,
+            "cargo_fire_suppression_min": int(lim.get("cargo_fire_suppression_min", max(60, etops_cert + 15) if etops_cert else 60)),
         }
         ac["active_mels"] = []
+        ac["unknown_mels"] = []
         ac["mel_conflicts"] = []
         ac["expired_mels"] = []
         ac["unverified_om_mels"] = []
         ac["mel_procedures"] = []
         ac["open_me_work_orders"] = []
+        ac["me_sync_error"] = None
         ac["notes"] = []
 
         # OCC M&E Closed Loop: auto-ingest OPEN tail-specific MEL/CDL work orders via unified apply_mel_item
+        # v9.0 P0-12: NEVER hardcode om_verified=True and NEVER silently swallow DB failures!
         try:
             from aeroflow.data_store import load_mel_catalog
             from aeroflow.rules.mel_engine import apply_mel_item
             from aeroflow.storage.db import get_default_store
 
             store = get_default_store()
-            if store is not None:
+            if store is not None and (store.backend.dialect == "postgresql" or store.db_path.exists()):
                 airline_id = str((context or {}).get("airline_id") or "DEFAULT")
                 ref_dt = (context or {}).get("reference_utc_dt") or utc_now()
                 open_wos = [
@@ -131,13 +149,14 @@ class AircraftConfigNode(DispatchNode):
                     ac["open_me_work_orders"] = open_wos
                     for wo in open_wos:
                         mcode = str(wo.get("mel_code", "")).upper()
+                        wo_om_verified = bool(wo.get("om_verified", False))
                         apply_mel_item(
                             ac,
                             mel_id=mcode,
                             catalog=catalog,
                             ref_dt=ref_dt,
                             explicit_due_utc=wo.get("due_at_utc"),
-                            om_verified=True,
+                            om_verified=wo_om_verified,
                             source="OCC_ME_WORK_ORDER",
                             wo_id=wo.get("wo_id"),
                             override_title=wo.get("description") or None,
@@ -145,13 +164,14 @@ class AircraftConfigNode(DispatchNode):
                             override_category=wo.get("category", "C"),
                         )
                         ac["notes"].append(f"[M&E WO {wo.get('wo_id')}] {mcode} ({wo.get('item_type')}/{wo.get('category')}) OPEN")
-        except Exception:
-            pass
+        except Exception as exc:
+            ac["me_sync_error"] = f"M&E 数据库同步失败 ({type(exc).__name__}: {exc})"
+            ac["notes"].append(f"[M&E SYNC ERROR] {ac['me_sync_error']}")
 
         prov = build_provenance(
             provider="aeroflow_aircraft_db",
             mode="TAIL_BASELINE",
-            status="OK",
+            status="DEGRADED" if ac["me_sync_error"] else "OK",
             fetched_at_utc=(context or {}).get("reference_utc") or iso_utc(utc_now()),
             dataset_version=f"AC-{code}-{(context or {}).get('dataset_versions', {}).get(f'aircraft:{code}', '')[:8]}",
             detail=f"{code} ({reg}) DOW {eff_oew}kg PF {pf_pct:+.1f}% RVSM={ac['effective']['rvsm_capable']} ME_WOs={len(ac['open_me_work_orders'])}",

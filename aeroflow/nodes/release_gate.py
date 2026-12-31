@@ -63,7 +63,22 @@ class ReleaseGateNode(DispatchNode):
 
         aid = str((context or {}).get("airline_id") or "DEFAULT")
         ops = get_default_opsspecs_engine().resolve(airline_id=aid)
-        return {"opsspecs_sha": ops["ruleset_sha256"]}
+        cms_sig = "NONE"
+        try:
+            from aeroflow.storage.db import get_default_store
+
+            st = get_default_store()
+            if st is not None and hasattr(st, "list_cms_crew_rosters"):
+                rosters = st.list_cms_crew_rosters(airline_id=aid)
+                if rosters:
+                    cms_sig = ",".join(sorted(f"{r.get('flight_no')}:{r.get('updated_at_utc', '')}" for r in rosters))
+        except Exception:
+            cms_sig = "ERR"
+        return {
+            "opsspecs_sha": ops["ruleset_sha256"],
+            "opsspecs_ver": ops.get("opsspecs_version", 1),
+            "cms_sig": cms_sig,
+        }
 
     def execute(
         self,
@@ -104,8 +119,12 @@ class ReleaseGateNode(DispatchNode):
                 err_txt = ", ".join(st.get("validation_errors") or [st.get("data_status", "INVALID")])
                 data_failures.append(f"{st.get('role', k.upper())}({st.get('icao')}): {err_txt}")
 
-        if wx["dest"].get("taf_missing_for_long_leg"):
-            data_failures.append(f"远程航段（预计 EET > 3h）目的地 {task['dest']['icao']} 缺少覆盖 ETA 的有效 TAF 预报")
+        for k_taf in ("dest", "altn", "altn2", "dest1"):
+            st_taf = wx.get(k_taf)
+            if isinstance(st_taf, dict) and st_taf.get("taf_missing_for_long_leg"):
+                data_failures.append(
+                    f"远程航段（预计 EET > 3h）{k_taf.upper()}({st_taf.get('icao')}) 缺少覆盖 ETA 的有效 TAF 预报"
+                )
         if bool(params.get("require_live_weather", False)) and wx_meta.get("mode") != "LIVE_NOAA":
             data_failures.append("已开启严苛模式，拒绝非 LIVE 外部气象数据")
         if not notam.get("is_valid", False):
@@ -169,15 +188,17 @@ class ReleaseGateNode(DispatchNode):
                 "detail": f"{fl_label} [{airspace_sys}]{tr_note} <= FL{eff['max_cruise_fl']} · PBN {task.get('pbn_spec', 'RNAV1')} 合规。",
             })
 
-        # 4. NTM-OPS / NTM-RWY / NTM-LDA / NTM-AMB: Deterministic AIXM 5.1 / SNOWTAM / Selected-Runway Closure Gate (No if/elif masking!)
+        # 4. NTM-OPS / NTM-RWY / NTM-LDA / NTM-AMB: Deterministic AIXM 5.1 / SNOWTAM / Selected-Runway Closure Gate
         dep_n = by_apt.get(task["dep"]["icao"], {})
         dest_n = by_apt.get(task["dest"]["icao"], {})
-        dep_rwy_len = dep_n.get("tora_override_m") or task["dep"]["longest_rwy_m"]
-        dest_rwy_len = dest_n.get("lda_override_m") or task["dest"]["longest_rwy_m"]
-        amb_items = (notam or {}).get("ambiguous_items") or []
-
         sel_dep_rwy = str(rwy_perf.get("dep_runway_ident") or "").upper()
         sel_dest_rwy = str(rwy_perf.get("dest_runway_ident") or "").upper()
+        dep_tora_by_rwy = dep_n.get("tora_by_runway") or {}
+        dest_lda_by_rwy = dest_n.get("lda_by_runway") or {}
+        dep_rwy_len = dep_tora_by_rwy.get(sel_dep_rwy) or dep_n.get("tora_override_m") or task["dep"]["longest_rwy_m"]
+        dest_rwy_len = dest_lda_by_rwy.get(sel_dest_rwy) or dest_n.get("lda_override_m") or task["dest"]["longest_rwy_m"]
+        amb_items = (notam or {}).get("ambiguous_items") or []
+
         dep_closed_set = {str(x).upper() for x in (dep_n.get("closed_runways") or [])}
         dest_closed_set = {str(x).upper() for x in (dest_n.get("closed_runways") or [])}
         sel_dep_closed = bool(sel_dep_rwy and sel_dep_rwy in dep_closed_set)
@@ -260,20 +281,36 @@ class ReleaseGateNode(DispatchNode):
                 "title": "4D 受限空域与 SIGMET 净空", "detail": "计划航路在各点高度层与飞越时间窗内均未侵入受限空域或 SIGMET。",
             })
 
-        # 6. WND-LIM: Surface + TAF Forecast Crosswind, Tailwind & VRB Variable Wind Envelope
+        # 6. WND-LIM: Surface + TAF Forecast Crosswind, Tailwind & VRB Variable Wind Envelope (for ACTUAL selected runway!)
         wind_fails: List[str] = []
         wind_warns: List[str] = []
+        rwy_wind_map = {
+            "dep": rwy_perf.get("dep_wind_components"),
+            "dest": rwy_perf.get("dest_wind_components"),
+        }
+        dest_peak_xw_display = 0.0
         for role_key, label in (("dep", task["dep"]["icao"]), ("dest", task["dest"]["icao"])):
             w = wx[role_key]
-            wc = w.get("eta_wind_components") if role_key == "dest" else w["wind_components"]
+            base_wc = (w.get("eta_wind_components") if role_key == "dest" else w.get("wind_components")) or {}
+            sel_wc = rwy_wind_map.get(role_key) or {}
+            peak_xw = max(
+                float(sel_wc.get("peak_crosswind_kt", sel_wc.get("crosswind_kt", 0.0))),
+                float(base_wc.get("peak_crosswind_kt", base_wc.get("crosswind_kt", 0.0))) if role_key == "dest" else 0.0,
+            ) if sel_wc else float(base_wc.get("peak_crosswind_kt", base_wc.get("crosswind_kt", 0.0)))
+            tw_kt = max(
+                float(sel_wc.get("tailwind_kt", 0.0)),
+                float(base_wc.get("tailwind_kt", 0.0)) if role_key == "dest" else 0.0,
+            ) if sel_wc else float(base_wc.get("tailwind_kt", 0.0))
+            if role_key == "dest":
+                dest_peak_xw_display = peak_xw
             is_wet_eff = w.get("eta_is_wet", w["is_wet_runway"]) if role_key == "dest" else w["is_wet_runway"]
             xw_lim = eff["max_crosswind_wet_kt"] if is_wet_eff else eff["max_crosswind_dry_kt"]
-            if wc["peak_crosswind_kt"] > xw_lim:
-                wind_fails.append(f"{label} 峰值侧风 {wc['peak_crosswind_kt']}kt > 限值 {xw_lim:.0f}kt")
-            if wc["tailwind_kt"] > eff["max_tailwind_kt"]:
-                wind_fails.append(f"{label} 顺风 {wc['tailwind_kt']}kt > 限值 {eff['max_tailwind_kt']:.0f}kt")
-            if w.get("wind_variable") and float(wc.get("variable_uncertainty_kt", w.get("wind_kt", 0))) >= 6.0:
-                vrb_spd = wc.get("variable_uncertainty_kt", w.get("wind_kt", 0))
+            if peak_xw > xw_lim:
+                wind_fails.append(f"{label} 峰值侧风 {peak_xw:.1f}kt > 限值 {xw_lim:.0f}kt")
+            if tw_kt > eff["max_tailwind_kt"]:
+                wind_fails.append(f"{label} 顺风 {tw_kt:.1f}kt > 限值 {eff['max_tailwind_kt']:.0f}kt")
+            if w.get("wind_variable") and float(base_wc.get("variable_uncertainty_kt", w.get("wind_kt", 0))) >= 6.0:
+                vrb_spd = base_wc.get("variable_uncertainty_kt", w.get("wind_kt", 0))
                 wind_warns.append(f"{label} VRB 变向风 {vrb_spd}kt（风向不确定，侧风/顺风按保守零顶风评估）")
         if wind_fails:
             checks.append({
@@ -286,10 +323,9 @@ class ReleaseGateNode(DispatchNode):
                 "title": "跑道变向风 (VRB) 不确定性提示", "detail": "；".join(wind_warns),
             })
         else:
-            dxw = wx["dest"].get("eta_wind_components", wx["dest"]["wind_components"])["peak_crosswind_kt"]
             checks.append({
                 "code": "WND-LIM", "clause": "AFM Wind Envelope", "status": "PASS",
-                "title": "跑道侧风/顺风包线", "detail": f"目的地预计峰值侧风 {dxw:.1f}kt，在安全包线内。",
+                "title": "跑道侧风/顺风包线", "detail": f"目的地预计峰值侧风 {dest_peak_xw_display:.1f}kt，在安全包线内。",
             })
 
         # 7. WX-DEP-LVTO: CCAR-121.617 / OpsSpecs C056 Departure Takeoff Minima (HARD GATE)
@@ -368,7 +404,7 @@ class ReleaseGateNode(DispatchNode):
                 "detail": altn["policy_reason"],
             })
 
-        # 11. ETP-DRFT: ETP / 3-Scenario ETOPS CFS / Dynamic OEI Drift-Down / High-Altitude Oxygen Escape
+        # 11. ETP-DRFT: ETP / 3-Scenario ETOPS CFS / Cargo Fire Suppression (+15m) / Dynamic OEI Drift-Down / High-Alt O2
         etp = route.get("etp") or {}
         etp_fails: List[str] = []
         if not etp.get("driftdown_terrain_ok", True):
@@ -381,17 +417,21 @@ class ReleaseGateNode(DispatchNode):
             )
         if not etp.get("etops_within_rule", True):
             etp_fails.append(f"ETP 改航时间 {etp.get('etp_divert_min')}m 超出 ETOPS-{etp.get('etops_rule_min')} 时限")
-        if int(task.get("etops_rule_min", 0)) > int(eff.get("etops_certified_min", 120)):
+        if int(task.get("etops_rule_min", 0)) > int(eff.get("etops_certified_min", 0)):
             etp_fails.append(f"ETOPS-{task['etops_rule_min']} 超出机型审定上限 ETOPS-{eff.get('etops_certified_min')}")
         if not fuel.get("etp_cfs_ok", True):
             etp_fails.append(
                 f"ETP 剩油 {fuel.get('etp_fob_kg')}kg < 临界改航需油 {fuel.get('cfs_fuel_required_kg')}kg ({fuel.get('cfs_governing_scenario')})"
             )
+        if not fuel.get("cargo_fire_suppression_ok", True):
+            etp_fails.append(
+                f"ETOPS 货舱灭火系统时长 {fuel.get('cargo_fire_suppression_min')}m < 最大改航时间+15m 要求"
+            )
 
         if etp_fails:
             checks.append({
                 "code": "ETP-DRFT", "clause": "CCAR-121.161 / 121.191 / O2", "status": "FAIL",
-                "title": "ETP / ETOPS / 飘降 / 高高原供氧越限", "detail": "；".join(etp_fails),
+                "title": "ETP / ETOPS / 货舱灭火 / 飘降 / 高高原供氧越限", "detail": "；".join(etp_fails),
             })
         else:
             cfs_lbl = f" · CFS {etp.get('cfs_fuel_required_kg', 0)}kg ({etp.get('cfs_governing_scenario', 'OEI')})"
@@ -401,51 +441,74 @@ class ReleaseGateNode(DispatchNode):
                 "detail": f"ETP {etp.get('etp_divert_min', 0)}m · 飘降 FL{etp.get('oei_driftdown_ceiling_ft', 22000)//100} >= MORA {etp.get('max_enroute_mora_ft', 0)}ft+2000ft{cfs_lbl}。",
             })
 
-        # 12. MEL-ENV: Calendar Expiry, Conflict Matrix, (O)/(M) Procedures & Environmental Compatibility
+        # 12. MEL-ENV: Non-Masking Unknown MEL, M&E Sync Error, Expiry, Conflict Matrix, (O)/(M) & Env Checks (P0-12)
         any_wet = wx["dep"]["eta_is_wet"] or wx["dest"]["eta_is_wet"] or rwy_perf.get("contam_conflict", False)
         any_ice = wx["dep"]["has_icing_risk"] or wx["dest"]["has_icing_risk"]
         any_ts = wx["dep"]["eta_has_ts"] or wx["dest"]["eta_has_ts"]
+        unknown_mels = ac.get("unknown_mels") or []
         expired_mels = ac.get("expired_mels") or []
         mel_conflicts = ac.get("mel_conflicts") or []
         unverified_om = ac.get("unverified_om_mels") or []
+        me_sync_err = ac.get("me_sync_error")
 
+        mel_failed = False
+        if me_sync_err:
+            mel_failed = True
+            checks.append({
+                "code": "ME-SYNC", "clause": "CCAR-121.628 / M&E Integrity", "status": "FAIL",
+                "title": "M&E 故障保留库同步失败阻断放行", "detail": str(me_sync_err),
+            })
+        if unknown_mels:
+            mel_failed = True
+            unk_txt = ", ".join(str(u.get("id")) for u in unknown_mels)
+            checks.append({
+                "code": "MEL-UNK", "clause": "CCAR-121.628 / Fail-Closed MEL", "status": "FAIL",
+                "title": "未知/未编目 MEL 项强制阻断", "detail": f"以下 MEL/CDL 未收录于审定目录，禁止空惩罚放行: {unk_txt}。",
+            })
         if expired_mels:
+            mel_failed = True
             exp_txt = ", ".join(f"{e['id']}(截止{e['due_utc']})" for e in expired_mels)
             checks.append({
                 "code": "MEL-EXP", "clause": "CCAR-121.628 / MEL Cat", "status": "FAIL",
                 "title": "MEL 保留故障已超日历修复期限", "detail": f"超期未修项: {exp_txt}，禁止继续放行。",
             })
-        elif mel_conflicts:
+        if mel_conflicts:
+            mel_failed = True
             checks.append({
                 "code": "MEL-CONFLICT", "clause": "CCAR-121.628 / MEL Matrix", "status": "FAIL",
                 "title": "多条 MEL 存在互斥冲突", "detail": f"检测到禁止同时保留的故障组合: {'; '.join(mel_conflicts)}。",
             })
-        elif unverified_om:
+        if unverified_om:
+            mel_failed = True
             checks.append({
                 "code": "MEL-OM", "clause": "CCAR-121.628 / (O)(M)", "status": "FAIL",
                 "title": "MEL 机组 (O) / 机务 (M) 程序未确认", "detail": f"未确认完成放行程序: {', '.join(unverified_om)}。",
             })
-        elif eff["forbid_wet_runway"] and any_wet:
+        if eff["forbid_wet_runway"] and any_wet:
+            mel_failed = True
             checks.append({
                 "code": "MEL-WET", "clause": "CCAR-121.627 / MEL", "status": "FAIL",
                 "title": "MEL 禁止湿/污染跑道冲突", "detail": "激活 MEL 要求干跑道运行，但实况/道面状态非干跑道。",
             })
-        elif eff["forbid_icing"] and any_ice:
+        if eff["forbid_icing"] and any_ice:
+            mel_failed = True
             checks.append({
                 "code": "MEL-ICE", "clause": "CCAR-121.647 / MEL", "status": "FAIL",
                 "title": "MEL 禁止结冰条件冲突", "detail": "激活 MEL 禁止进入预报结冰区。",
             })
-        elif eff["forbid_thunderstorm"] and any_ts:
+        if eff["forbid_thunderstorm"] and any_ts:
+            mel_failed = True
             checks.append({
                 "code": "MEL-TS", "clause": "CCAR-121.627 / MEL", "status": "FAIL",
                 "title": "MEL 禁止雷暴对流冲突", "detail": "气象雷达失效 MEL 禁止在预报雷暴条件下放行。",
             })
-        elif eff.get("forbid_etops") and int(task.get("etops_rule_min", 0)) > 0:
+        if eff.get("forbid_etops") and int(task.get("etops_rule_min", 0)) > 0:
+            mel_failed = True
             checks.append({
                 "code": "MEL-ETOPS", "clause": "CCAR-121.627 / ETOPS MEL", "status": "FAIL",
                 "title": "MEL 禁止 ETOPS 延程运行", "detail": "APU 等关键冗余故障 MEL 禁止执行 ETOPS 放行。",
             })
-        else:
+        if not mel_failed:
             cnt = len(ac["active_mels"])
             cdl_cnt = sum(1 for m in ac["active_mels"] if m.get("kind") == "CDL")
             checks.append({
@@ -476,19 +539,22 @@ class ReleaseGateNode(DispatchNode):
                 "detail": f"所需总油 {fuel['block_fuel_kg']}kg ({fuel.get('block_fuel_volume_l', 0)}L) > 上限 {fuel['max_fuel_kg']}kg ({fuel.get('max_tank_volume_l', 0)}L)。",
             })
 
-        # 14. WB-MASS (Structural + MEL + Operational RunwayPerf + Combined Hold & Fuselage Running-Load/Bending)
+        # 14. WB-MASS (Structural + MRW + MEL + Operational RunwayPerf + Combined Hold & Fuselage Bending)
         holds_ok = bool(wb.get("hold_limits_ok", True))
-        if wb["zfw_ok"] and wb["tow_ok"] and wb["lw_ok"] and wb["seats_ok"] and holds_ok:
+        mrw_ok = bool(wb.get("mrw_ok", True))
+        if wb["zfw_ok"] and wb["tow_ok"] and wb["lw_ok"] and wb["seats_ok"] and holds_ok and mrw_ok:
             perf_note = f" [起降性能:{wb['to_limit_source']}]" if wb.get("rwy_perf_applied") else ""
             checks.append({
                 "code": "WB-MASS", "clause": "CCAR-121.693 / IATA AHM 560", "status": "PASS",
-                "title": "结构、起降性能与机身弯矩限重",
+                "title": "结构、机坪、起降性能与机身弯矩限重",
                 "detail": f"TOW {wb['tow_kg']}/{wb['effective_mtow_kg']}kg · LW {wb['lw_kg']}/{wb['effective_mlw_kg']}kg · 余量 {wb['underload_kg']:+d}kg{perf_note}。",
             })
         else:
             errs = []
             if not wb["seats_ok"]:
                 errs.append(f"PAX {wb['total_pax']}>{wb['max_seats']}")
+            if not mrw_ok:
+                errs.append(f"MRW {wb.get('ramp_weight_kg')}>{wb.get('mrw_kg')}kg")
             if not holds_ok:
                 if not wb.get("individual_holds_ok", True):
                     errs.append("货舱/ULD 地板承重超限")
@@ -507,23 +573,35 @@ class ReleaseGateNode(DispatchNode):
                 errs.append(f"LW+{wb['lw_kg'] - wb['effective_mlw_kg']}kg ({wb.get('ldg_limit_source', 'MLW')})")
             checks.append({
                 "code": "WB-MASS", "clause": "CCAR-121.693 / 121.189", "status": "FAIL",
-                "title": "超出允许起降/结构/货舱/弯矩限重", "detail": " / ".join(errs),
+                "title": "超出允许机坪/起降/结构/货舱/弯矩限重", "detail": " / ".join(errs),
             })
 
-        # 15. WB-CG (Continuous ZFW -> TOW -> TOC/MID/TOD -> LW CG Envelope)
+        # 15. WB-CG & WB-CURT (Continuous CG Envelope + IATA AHM 560 RSS Curtailment + Lateral / Tail-Tipping Guard)
         mid_mac = wb.get("mid_cruise_mac", wb["tow_mac"])
-        if wb["cg_ok"]:
+        curt_ok = bool(wb.get("operational_curtailment_ok", True))
+        tip_ok = bool(wb.get("tail_tipping_ok", True))
+        lat_ok = bool(wb.get("lateral_balance_ok", True))
+        if wb["cg_ok"] and curt_ok and tip_ok and lat_ok:
             trim_note = f" · TrimTank {wb.get('trim_tank_max_transfer_kg', 0)}kg" if wb.get("trim_tank_equipped") else ""
             checks.append({
-                "code": "WB-CG", "clause": "CCAR-121.693 / Dynamic CG", "status": "PASS",
-                "title": "全程动态重心包线",
-                "detail": f"ZFW {wb['zfw_mac']}% -> TOW {wb['tow_mac']}% -> MID {mid_mac}% -> LW {wb['lw_mac']}%{trim_note} 全部在包线内。",
+                "code": "WB-CG", "clause": "CCAR-121.693 / IATA AHM 560", "status": "PASS",
+                "title": "全程动态重心与运行缩减包线",
+                "detail": f"ZFW {wb['zfw_mac']}% -> TOW {wb['tow_mac']}% -> MID {mid_mac}% -> LW {wb['lw_mac']}%{trim_note}（含 AHM 560 RSS 缩减）合规。",
             })
         else:
+            cg_errs = []
+            if not wb["cg_ok"]:
+                cg_errs.append(f"重心越出认证包线 (ZFW {wb['zfw_mac']}% / TOW {wb['tow_mac']}% / MID {mid_mac}% / LW {wb['lw_mac']}%)")
+            if not curt_ok:
+                cg_errs.append("超出 IATA AHM 560 RSS 运行缩减包线 (operational_curtailment_ok=False)")
+            if not tip_ok:
+                cg_errs.append("地面装卸存在机尾翘尾风险 (tail_tipping_ok=False)")
+            if not lat_ok:
+                cg_errs.append("左右货舱 ULD 侧向力矩不平衡超限 (lateral_balance_ok=False)")
             checks.append({
-                "code": "WB-CG", "clause": "CCAR-121.693 / Dynamic CG", "status": "FAIL",
-                "title": "地面或空中重心越出安全包线",
-                "detail": f"ZFW {wb['zfw_mac']}% / TOW {wb['tow_mac']}% / MID {mid_mac}% / LW {wb['lw_mac']}% 越界。",
+                "code": "WB-CG", "clause": "CCAR-121.693 / IATA AHM 560", "status": "FAIL",
+                "title": "地面/空中重心或运行缩减包线越界",
+                "detail": "；".join(cg_errs),
             })
 
         # 16. RWY-PERF: Fail-Closed Runway-End Survey, eTOD Obstacle Clearance, GRF RWYCC 0 & ACR/PCR
@@ -612,7 +690,7 @@ class ReleaseGateNode(DispatchNode):
                 "detail": f"无火山灰/台风/空间天气告警 · AIRAC {airac['cycle']} 有效（剩余 {airac.get('days_remaining', 0)} 天）。",
             })
 
-        # 18. CREW-LEG: Wired CCAR-121 Part P FDTL Engine (DB CMS + Per-Crewmember + Fail-Closed Production Guard)
+        # 18. CREW-LEG: Wired CCAR-121-R7 Part P FDTL Engine (DB CMS + Per-Crewmember + RNP AR + Fail-Closed Guard)
         from aeroflow.rules.opsspecs import get_default_opsspecs_engine
         from aeroflow.rules.part_p_fdtl import evaluate_crew_members_part_p, evaluate_part_p_fdtl
 
@@ -629,7 +707,6 @@ class ReleaseGateNode(DispatchNode):
         strict_crew = bool(params.get("strict_crew_check")) or (_os.getenv("AEROFLOW_ENV", "").lower() not in ("", "dev", "development", "test"))
         crew = task.get("crew")
         crew_members = task.get("crew_members")
-        # Auto-query persistent DB CMS crew roster when no inline crew_members provided
         cms_roster_from_db = None
         if not crew_members:
             try:
@@ -643,8 +720,10 @@ class ReleaseGateNode(DispatchNode):
             except Exception:
                 cms_roster_from_db = None
 
-        planned_block_hr = round(float(route.get("eet_min", 120.0)) / 60.0 + 0.35, 2)
+        taxi_total_min = float(fuel.get("taxi_min", 15.0)) + 8.0
+        planned_block_hr = round(float(route.get("eet_min", 120.0)) / 60.0 + taxi_total_min / 60.0, 2)
         max_apt_elev = max(float(task["dep"].get("elev_ft", 0.0)), float(task["dest"].get("elev_ft", 0.0)))
+        requires_rnp_ar = (str(task.get("pbn_spec", "")).upper() == "RNP_AR") or bool(ops_rules.get("rnp_ar_required", False))
         crew_fails: List[str] = []
         part_p_report: Optional[Dict[str, Any]] = None
 
@@ -657,7 +736,7 @@ class ReleaseGateNode(DispatchNode):
             pic_rec = pic_list[0]
             if max_apt_elev >= 8000.0 and not bool(pic_rec.get("pic_high_alt_qualified", pic_rec.get("high_plateau_qualified", False))):
                 crew_fails.append(f"起降场标高 {round(max_apt_elev)}ft ≥ 8000ft（高高原机场），但机长缺少高高原运行资质")
-            if str(task.get("pbn_spec", "")).upper() == "RNP_AR" and not bool(pic_rec.get("pic_rnp_ar_qualified", False)):
+            if requires_rnp_ar and not bool(pic_rec.get("pic_rnp_ar_qualified", False)):
                 crew_fails.append("航路/进近要求 RNP AR，但机长缺少 RNP AR 特殊批准资质")
         elif isinstance(cms_roster_from_db, dict) and len(cms_roster_from_db) > 0:
             if isinstance(cms_roster_from_db.get("crew_members"), list) and cms_roster_from_db["crew_members"]:
@@ -669,6 +748,8 @@ class ReleaseGateNode(DispatchNode):
             crew_fails.extend(part_p_report["violations"])
             if max_apt_elev >= 8000.0 and not bool(cms_roster_from_db.get("high_plateau_qualified", cms_roster_from_db.get("pic_high_alt_qualified", False))):
                 crew_fails.append(f"[CMS] 起降场标高 {round(max_apt_elev)}ft ≥ 8000ft，但 CMS 记录机长缺少高高原运行资质")
+            if requires_rnp_ar and not bool(cms_roster_from_db.get("pic_rnp_ar_qualified", cms_roster_from_db.get("rnp_ar_qualified", False))):
+                crew_fails.append("[CMS] 航路/进近要求 RNP AR，但 CMS 记录机长缺少 RNP AR 特殊批准资质")
         elif isinstance(crew, dict) and len(crew) > 0:
             is_explicit = crew.get("explicit", True)
             if not is_explicit and strict_crew:
@@ -678,17 +759,17 @@ class ReleaseGateNode(DispatchNode):
                 crew_fails.extend(part_p_report["violations"])
                 if max_apt_elev >= 8000.0 and not bool(crew.get("pic_high_alt_qualified")):
                     crew_fails.append(f"起降场标高 {round(max_apt_elev)}ft ≥ 8000ft（高高原机场），但机长无高高原运行资质")
-                if str(task.get("pbn_spec", "")).upper() == "RNP_AR" and not bool(crew.get("pic_rnp_ar_qualified")):
+                if requires_rnp_ar and not bool(crew.get("pic_rnp_ar_qualified")):
                     crew_fails.append("航路/进近要求 RNP AR，但机长缺少 RNP AR 特殊批准资质")
         else:
             if strict_crew:
                 crew_fails.append("生产模式缺失 CMS 机组排班与 Part P 执勤数据（Fail-Closed 强制拒放）")
-            elif max_apt_elev >= 8000.0 or str(task.get("pbn_spec", "")).upper() == "RNP_AR":
+            elif max_apt_elev >= 8000.0 or requires_rnp_ar:
                 crew_fails.append("高高原或 RNP AR 特殊运行航段缺失机长资质核验记录（禁止静默放行）")
 
         if crew_fails:
             checks.append({
-                "code": "CREW-LEG", "clause": "CCAR-121 Part P / FDTL & Qual", "status": "FAIL",
+                "code": "CREW-LEG", "clause": "CCAR-121-R7 Part P / FDTL & Qual", "status": "FAIL",
                 "title": "机组执勤期 (FDTL) 或特殊运行资质不合规",
                 "detail": "；".join(crew_fails),
             })
@@ -699,18 +780,18 @@ class ReleaseGateNode(DispatchNode):
                 else f"FDP {part_p_report['planned_fdp_hr']:.1f}h / {part_p_report['max_fdp_hr']:.1f}h · 休息 {part_p_report['prior_rest_hr']:.1f}h"
             )
             checks.append({
-                "code": "CREW-LEG", "clause": "CCAR-121 Part P / FDTL & Qual", "status": "PASS",
+                "code": "CREW-LEG", "clause": "CCAR-121-R7 Part P / FDTL & Qual", "status": "PASS",
                 "title": "机组执勤期 (FDTL) 与资质审定",
                 "detail": f"[Part P Engine] {fdp_str} · 满足本航段运行要求。",
             })
         else:
             checks.append({
-                "code": "CREW-LEG", "clause": "CCAR-121 Part P / FDTL & Qual", "status": "PASS",
+                "code": "CREW-LEG", "clause": "CCAR-121-R7 Part P / FDTL & Qual", "status": "PASS",
                 "title": "机组执勤期 (FDTL) 与资质审定 (开发基线)",
                 "detail": "开发模式常规航段基线放行（生产模式须接入 CMS 机组排班数据）。",
             })
 
-        # 19. OPSSPECS: Active Enforcement of 5-Level Carrier/Fleet/Tail/Airport Operations Specifications (v8.0)
+        # 19. OPSSPECS: Active Enforcement of 5-Level Carrier/Fleet/Tail/Airport Operations Specifications
         ops_fails: List[str] = []
         if max_apt_elev >= 8000.0 and not bool(ops_rules.get("high_plateau_authorized", True)):
             ops_fails.append(f"机型 {ac.get('code')} 在 OpsSpecs 中未获批高高原运行资质 (high_plateau_authorized=False)，禁止飞往标高 {round(max_apt_elev)}ft 机场")
@@ -720,7 +801,6 @@ class ReleaseGateNode(DispatchNode):
             ops_fails.append(f"计划 ETOPS-{req_etops} 超过 OpsSpecs 核准上限 ETOPS-{ops_etops_max}")
         if bool(fuel.get("redispatch_enabled")) and not bool(ops_rules.get("b044_redispatch_authorized", True)):
             ops_fails.append("当前航司/机型 OpsSpecs 未获批 B044 二次放行资质 (b044_redispatch_authorized=False)")
-        eff_fl = int(route.get("effective_fl", 350))
         if 290 <= eff_fl <= 410 and not bool(ops_rules.get("rvsm_authorized", True)):
             ops_fails.append(f"计划巡航层 FL{eff_fl} 处于 RVSM 空域，但 OpsSpecs 已撤销 RVSM 批准")
         if ops_fails:
@@ -730,23 +810,27 @@ class ReleaseGateNode(DispatchNode):
                 "detail": "；".join(ops_fails),
             })
 
-        # 20. COUPLED-CONV & BUFFET-13G: Closed-Loop Convergence & 1.3g Aerodynamic Buffet Ceiling
+        # 20. COUPLED-CONV & BUFFET-13G: Closed-Loop Convergence & 1.3g Aerodynamic Buffet Ceiling (P0-11 Fixed!)
         coupled_rep = wb.get("coupled_convergence")
         if isinstance(coupled_rep, dict) and coupled_rep.get("converged") is False:
+            delta_tow_val = coupled_rep.get("delta_tow_kg", coupled_rep.get("final_delta_tow_kg"))
             checks.append({
                 "code": "COUPLED-CONV", "clause": "Deterministic Solver Integrity", "status": "FAIL",
                 "title": "航路-性能-油载双向耦合求解未收敛",
-                "detail": f"耦合求解器在 {coupled_rep.get('iterations')} 轮后仍存在残差 ΔTOW={coupled_rep.get('final_delta_tow_kg')}kg，禁止放行。",
+                "detail": f"耦合求解器在 {coupled_rep.get('iterations')} 轮后仍存在残差 ΔTOW={delta_tow_val}kg，禁止放行。",
             })
         buffet_info = route.get("buffet_ceiling")
-        if isinstance(buffet_info, dict) and buffet_info.get("max_13g_fl"):
-            max_13g = int(buffet_info["max_13g_fl"])
-            if eff_fl > max_13g:
-                checks.append({
-                    "code": "BUFFET-13G", "clause": "CCAR-25.251 / 1.3g Maneuver Margin", "status": "FAIL",
-                    "title": "巡航高度超过 1.3g 气动抖振升限",
-                    "detail": f"计划 FL{eff_fl} > 当前重量/温度下 1.3g 抖振升限 FL{max_13g}（最佳 FL{buffet_info.get('opt_fl')}）。",
-                })
+        if isinstance(buffet_info, dict):
+            max_13g_raw = buffet_info.get("max_fl_buffet", buffet_info.get("max_13g_fl"))
+            opt_fl_disp = buffet_info.get("opt_fl_dynamic", buffet_info.get("opt_fl"))
+            if max_13g_raw is not None:
+                max_13g = int(max_13g_raw)
+                if eff_fl > max_13g:
+                    checks.append({
+                        "code": "BUFFET-13G", "clause": "CCAR-25.251 / 1.3g Maneuver Margin", "status": "FAIL",
+                        "title": "巡航高度超过 1.3g 气动抖振升限",
+                        "detail": f"计划 FL{eff_fl} > 当前重量/温度下 1.3g 抖振升限 FL{max_13g}（最佳 FL{opt_fl_disp}）。",
+                    })
 
         fails = sum(1 for c in checks if c["status"] == "FAIL")
         warns = sum(1 for c in checks if c["status"] == "WARN")

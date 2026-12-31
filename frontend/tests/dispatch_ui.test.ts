@@ -388,3 +388,22 @@ test("renderOccFleetGanttSvg renders 24H UTC timeline bars colored by dispatch d
   assert.ok(svg.includes("#ef4444"));
 });
 
+import fs from "node:fs";
+import path from "node:path";
+import { safeCssColor } from "../src/state";
+
+test("v9.0 esc escapes single quotes and safeCssColor blocks CSS injection payloads", () => {
+  assert.equal(esc("O'Brien"), "O&#39;Brien");
+  assert.equal(safeCssColor("#0ea5e9"), "#0ea5e9");
+  assert.equal(safeCssColor("var(--ok)"), "var(--ok)");
+  assert.equal(safeCssColor("red; background-image: url(https://evil.example/x)", "#64748b"), "#64748b");
+  assert.equal(safeCssColor("expression(alert(1))", "#38bdf8"), "#38bdf8");
+});
+
+test("v9.0 web/index.html is air-gap safe with zero external Google Fonts CDN references", () => {
+  const html = fs.readFileSync(path.resolve(process.cwd(), "..", "web", "index.html"), "utf-8");
+  assert.ok(!html.includes("fonts.googleapis.com"), "External Google Fonts stylesheet breaks air-gapped OCC");
+  assert.ok(!html.includes("fonts.gstatic.com"), "External Google Fonts preconnect breaks air-gapped OCC");
+});
+
+

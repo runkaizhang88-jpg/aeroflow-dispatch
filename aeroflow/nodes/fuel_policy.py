@@ -135,7 +135,7 @@ class FuelPolicyNode(DispatchNode):
             domestic_cruise_reserve=domestic_45min,
         )
 
-        # Evaluate real DEST_1 weather & NOTAM gate (never hardcoded True!)
+        # Evaluate real DEST_1 weather & NOTAM gate (fail-closed if DEST_1 weather missing when wx_data provided!)
         redispatch_dest1 = task.get("redispatch_dest1") or route.get("redispatch_dest1")
         dest1_wx_ok = bool(altn.get("dest1_wx_ok", True))
         if redispatch_dest1 is not None:
@@ -152,17 +152,23 @@ class FuelPolicyNode(DispatchNode):
                 min_ceil = int(redispatch_dest1.get("landing_min_ceiling_m", 60)) + 60
                 if (not d1_valid) or d1_vis < min_vis or d1_ceil < min_ceil:
                     dest1_wx_ok = False
+            elif wx_in:
+                # Weather data was supplied, yet DEST_1 weather was absent -> fail-closed
+                dest1_wx_ok = False
 
         redispatch_req = bool(params.get("enable_redispatch", False)) and bool(redispatch_dest1)
         redispatch_dp: Optional[Dict[str, Any]] = None
         redispatch_frac = 1.0
         redispatch_active = False
+        # P0-14 FIX: Keep the contingency basis 100% consistent between DP sweep and fuel solver!
+        # Never evaluate DP sweep against 10% and then multiply the discount factor onto 5%.
+        redispatch_base_pct = max(pct, 0.10)
         if redispatch_req:
             redispatch_dp = optimize_redispatch_decision_point(
                 aircraft=ac,
                 route=route,
                 dest1_apt=redispatch_dest1,
-                contingency_pct=max(pct, 0.10),
+                contingency_pct=redispatch_base_pct,
                 std_trip_kg=float(base_plan["trip_kg"]),
                 altn2_fuel_kg=float(base_plan["alternate_kg"]),
                 final_reserve_kg=float(base_plan["final_reserve_kg"]),
@@ -175,13 +181,15 @@ class FuelPolicyNode(DispatchNode):
                 redispatch_frac = 1.0
                 redispatch_active = False
 
+        active_cont_pct = redispatch_base_pct if redispatch_active else pct
+
         plan = (
             solve_iterative_fuel_plan(
                 aircraft=ac,
                 route=route,
                 alternate_required=bool(altn["alternate_required"]) and not isolated,
                 est_zfw_kg=float(manifest["zfw_kg"]),
-                contingency_pct=pct,
+                contingency_pct=active_cont_pct,
                 extra_fuel_kg=base_extra,
                 taxi_extra_min=taxi_extra,
                 altn_eet_override_min=altn_eet_for_fuel,
@@ -197,25 +205,23 @@ class FuelPolicyNode(DispatchNode):
             else base_plan
         )
 
-        # Economic Fuel Tankering evaluation
-        eff = ac["effective"]
-        mlw_margin = max(0.0, float(eff["mlw_kg"]) - (float(manifest["zfw_kg"]) + plan["takeoff_fuel_kg"] - plan["trip_kg"]) - 400.0)
-        tank_margin = max(0.0, float(plan["max_fuel_kg"]) - plan["block_fuel_kg"] - 300.0)
-        tanker_eval = evaluate_tankering(
-            dep_fuel_price_usd_kg=float(params.get("dep_fuel_price_usd_kg") or 0.85),
-            dest_fuel_price_usd_kg=float(params.get("dest_fuel_price_usd_kg") or 0.85),
-            eet_min=float(route["eet_min"]),
-            burn_sensitivity_per_1000kg=float(ac["performance"]["burn_sensitivity_per_1000kg"]),
-            max_tanker_margin_kg=min(mlw_margin, tank_margin),
-        )
-        if bool(params.get("apply_tankering", False)) and tanker_eval["recommended"]:
+        # Automatic ETOPS Critical Fuel Scenario (CFS) top-up when standard fuel yields negative margin at ETP
+        etp = route.get("etp") or {}
+        cfs_req_kg = int(etp.get("cfs_fuel_required_kg", 0))
+        etp_frac = float(etp.get("etp_frac", 0.5))
+        etops_cfs_added_kg = 0
+        etp_fob_kg = round(plan["takeoff_fuel_kg"] - plan["trip_kg"] * etp_frac)
+        if etp.get("etops_required") and cfs_req_kg > etp_fob_kg:
+            # Add CFS deficit + 6% carry-burn uplift to reach ETP so ETOPS CFS is physically loaded
+            deficit = cfs_req_kg - etp_fob_kg
+            etops_cfs_added_kg = int(round(deficit * 1.06))
             plan = solve_iterative_fuel_plan(
                 aircraft=ac,
                 route=route,
                 alternate_required=bool(altn["alternate_required"]) and not isolated,
                 est_zfw_kg=float(manifest["zfw_kg"]),
-                contingency_pct=pct,
-                extra_fuel_kg=base_extra + float(tanker_eval["tanker_fuel_kg"]),
+                contingency_pct=active_cont_pct,
+                extra_fuel_kg=base_extra + float(etops_cfs_added_kg),
                 taxi_extra_min=taxi_extra,
                 altn_eet_override_min=altn_eet_for_fuel,
                 step_climb_saving_kg=step_save,
@@ -223,17 +229,52 @@ class FuelPolicyNode(DispatchNode):
                 isolated_aerodrome=isolated,
                 apu_ground_min=apu_min,
                 fuel_temp_c=fuel_temp_c,
+                final_reserve_min=finres_min,
+                domestic_cruise_reserve=domestic_45min,
             )
+            etp_fob_kg = round(plan["takeoff_fuel_kg"] - plan["trip_kg"] * etp_frac)
+
+        # Economic Fuel Tankering evaluation (respects MLW, MTOW, AND volumetric tank limits!)
+        eff = ac["effective"]
+        mlw_margin = max(0.0, float(eff["mlw_kg"]) - (float(manifest["zfw_kg"]) + plan["takeoff_fuel_kg"] - plan["trip_kg"]) - 400.0)
+        mtow_margin = max(0.0, float(eff["mtow_kg"]) - (float(manifest["zfw_kg"]) + plan["takeoff_fuel_kg"]) - 400.0)
+        tank_margin = max(0.0, float(plan["max_fuel_kg"]) - plan["block_fuel_kg"] - 300.0)
+        tanker_eval = evaluate_tankering(
+            dep_fuel_price_usd_kg=float(params.get("dep_fuel_price_usd_kg") or 0.85),
+            dest_fuel_price_usd_kg=float(params.get("dest_fuel_price_usd_kg") or 0.85),
+            eet_min=float(route["eet_min"]),
+            burn_sensitivity_per_1000kg=float(ac["performance"]["burn_sensitivity_per_1000kg"]),
+            max_tanker_margin_kg=min(mlw_margin, mtow_margin, tank_margin),
+        )
+        if bool(params.get("apply_tankering", False)) and tanker_eval["recommended"]:
+            plan = solve_iterative_fuel_plan(
+                aircraft=ac,
+                route=route,
+                alternate_required=bool(altn["alternate_required"]) and not isolated,
+                est_zfw_kg=float(manifest["zfw_kg"]),
+                contingency_pct=active_cont_pct,
+                extra_fuel_kg=base_extra + float(etops_cfs_added_kg) + float(tanker_eval["tanker_fuel_kg"]),
+                taxi_extra_min=taxi_extra,
+                altn_eet_override_min=altn_eet_for_fuel,
+                step_climb_saving_kg=step_save,
+                redispatch_contingency_frac=redispatch_frac,
+                isolated_aerodrome=isolated,
+                apu_ground_min=apu_min,
+                fuel_temp_c=fuel_temp_c,
+                final_reserve_min=finres_min,
+                domestic_cruise_reserve=domestic_45min,
+            )
+            etp_fob_kg = round(plan["takeoff_fuel_kg"] - plan["trip_kg"] * etp_frac)
 
         redispatch_saved_kg = 0
-        if redispatch_req:
+        if redispatch_req and redispatch_active:
             std_plan = solve_iterative_fuel_plan(
                 aircraft=ac,
                 route=route,
                 alternate_required=bool(altn["alternate_required"]),
                 est_zfw_kg=float(manifest["zfw_kg"]),
-                contingency_pct=max(pct, 0.10),
-                extra_fuel_kg=base_extra,
+                contingency_pct=redispatch_base_pct,
+                extra_fuel_kg=base_extra + float(etops_cfs_added_kg),
                 taxi_extra_min=taxi_extra,
                 altn_eet_override_min=altn_eet_for_fuel,
                 step_climb_saving_kg=step_save,
@@ -241,24 +282,36 @@ class FuelPolicyNode(DispatchNode):
                 isolated_aerodrome=False,
                 apu_ground_min=apu_min,
                 fuel_temp_c=fuel_temp_c,
+                final_reserve_min=finres_min,
+                domestic_cruise_reserve=domestic_45min,
             )
             redispatch_saved_kg = max(0, std_plan["block_fuel_kg"] - plan["block_fuel_kg"])
 
-        etp = route.get("etp") or {}
-        cfs_req_kg = int(etp.get("cfs_fuel_required_kg", 0))
-        etp_fob_kg = round(plan["takeoff_fuel_kg"] - plan["trip_kg"] * float(etp.get("etp_frac", 0.5)))
         etp_cfs_ok = True if not etp.get("etops_required") else (etp_fob_kg >= cfs_req_kg)
+        # CCAR-121.633 / ETOPS Cargo Fire Suppression Time Check: must exceed max diversion time + 15 min
+        etops_divert_min = int(round(float(etp.get("max_divert_min", etp.get("etp_divert_min", 0.0)))))
+        cargo_fire_supp_min = int(ac["limits"].get("cargo_fire_suppression_min", 195 if float(ac["limits"]["mtow_kg"]) > 150000 else 135))
+        cargo_fire_supp_ok = (
+            True
+            if not etp.get("etops_required")
+            else (cargo_fire_supp_min >= (etops_divert_min + 15))
+        )
 
-        plan["policy_code"] = f"{rule}+REDISP" if redispatch_req else rule
+        plan["policy_code"] = f"{rule}+REDISP" if redispatch_active else rule
         plan["redispatch_enabled"] = redispatch_req
+        plan["redispatch_active"] = redispatch_active
         plan["redispatch_dest1_icao"] = task["redispatch_dest1"]["icao"] if (redispatch_req and task.get("redispatch_dest1")) else None
         plan["redispatch_dp"] = redispatch_dp
         plan["redispatch_saved_kg"] = redispatch_saved_kg
         plan["tankering"] = tanker_eval
         plan["etp_fob_kg"] = etp_fob_kg
         plan["cfs_fuel_required_kg"] = cfs_req_kg
+        plan["etops_cfs_added_kg"] = etops_cfs_added_kg
         plan["cfs_governing_scenario"] = etp.get("cfs_governing_scenario", "OEI_DRIFTDOWN_KG")
         plan["etp_cfs_ok"] = etp_cfs_ok
+        plan["etops_divert_min"] = etops_divert_min
+        plan["cargo_fire_suppression_min"] = cargo_fire_supp_min
+        plan["cargo_fire_suppression_ok"] = cargo_fire_supp_ok
         plan["zfw_kg"] = manifest["zfw_kg"]
         plan["payload_kg"] = manifest["payload_kg"]
         plan["manifest_hash"] = manifest["manifest_hash"]

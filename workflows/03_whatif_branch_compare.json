@@ -113,7 +113,7 @@
       "id": "b_mel",
       "type": "MELDeviation",
       "position": { "x": 380, "y": 460 },
-      "params": { "enabled": true, "mel_id": "MEL-21-51-01", "extra_burn_pct": 0 }
+      "params": { "enabled": true, "mel_id": "MEL-21-51-01", "om_verified": true, "extra_burn_pct": 0 }
     },
     {
       "id": "b_sched",

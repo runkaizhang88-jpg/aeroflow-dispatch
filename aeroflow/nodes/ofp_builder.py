@@ -105,23 +105,47 @@ class OFPBuilderNode(DispatchNode):
                 f"{int(lg['leg_burn_kg']):>5}  {int(lg['efob_kg']):>5}"
             )
 
+        dep_rwy_disp = (rwy_perf or {}).get("dep_runway_ident") or task["dep"]["primary_rwy"]
+        dest_rwy_disp = (rwy_perf or {}).get("dest_runway_ident") or task["dest"]["primary_rwy"]
+        std_utc = str(task.get("std_utc") or utc_now)
+        dof_utc = str(task.get("dof_utc") or std_utc[:10])
+        fin_res_min = int(fuel.get("final_reserve_min") or 30)
+        trim_label = str(wb.get("stab_trim_label") or f"{wb['stab_trim_units']:>4.1f}U")
+
+        # Operational fuel sensitivity table (+1000kg TOW, +2000ft FL, +10kt headwind)
+        sens_tow_1t = round(float(fuel["trip_kg"]) * float(ac["performance"].get("burn_sensitivity_per_1000kg", 0.02)))
+        sens_fl_2k = round(float(fuel["trip_kg"]) * float(ac["performance"].get("fl_burn_penalty_per_1000ft", 0.014)) * 2.0)
+        gs_ref = max(250.0, float(route.get("cruise_gs_kt", 450.0)))
+        sens_hw_10kt = round(float(fuel["trip_kg"]) * (10.0 / gs_ref))
+        fuel_sensitivity = {
+            "plus_1000kg_tow_kg": sens_tow_1t,
+            "plus_2000ft_fl_kg": sens_fl_2k,
+            "plus_10kt_headwind_kg": sens_hw_10kt,
+        }
+        mel_procs: List[str] = list(ac.get("mel_procedures") or [])
+
         if rwy_perf:
             flx = f"FLX {rwy_perf['flex_temp_c']}C" if rwy_perf.get("flex_temp_c") is not None else "TOGA"
             rwy_line = (
-                f"  RWY PERF: RWYCC {rwy_perf['dep_rwycc']}/{rwy_perf['dest_rwycc']} · {rwy_perf['selected_flap']} ({flx}) · "
-                f"V1/VR/V2 {rwy_perf['v1_kt']}/{rwy_perf['vr_kt']}/{rwy_perf['v2_kt']}KT · "
+                f"  RWY PERF: RWY {dep_rwy_disp}/{dest_rwy_disp} · RWYCC {rwy_perf['dep_rwycc']}/{rwy_perf['dest_rwycc']} · "
+                f"{rwy_perf['selected_flap']} ({flx}) · V1/VR/V2 {rwy_perf['v1_kt']}/{rwy_perf['vr_kt']}/{rwy_perf['v2_kt']}KT · "
                 f"MTOW {rwy_perf['operational_mtow_kg']}kg ({rwy_perf['to_limiting_factor']})"
             )
         else:
             rwy_line = "  RWY PERF: STRUCTURAL / MEL BASELINE (RunwayPerf node not attached)"
 
         fl_disp = route.get("flight_level_label") or f"FL{route['effective_fl']}"
+        mel_proc_lines = (
+            ["  MEL/CDL (O)/(M) PROCEDURES:"] + [f"    - {p}" for p in mel_procs[:6]]
+            if mel_procs
+            else []
+        )
         ofp_lines = [
             "==================================================================================================",
-            f"  AEROFLOW OPERATIONAL FLIGHT PLAN & DISPATCH RELEASE v5.0   [{comp['decision']}]",
+            f"  AEROFLOW OPERATIONAL FLIGHT PLAN & DISPATCH RELEASE v9.0   [{comp['decision']}]",
             "==================================================================================================",
-            f"  FLT: {task['flight_no']:<10}  ACFT: {ac['code']} ({ac['registration']})  CI: {task['cost_index']:<3}  PF: {ac['effective'].get('performance_factor_pct', 0.0):+.1f}%  REF: {utc_now}",
-            f"  DEP: {task['dep']['icao']}/{task['dep']['primary_rwy']}   DEST: {task['dest']['icao']}/{task['dest']['primary_rwy']}   ALTN1: {task['altn']['icao']}   ALTN2: {altn2_icao}   TO-ALTN: {to_altn_icao}",
+            f"  FLT: {task['flight_no']:<10}  DOF: {dof_utc}  STD: {std_utc}  ACFT: {ac['code']} ({ac['registration']})  CI: {task['cost_index']:<3}  PF: {ac['effective'].get('performance_factor_pct', 0.0):+.1f}%",
+            f"  DEP: {task['dep']['icao']}/{dep_rwy_disp:<4}  DEST: {task['dest']['icao']}/{dest_rwy_disp:<4}  ALTN1: {task['altn']['icao']}  ALTN2: {altn2_icao}  TO-ALTN: {to_altn_icao}  REF: {utc_now}",
             f"  MEL/CDL: {mel_str:<22}  PBN: {task.get('pbn_spec', 'RNAV1')}  RVSM: {route.get('airspace_system', 'RVSM')}  AIRAC: {airac['cycle']}  MANIFEST: #{wb['manifest_hash'][:8]}",
             f"  ROUTE ({route.get('routing_mode', 'ATS')}): {route['airway_spec']}   DIST: {route['route_dist_nm']} NM   EET: {eh:02d}:{em:02d}   FEE: ${route.get('overflight_fee_usd', 0):.0f}",
             f"  PROFILE: {fl_disp} ({step.get('summary', 'CONST')})  M{route['cruise_mach']:.2f}  WIND {route['wind_comp_kt']:+.0f}KT  GS {route['cruise_gs_kt']}KT",
@@ -132,32 +156,48 @@ class OFPBuilderNode(DispatchNode):
             f"  TRIP FUEL      : {fuel['trip_kg']:>6}  ({eh:02d}:{em:02d})         OEW   : {wb['oew_kg']:>6}   PAX  : {wb['total_pax']:>3}/{wb['max_seats']}",
             f"  CONTINGENCY    : {fuel['contingency_kg']:>6}  ({fuel['policy_code'][:10]})  PLD   : {wb['payload_kg']:>6}   CARGO: {wb['cargo_total_kg']:>5}",
             f"  ALTERNATE      : {fuel['alternate_kg']:>6}  ({fuel['governing_altn_icao']:<4} {fuel['governing_altn_eet_min']:>2}m)     ZFW   : {wb['zfw_kg']:>6} / {wb['mzfw_kg']} ({wb['zfw_mac']:>5.2f}%)",
-            f"  FINAL RESERVE  : {fuel['final_reserve_kg']:>6}  (30m)           TOW   : {wb['tow_kg']:>6} / {wb['effective_mtow_kg']} ({wb['tow_mac']:>5.2f}%)",
+            f"  FINAL RESERVE  : {fuel['final_reserve_kg']:>6}  ({fin_res_min:>2}m)           TOW   : {wb['tow_kg']:>6} / {wb['effective_mtow_kg']} ({wb['tow_mac']:>5.2f}%)",
             f"  MIN DISPATCH   : {fuel['min_takeoff_fuel_kg']:>6}                  MID   : {wb.get('mid_cruise_wt_kg', wb['lw_kg']):>6}          ({wb.get('mid_cruise_mac', wb['tow_mac']):>5.2f}%)",
             f"  EXTRA FUEL     : {fuel['extra_kg']:>6}                  LW    : {wb['lw_kg']:>6} / {wb['effective_mlw_kg']} ({wb['lw_mac']:>5.2f}%)",
-            f"  TAKEOFF FUEL   : {fuel['takeoff_fuel_kg']:>6}  (END {end_h:02d}:{end_m:02d})     TRIM  : {wb['stab_trim_units']:>4.1f}U   UNDERLOAD: {wb['underload_kg']:>+6}",
+            f"  TAKEOFF FUEL   : {fuel['takeoff_fuel_kg']:>6}  (END {end_h:02d}:{end_m:02d})     TRIM  : {trim_label:<7}  UNDERLOAD: {wb['underload_kg']:>+6}",
             f"  TAXI / APU     : {fuel['taxi_kg']:>6}                  LIMITING STAGE : {wb['limiting_weight']}",
             f"  BLOCK FUEL     : {fuel['block_fuel_kg']:>6}  (MAX {fuel['max_fuel_kg']})     BURN FACTOR    : x{fuel['total_burn_multiplier']:.3f} ({fuel['convergence_iterations']} IT)",
+            f"  SENSITIVITY    : +1t TOW {sens_tow_1t:+d}kg | +2000ft {sens_fl_2k:+d}kg | +10kt HW {sens_hw_10kt:+d}kg",
             "--------------------------------------------------------------------------------------------------",
             *nav_lines,
+            *mel_proc_lines,
             "--------------------------------------------------------------------------------------------------",
             f"  RELEASE AUTH   : {comp['dispatcher_id']}   |   PIC: {params.get('pic_name', 'PIC')}",
+            "  FLIGHT DECK ACK: BLOCK FOB _____ KG | EXTRA CODE _____ | PIC SIGN ___________ | UTC _____",
             f"  REMARKS        : {params.get('remarks', '-')}",
             "==================================================================================================",
         ]
         ofp_text = "\n".join(ofp_lines)
 
+        redisp_dp = fuel.get("redispatch_dp") or {}
+        redispatch_summary = {
+            "active": bool(fuel.get("redispatch_enabled") and redisp_dp.get("optimal_dp_fix")),
+            "decision_point": redisp_dp.get("optimal_dp_fix"),
+            "dest1_icao": task["redispatch_dest1"]["icao"] if task.get("redispatch_dest1") else None,
+            "saved_kg": fuel.get("redispatch_saved_kg", 0),
+        }
+
         ofp_obj: Dict[str, Any] = {
             "flight_no": task["flight_no"],
+            "std_utc": std_utc,
+            "dof_utc": dof_utc,
             "generated_utc": utc_now,
             "reference_utc": utc_now,
             "decision": comp["decision"],
             "verdict": comp["verdict"],
             "dep_icao": task["dep"]["icao"],
             "dest_icao": task["dest"]["icao"],
+            "dep_runway": dep_rwy_disp,
+            "dest_runway": dest_rwy_disp,
             "altn_icao": task["altn"]["icao"],
             "altn2_icao": task["altn2"]["icao"] if task.get("altn2") else None,
             "takeoff_altn_icao": task["takeoff_altn"]["icao"] if task.get("takeoff_altn") else None,
+            "redispatch_dest1_icao": task["redispatch_dest1"]["icao"] if task.get("redispatch_dest1") else None,
             "governing_altn_icao": fuel["governing_altn_icao"],
             "dep": task["dep"],
             "dest": task["dest"],
@@ -201,9 +241,11 @@ class OFPBuilderNode(DispatchNode):
             "restricted_for_map": route.get("restricted_for_map", []),
             "rwy_perf": rwy_perf,
             "redispatch_enabled": fuel.get("redispatch_enabled", False),
+            "redispatch": redispatch_summary,
             "redispatch_dp": fuel.get("redispatch_dp"),
             "redispatch_saved_kg": fuel.get("redispatch_saved_kg", 0),
             "tankering": fuel.get("tankering"),
+            "fuel_sensitivity": fuel_sensitivity,
             "eet_min": route["eet_min"],
             "endurance_min": fuel["endurance_min"],
             "route_dist_nm": route["route_dist_nm"],
@@ -211,6 +253,7 @@ class OFPBuilderNode(DispatchNode):
             "trip_fuel_kg": fuel["trip_kg"],
             "contingency_fuel_kg": fuel["contingency_kg"],
             "alternate_fuel_kg": fuel["alternate_kg"],
+            "final_reserve_min": fin_res_min,
             "final_reserve_kg": fuel["final_reserve_kg"],
             "extra_fuel_kg": fuel["extra_kg"],
             "takeoff_fuel_kg": fuel["takeoff_fuel_kg"],
@@ -233,11 +276,13 @@ class OFPBuilderNode(DispatchNode):
             "trim_tank_equipped": wb.get("trim_tank_equipped", False),
             "trim_tank_max_transfer_kg": wb.get("trim_tank_max_transfer_kg", 0),
             "stab_trim_units": wb["stab_trim_units"],
+            "stab_trim_label": trim_label,
             "coupled_convergence": wb.get("coupled_convergence"),
             "active_mels": [m["id"] for m in ac["active_mels"]],
+            "mel_procedures": mel_procs,
             "checks": comp["checks"],
             "navlog": navlog_enriched,
-            "ofp_text": ofp_text.replace("DISPATCH RELEASE v3.0", "DISPATCH RELEASE v4.0"),
+            "ofp_text": ofp_text,
         }
 
         # Compile ICAO Doc 4444 Flight Plan (Items 3-19), AFTN / ACARS uplink & ARINC 633-3 XML

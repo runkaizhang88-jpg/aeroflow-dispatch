@@ -7,6 +7,7 @@
     "oew_kg": 128850,
     "mzfw_kg": 181437,
     "mtow_kg": 254011,
+    "mrw_kg": 254692,
     "mlw_kg": 192776,
     "max_fuel_kg": 101500,
     "max_cruise_fl": 430,
@@ -19,7 +20,8 @@
     "oei_tas_kt": 385,
     "rvsm_certified": true,
     "pbn_specs": ["RNAV5", "RNAV1", "RNP4", "RNP1", "RNP_APCH"],
-    "etops_certified_min": 180
+    "etops_certified_min": 180,
+    "cargo_fire_suppression_min": 205
   },
   "performance": {
     "mach_lrc": 0.84,

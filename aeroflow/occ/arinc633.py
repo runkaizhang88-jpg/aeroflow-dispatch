@@ -59,6 +59,7 @@ def export_arinc633_xml(
         {
             "xmlns": ARINC633_NS,
             "schemaVersion": "ARINC-633-3",
+            "schemaProfile": "AEROFLOW-633-3-SUBSET",
             "generatedAtUTC": now_iso,
         },
     )
@@ -81,7 +82,9 @@ def export_arinc633_xml(
     _sub(fi, "AlternateAirport1", ofp_release.get("altn_icao", ""))
     if ofp_release.get("altn2_icao"):
         _sub(fi, "AlternateAirport2", ofp_release["altn2_icao"])
-    _sub(fi, "ScheduledDepartureUTC", ofp_release.get("reference_utc") or now_iso)
+    if ofp_release.get("takeoff_altn_icao"):
+        _sub(fi, "TakeoffAlternateAirport", ofp_release["takeoff_altn_icao"])
+    _sub(fi, "ScheduledDepartureUTC", ofp_release.get("std_utc") or ofp_release.get("reference_utc") or now_iso)
     _sub(fi, "EstimatedElapsedTimeMin", ofp_release.get("eet_min", 0))
     _sub(fi, "RouteDistanceNM", ofp_release.get("route_dist_nm", 0))
     _sub(fi, "CruiseFlightLevel", ofp_release.get("cruise_fl", 350))
@@ -121,9 +124,11 @@ def export_arinc633_xml(
     _sub(wb, "TOWCGPercentMAC", ofp_release.get("tow_mac", 0))
     _sub(wb, "LWCGPercentMAC", ofp_release.get("lw_mac", 0))
 
-    # 6. Waypoints (Navlog)
+    # 6. Waypoints (Navlog — includes ARINC 633 angular seconds attributes alongside decimal degrees)
     wps = _sub(root, "Waypoints")
     for idx, lg in enumerate(ofp_release.get("navlog") or []):
+        lat_v = float(lg.get("lat", 0.0))
+        lon_v = float(lg.get("lon", 0.0))
         wp = _sub(
             wps,
             "Waypoint",
@@ -134,8 +139,8 @@ def export_arinc633_xml(
                 "phase": str(lg.get("phase", "CRZ")),
             },
         )
-        _sub(wp, "Latitude", lg.get("lat", 0.0))
-        _sub(wp, "Longitude", lg.get("lon", 0.0))
+        _sub(wp, "Latitude", lat_v, {"arcSec": str(round(lat_v * 3600.0, 2))})
+        _sub(wp, "Longitude", lon_v, {"arcSec": str(round(lon_v * 3600.0, 2))})
         _sub(wp, "FlightLevel", lg.get("fl", ofp_release.get("cruise_fl", 350)))
         _sub(wp, "LegDistNM", lg.get("leg_nm", 0.0))
         _sub(wp, "CumTimeMin", lg.get("cum_min", 0))
@@ -148,7 +153,32 @@ def export_arinc633_xml(
         _sub(wp, "EstimatedFuelOnBoardKg", lg.get("efob_kg", 0))
         _sub(wp, "MORAFeet", lg.get("mora_ft", 0))
 
-    # 7. DispatchReleaseSignatures (X.509 + RFC 3161)
+    # 7. ETOPS / ETP Critical Fuel & Drift-Down Summary
+    etp = ofp_release.get("etp") or {}
+    etops_el = _sub(root, "ETOPS")
+    _sub(etops_el, "RuleMinutes", etp.get("etops_rule_min", 0))
+    _sub(etops_el, "ETPPair", etp.get("etp_pair", ""))
+    _sub(etops_el, "ETPDistFromDepNM", etp.get("etp_dist_from_dep_nm", 0))
+    _sub(etops_el, "ETPDivertMin", etp.get("etp_divert_min", 0))
+    _sub(etops_el, "CFSRequiredKg", etp.get("cfs_fuel_required_kg", 0))
+    _sub(etops_el, "CFSGoverningScenario", etp.get("cfs_governing_scenario", "OEI"))
+    _sub(etops_el, "OEIDriftDownCeilingFt", etp.get("oei_driftdown_ceiling_ft", 0))
+
+    # 8. PerformanceSummary (Takeoff / Landing / V-speeds / Flex / ACR-PCR)
+    rp = ofp_release.get("rwy_perf") or {}
+    perf_el = _sub(root, "PerformanceSummary")
+    _sub(perf_el, "ModelTier", rp.get("perf_engine_tier", "NON_CERTIFIED_TEM"))
+    _sub(perf_el, "DepartureRunway", rp.get("dep_runway_ident", ofp_release.get("dep_runway", "")))
+    _sub(perf_el, "DestinationRunway", rp.get("dest_runway_ident", ofp_release.get("dest_runway", "")))
+    _sub(perf_el, "SelectedFlap", rp.get("selected_flap", ""))
+    _sub(perf_el, "FlexTempC", rp.get("flex_temp_c") if rp.get("flex_temp_c") is not None else "TOGA")
+    _sub(perf_el, "V1Kt", rp.get("v1_kt", 0))
+    _sub(perf_el, "VRKt", rp.get("vr_kt", 0))
+    _sub(perf_el, "V2Kt", rp.get("v2_kt", 0))
+    _sub(perf_el, "OperationalMTOWKg", rp.get("operational_mtow_kg", 0))
+    _sub(perf_el, "OperationalMLWKg", rp.get("operational_mlw_kg", 0))
+
+    # 9. DispatchReleaseSignatures (X.509 + RFC 3161)
     sigs_el = _sub(root, "DispatchReleaseSignatures")
     for s in rec.get("signoffs") or []:
         se = _sub(sigs_el, "Signature", attrib={"role": str(s.get("role", ""))})

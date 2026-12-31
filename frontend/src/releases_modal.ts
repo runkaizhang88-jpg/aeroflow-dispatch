@@ -23,7 +23,7 @@ import type {
   WorkflowDefinition,
 } from "./types";
 
-const OVERRIDABLE_CHECKS = new Set(["DATA-VAL", "SIG-AIR", "NTM-ILS", "NTM-AMB", "WX-DEST", "WX-ALTN", "WX-ADV"]);
+const OVERRIDABLE_CHECKS = new Set(["SIG-AIR", "NTM-ILS", "NTM-AMB", "WND-LIM"]);
 
 export interface ReleasesModalCallbacks {
   onReplayWorkflow: (wf: WorkflowDefinition) => Promise<void>;
@@ -87,7 +87,7 @@ export async function refreshReleasesModal(): Promise<void> {
 }
 
 function signoffChip(status: string, expired?: boolean): string {
-  if (expired && status !== "JOINT_RELEASED") return `<span class="tag-chip danger">EXPIRED</span>`;
+  if (expired) return `<span class="tag-chip danger">EXPIRED (121.687)</span>`;
   if (status === "JOINT_RELEASED") return `<span class="tag-chip ok">JOINT RELEASED</span>`;
   if (status === "DISPATCHER_SIGNED") return `<span class="tag-chip live">DISP SIGNED</span>`;
   return `<span class="tag-chip muted">DRAFT</span>`;

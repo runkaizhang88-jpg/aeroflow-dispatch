@@ -129,7 +129,8 @@ class DivertDecisionNode(DispatchNode):
             min_rwy_m = float(eff.get("min_runway_m", lim.get("min_runway_m", 2200)))
             oew_kg = float(eff.get("oew_kg", lim.get("oew_kg", 41413)))
             struct_mtow_kg = float(lim.get("mtow_kg", 79015))
-            est_ldg_mass_kg = min(float(lim.get("mlw_kg", 66360)), oew_kg + 15000.0 + actual_fob_kg * 0.65)
+            struct_mlw_kg = float(eff.get("mlw_kg", lim.get("mlw_kg", 66360)))
+            est_zfw_kg = float(watch.get("zfw_kg") or (oew_kg + float(lim.get("mzfw_kg", oew_kg + 18000) - oew_kg) * 0.72))
             go_around_kg = round(cruise_burn_kgh * 0.12)
         else:
             cruise_burn_kgh = 2600.0 if ac_code != "B787-9" else 5450.0
@@ -137,7 +138,8 @@ class DivertDecisionNode(DispatchNode):
             min_rwy_m = 2200.0 if ac_code != "B787-9" else 2800.0
             oew_kg = 41413.0 if ac_code != "B787-9" else 128850.0
             struct_mtow_kg = 79015.0 if ac_code != "B787-9" else 254011.0
-            est_ldg_mass_kg = oew_kg + 18000.0
+            struct_mlw_kg = 66360.0 if ac_code != "B787-9" else 192776.0
+            est_zfw_kg = float(watch.get("zfw_kg") or (oew_kg + (38000.0 if ac_code == "B787-9" else 15000.0)))
             go_around_kg = round(cruise_burn_kgh * 0.12)
 
         div_tas = max(220.0, base_tas_kt * EMERGENCY_TAS_MULT[em_mode])
@@ -186,9 +188,9 @@ class DivertDecisionNode(DispatchNode):
         for _, code in nearby[:3]:
             _add_cand(code)
 
-        # Build quick weather lookup by ICAO from wx_data
+        # Build quick weather lookup by ICAO from wx_data (including dest1!)
         wx_by_icao: Dict[str, Dict[str, Any]] = {}
-        for role_k in ("dep", "dest", "altn", "altn2", "to_altn"):
+        for role_k in ("dep", "dest", "altn", "altn2", "to_altn", "dest1"):
             w = (wx or {}).get(role_k)
             if isinstance(w, dict) and w.get("icao"):
                 wx_by_icao[str(w["icao"]).upper()] = w
@@ -216,17 +218,22 @@ class DivertDecisionNode(DispatchNode):
             div_nm = round(gc_nm * 1.06, 1)
             div_hr = div_nm / div_gs
             div_min = round(div_hr * 60.0)
-            # Approach/descent phase factor 1.08 + go-around fuel + 30-min final reserve
+            # Approach/descent phase factor 1.08 + go-around fuel + final reserve
             div_trip_kg = round(div_hr * div_burn_kgh * 1.08)
             required_fuel_kg = round(div_trip_kg + go_around_kg + final_reserve_kg)
             pred_ldg_efob_kg = round(actual_fob_kg - div_trip_kg)
             fuel_ok = actual_fob_kg >= required_fuel_kg
 
+            # Real predicted landing weight (ZFW + remaining FOB at alternate touchdown) & overweight flag
+            est_ldg_mass_kg = round(est_zfw_kg + max(0.0, float(pred_ldg_efob_kg)))
+            overweight_landing = est_ldg_mass_kg > struct_mlw_kg
+
             # Runway length & ICAO Annex 14 ACR/PCR pavement check
             rwy_m = float(apt.get("longest_rwy_m", 0))
             ntm_apt = notam_by_apt.get(code) or {}
             eff_lda = float(ntm_apt.get("lda_override_m") or rwy_m)
-            rwy_ok = eff_lda >= min_rwy_m
+            eff_min_rwy = min_rwy_m * (1.15 if overweight_landing else 1.0)
+            rwy_ok = eff_lda >= eff_min_rwy
             rwy_closed = bool(ntm_apt.get("runway_closed", False))
             ils_us = bool(ntm_apt.get("ils_unserviceable", ntm_apt.get("ils_us", False)))
 
@@ -246,7 +253,7 @@ class DivertDecisionNode(DispatchNode):
             wx_unverified = not wx_verified
             wx_ok = True
             wx_summary = "未核实实况气象(WX_UNVERIFIED)"
-            wx_penalty = 18  # Verified live/METAR alternates strictly preferred in routine diversions
+            wx_penalty = 24  # Verified live/METAR alternates strictly preferred in routine diversions
             if w:
                 if not w.get("is_valid"):
                     wx_ok = False
@@ -273,11 +280,13 @@ class DivertDecisionNode(DispatchNode):
             if not fuel_ok:
                 disqualifiers.append(f"油量不足(缺 {round(required_fuel_kg - actual_fob_kg)}kg)")
             if not rwy_ok:
-                disqualifiers.append(f"跑道 {round(eff_lda)}m < 需用 {round(min_rwy_m)}m")
+                disqualifiers.append(f"跑道 {round(eff_lda)}m < 需用 {round(eff_min_rwy)}m")
             if not pavement_ok:
                 disqualifiers.append(f"ACR {pcr_eval['aircraft_acr']} > PCR {pcr_eval['runway_pcr']}")
             if w and not wx_ok:
                 disqualifiers.append(f"天气低于备降标准({wx_summary})")
+            if em_mode == "NONE" and overweight_landing:
+                disqualifiers.append(f"预计超重着陆 {est_ldg_mass_kg}kg > MLW {round(struct_mlw_kg)}kg")
 
             feasible = len(disqualifiers) == 0
 
@@ -289,7 +298,8 @@ class DivertDecisionNode(DispatchNode):
                 (task.get("altn") or {}).get("icao"),
                 (task.get("altn2") or {}).get("icao"),
             ) else 0.0
-            score = round(max(0.0, min(100.0, 90.0 - dist_penalty - wx_penalty + margin_bonus + cat2_bonus + planned_bonus)))
+            ow_penalty = 10.0 if overweight_landing else 0.0
+            score = round(max(0.0, min(100.0, 90.0 - dist_penalty - wx_penalty - ow_penalty + margin_bonus + cat2_bonus + planned_bonus)))
             if not feasible:
                 score = min(score, 25)
 
@@ -302,6 +312,8 @@ class DivertDecisionNode(DispatchNode):
                     "divert_trip_kg": div_trip_kg,
                     "required_fuel_kg": required_fuel_kg,
                     "pred_ldg_efob_kg": pred_ldg_efob_kg,
+                    "est_ldg_mass_kg": est_ldg_mass_kg,
+                    "overweight_landing": overweight_landing,
                     "runway_m": round(eff_lda),
                     "pcr_code": survey["pcr"]["code"],
                     "pavement_ok": pavement_ok,

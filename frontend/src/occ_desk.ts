@@ -199,6 +199,7 @@ export async function refreshOccDeskModal(): Promise<void> {
             .join(" · ")}</div>`
         : `<div style="background:rgba(16,185,129,0.10);border:1px solid rgba(16,185,129,0.35);border-radius:6px;padding:8px 12px;margin-bottom:12px;font-size:12px;color:#a7f3d0"><strong>✓ 异常驱动告警队列清零：</strong> 当前数据库活跃归档无待处理 NO-GO / CAUTION 告警（共 ${timelineFlights.length} 班真实归档）。</div>`;
 
+    const timelineById = new Map(timelineFlights.map((tf) => [tf.release_id, tf]));
     const releaseRows =
       releases.length === 0
         ? `<tr><td colspan="7" style="text-align:center;color:var(--ink-3);padding:16px">暂无归档放行单 — 可在下方预设航班席位批量解算或打开任意航班归档。</td></tr>`
@@ -206,10 +207,19 @@ export async function refreshOccDeskModal(): Promise<void> {
             .map((r) => {
               const lc = String((r as unknown as Record<string, unknown>).lifecycle_state || r.status || "PLANNED");
               const reg = String((r as unknown as Record<string, unknown>).aircraft_reg || "-");
+              const tf = timelineById.get(r.release_id);
+              const depRwy = tf?.dep_runway ? `/${tf.dep_runway}` : "";
+              const destRwy = tf?.dest_runway ? `/${tf.dest_runway}` : "";
+              const stdStr =
+                tf && Number.isFinite(tf.std_utc_hr)
+                  ? ` · STD ${String(Math.floor(tf.std_utc_hr)).padStart(2, "0")}:${String(
+                      Math.round((tf.std_utc_hr % 1) * 60) % 60
+                    ).padStart(2, "0")}Z`
+                  : "";
               return `
                 <tr>
                   <td><strong>${esc(r.flight_no)}</strong> <span class="mono-chip">v${r.version}</span></td>
-                  <td>${esc(r.dep_icao)} → ${esc(r.dest_icao)}</td>
+                  <td>${esc(r.dep_icao)}${esc(depRwy)} → ${esc(r.dest_icao)}${esc(destRwy)}<span style="color:var(--ink-3);font-size:10.5px">${esc(stdStr)}</span></td>
                   <td>${esc(reg)}</td>
                   <td><span class="verdict-chip ${esc(r.decision)}">${esc(r.decision)}</span></td>
                   <td><span class="mono-chip">${esc(lc)}</span></td>

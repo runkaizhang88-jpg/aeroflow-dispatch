@@ -28,7 +28,9 @@ class ScenarioDiffNode(DispatchNode):
     PARAMS = [
         {"name": "label_a", "label": "方案 A 标签", "type": "string", "default": "Plan A (Optimal)"},
         {"name": "label_b", "label": "方案 B 标签", "type": "string", "default": "Plan B (Degraded)"},
-        {"name": "fuel_price_per_kg", "label": "航油单价", "type": "number", "default": 6.5, "min": 2.0, "max": 20.0, "step": 0.5, "unit": "CNY/kg"},
+        {"name": "fuel_price_usd_per_kg", "label": "航油单价 (USD)", "type": "number", "default": 0.95, "min": 0.3, "max": 4.0, "step": 0.05, "unit": "USD/kg"},
+        {"name": "time_cost_usd_per_min", "label": "时间成本 (USD/min)", "type": "number", "default": 32.0, "min": 0.0, "max": 200.0, "step": 2.0, "unit": "USD/min"},
+        {"name": "fuel_price_per_kg", "label": "航油单价 (CNY 参考)", "type": "number", "default": 6.5, "min": 2.0, "max": 20.0, "step": 0.5, "unit": "CNY/kg"},
     ]
 
     def execute(
@@ -41,13 +43,23 @@ class ScenarioDiffNode(DispatchNode):
         b = inputs["plan_b"]
         label_a = str(params.get("label_a") or "Plan A")
         label_b = str(params.get("label_b") or "Plan B")
-        price = float(params.get("fuel_price_per_kg") or 6.5)
+        price_cny = float(params.get("fuel_price_per_kg") or 6.5)
+        price_usd = float(params.get("fuel_price_usd_per_kg") or 0.95)
+        time_usd_min = float(params.get("time_cost_usd_per_min") or 32.0)
 
-        d_trip = b["trip_fuel_kg"] - a["trip_fuel_kg"]
-        d_block = b["block_fuel_kg"] - a["block_fuel_kg"]
-        d_eet = b["eet_min"] - a["eet_min"]
-        d_underload = b["underload_kg"] - a["underload_kg"]
-        d_cost = round(d_trip * price)
+        d_trip = int(b["trip_fuel_kg"] - a["trip_fuel_kg"])
+        d_block = int(b["block_fuel_kg"] - a["block_fuel_kg"])
+        d_eet = int(b["eet_min"] - a["eet_min"])
+        d_underload = int(b["underload_kg"] - a["underload_kg"])
+        d_cost_cny = round(d_trip * price_cny)
+
+        fee_a = float((a.get("overflight_fees") or {}).get("total_fee_usd", 0.0))
+        fee_b = float((b.get("overflight_fees") or {}).get("total_fee_usd", 0.0))
+        d_overflight_usd = round(fee_b - fee_a, 1)
+        d_fuel_usd = round(d_trip * price_usd, 1)
+        d_time_usd = round(d_eet * time_usd_min, 1)
+        d_total_doc_usd = round(d_fuel_usd + d_time_usd + d_overflight_usd, 1)
+        d_co2_kg = round(d_trip * 3.16)
 
         a_ok = a["decision"] != "NO-GO"
         b_ok = b["decision"] != "NO-GO"
@@ -57,24 +69,30 @@ class ScenarioDiffNode(DispatchNode):
             rec = f"Recommend {label_b}: {label_a} rejected by release gate (NO-GO)."
         elif not a_ok and not b_ok:
             rec = "Both scenarios rejected (NO-GO). Revise altitude, payload, or alternates."
-        elif d_trip > 0:
-            rec = f"Recommend {label_a}: saves {abs(d_trip)} kg trip fuel (~{abs(d_cost)} CNY)."
-        elif d_trip < 0:
-            rec = f"Recommend {label_b}: saves {abs(d_trip)} kg trip fuel (~{abs(d_cost)} CNY)."
+        elif d_total_doc_usd > 0:
+            rec = f"Recommend {label_a}: saves ${abs(d_total_doc_usd):.0f} DOC ({d_trip:+d} kg fuel, {d_eet:+d} min, {d_co2_kg:+d} kg CO2)."
+        elif d_total_doc_usd < 0:
+            rec = f"Recommend {label_b}: saves ${abs(d_total_doc_usd):.0f} DOC ({-d_trip:+d} kg fuel, {-d_eet:+d} min)."
         else:
-            rec = "Equivalent fuel burn and compliance."
+            rec = "Equivalent direct operating cost and compliance."
 
         report = {
             "label_a": label_a,
             "label_b": label_b,
             "plan_a": a,
             "plan_b": b,
+            "currency": "USD",
             "deltas": {
                 "trip_fuel_kg": d_trip,
                 "block_fuel_kg": d_block,
                 "eet_min": d_eet,
                 "underload_kg": d_underload,
-                "trip_cost": d_cost,
+                "trip_cost": d_cost_cny,
+                "fuel_cost_delta_usd": d_fuel_usd,
+                "time_cost_delta_usd": d_time_usd,
+                "overflight_fee_delta_usd": d_overflight_usd,
+                "total_doc_delta_usd": d_total_doc_usd,
+                "co2_delta_kg": d_co2_kg,
             },
             "recommendation": rec,
         }
@@ -83,10 +101,10 @@ class ScenarioDiffNode(DispatchNode):
             "diff_report": report,
             "_kpi": [
                 {"k": "ΔTRIP", "v": f"{d_trip:+d} kg"},
-                {"k": "ΔBLOCK", "v": f"{d_block:+d} kg"},
                 {"k": "ΔEET", "v": f"{d_eet:+d} min"},
-                {"k": "ΔCOST", "v": f"{d_cost:+d} CNY"},
+                {"k": "ΔDOC", "v": f"{d_total_doc_usd:+.0f} USD"},
+                {"k": "ΔCO2", "v": f"{d_co2_kg:+d} kg"},
             ],
             "_ui": report,
-            "_summary": f"ΔTRIP {d_trip:+d}kg · ΔBLOCK {d_block:+d}kg · ΔEET {d_eet:+d}m",
+            "_summary": f"ΔTRIP {d_trip:+d}kg · ΔEET {d_eet:+d}m · ΔDOC {d_total_doc_usd:+.0f} USD",
         }

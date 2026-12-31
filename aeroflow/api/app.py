@@ -1,4 +1,4 @@
-"""Hardened FastAPI application factory for AeroFlow Dispatch Engine v8.0."""
+"""Hardened FastAPI application factory for AeroFlow Dispatch Engine v9.0."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import queue
 import threading
 import time
 from pathlib import Path
-from typing import Any, Deque, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional, Set
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -21,7 +21,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from aeroflow import __version__
-from aeroflow.adapters.base import iso_utc, sha256_short, utc_now
+from aeroflow.adapters.base import iso_utc, parse_iso_utc, sha256_short, utc_now
+from aeroflow.adapters.distributed_cache import DISTRIBUTED_COORDINATOR
 from aeroflow.adapters.ourairports import sync_ourairports_dataset, sync_ourairports_navaids
 from aeroflow.adapters.resilience import get_resilience_telemetry
 from aeroflow.api.security import (
@@ -36,6 +37,7 @@ from aeroflow.data_store import (
     get_registry_versions,
     load_airports_with_meta,
     load_navdata_with_meta,
+    verify_runtime_data_chain,
 )
 from aeroflow.engine.layout import compute_layered_layout
 from aeroflow.engine.registry import NodeRegistry
@@ -45,7 +47,12 @@ from aeroflow.observability import METRICS
 from aeroflow.physics.arinc424 import parse_arinc424_full_132
 from aeroflow.physics.icao_fpl import generate_icao_fpl
 from aeroflow.rules.opsspecs import OpsSpecsEngine
-from aeroflow.security.pki import get_hsm_provider_status, issue_session_token, verify_password
+from aeroflow.security.pki import (
+    DUMMY_PBKDF2_HASH,
+    get_hsm_provider_status,
+    issue_session_token,
+    verify_password,
+)
 from aeroflow.storage.db import DispatchStore, SignoffError, set_default_store
 from aeroflow.workers.queue import get_default_worker_queue
 
@@ -163,6 +170,7 @@ class DCSLMCPayload(BaseModel):
 
 
 class MEWorkOrderPayload(BaseModel):
+    wo_id: Optional[str] = None
     aircraft_reg: str
     mel_code: str
     item_type: str = "MEL"
@@ -216,9 +224,17 @@ class CMSCrewRosterPayload(BaseModel):
     duty_7d_hr: float = 28.0
     duty_14d_hr: float = 54.0
     duty_28d_hr: float = 95.0
+    flight_7d_hr: float = 18.0
     flight_28d_hr: float = 55.0
     flight_year_hr: float = 520.0
     weekly_rest_max_hr: float = 48.0
+    takeoffs_landings_90d: int = 12
+    pic_high_alt_qualified: bool = False
+    high_plateau_qualified: bool = False
+    pic_rnp_ar_qualified: bool = False
+    fo_qualified: bool = True
+    medical_valid: bool = True
+    icao_english_level: int = 4
 
 
 class BlastRadiusPayload(BaseModel):
@@ -291,21 +307,35 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
     for w in warnings:
         logger.warning("SECURITY POSTURE: %s", w)
 
+    # P0-26 Fail-Closed Startup Verification: reject tampered/missing DO-200B reference chain in production
+    verify_runtime_data_chain(fail_closed=cfg.is_production)
+
     store = DispatchStore(cfg.db_path, pki_dir=cfg.pki_dir, database_url=cfg.database_url)
+    if cfg.is_production and store.backend.dialect == "postgresql":
+        store.verify_pg_rls_role()
     set_default_store(store)
 
     registry = NodeRegistry(PROJECT_ROOT, frozen=cfg.is_production)
     registry.discover()
     engine = DAGExecutionEngine(registry, allow_live_fetch=cfg.allow_live_fetch)
     login_limiter = _BoundedLoginRateLimiter(max_attempts=5, window_sec=60.0)
+    ip_login_limiter = _BoundedLoginRateLimiter(max_attempts=25, window_sec=60.0)
+    readyz_cache_lock = threading.Lock()
+    readyz_cache: Dict[str, Any] = {"ts": 0.0, "val": None}
 
     # Share ONE principal resolver (and one OIDCVerifier JWKS cache) across all routes
     resolve_principal = build_principal_resolver(cfg, store)
     any_auth = Depends(resolve_principal)
-    ops_auth = build_role_dependency(cfg, ("ADMIN", "CHIEF_DISPATCHER", "DISPATCHER", "CAPTAIN"), store, resolver=resolve_principal)
-    admin_ops_auth = build_role_dependency(cfg, ("ADMIN", "CHIEF_DISPATCHER", "DISPATCHER"), store, resolver=resolve_principal)
-    chief_auth = build_role_dependency(cfg, ("ADMIN", "CHIEF_DISPATCHER"), store, resolver=resolve_principal)
-    captain_ack_auth = build_role_dependency(cfg, ("ADMIN", "CAPTAIN"), store, resolver=resolve_principal)
+    ops_auth = build_role_dependency(cfg, ("PLATFORM_ADMIN", "ADMIN", "CHIEF_DISPATCHER", "DISPATCHER", "CAPTAIN"), store, resolver=resolve_principal)
+    admin_ops_auth = build_role_dependency(cfg, ("PLATFORM_ADMIN", "ADMIN", "CHIEF_DISPATCHER", "DISPATCHER"), store, resolver=resolve_principal)
+    chief_auth = build_role_dependency(cfg, ("PLATFORM_ADMIN", "ADMIN", "CHIEF_DISPATCHER"), store, resolver=resolve_principal)
+    platform_admin_auth = build_role_dependency(cfg, ("PLATFORM_ADMIN", "ADMIN"), store, resolver=resolve_principal)
+    captain_ack_auth = build_role_dependency(
+        cfg,
+        ("CAPTAIN",) if cfg.is_production else ("ADMIN", "CAPTAIN"),
+        store,
+        resolver=resolve_principal,
+    )
 
     application = FastAPI(
         title="AeroFlow Dispatch Engine",
@@ -336,10 +366,17 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
 
     @application.get("/readyz")
     def readyz() -> Dict[str, Any]:
-        """Kubernetes readiness probe verifying DB connectivity and DO-200B reference integrity."""
+        """Kubernetes readiness probe verifying DB connectivity and cached DO-200B reference integrity."""
         db_ok = store.is_ready()
-        do200b = get_data_chain_manifest()
-        integrity_ok = bool(do200b.get("all_valid", True))
+        now_m = time.monotonic()
+        with readyz_cache_lock:
+            if readyz_cache["val"] is not None and (now_m - float(readyz_cache["ts"])) < 5.0:
+                do200b = readyz_cache["val"]
+            else:
+                do200b = get_data_chain_manifest()
+                readyz_cache["ts"] = now_m
+                readyz_cache["val"] = do200b
+        integrity_ok = bool(do200b.get("all_valid", False))
         if not db_ok or not integrity_ok:
             raise HTTPException(
                 status_code=503,
@@ -359,27 +396,31 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
 
     @application.get("/api/health")
     def health() -> Dict[str, Any]:
-        backend_meta = store.backend_info()
-        # Redact internal infrastructure endpoints/credentials from public health payload
-        safe_backend = {
-            "dialect": backend_meta.get("dialect"),
-            "schema_migrations": store.schema_versions(),
-        }
-        return {
+        payload: Dict[str, Any] = {
             "status": "ok",
             "version": __version__,
-            "env": cfg.env,
             "auth_required": cfg.auth_required,
             "rbac_enabled": len(cfg.effective_users) > 0,
             "oidc_enabled": bool(cfg.oidc_issuer or cfg.oidc_jwks_json),
             "allow_live_fetch": cfg.allow_live_fetch,
-            "hot_reload_permitted": cfg.hot_reload_permitted,
             "node_count": len(registry.schemas()["nodes"]),
             "storage_engine": cfg.storage_engine_label,
-            "backend": safe_backend,
-            "schema_migrations": store.schema_versions(),
-            "kernel_sha256": registry.get_code_manifest()["kernel_sha256"],
         }
+        if not cfg.is_production:
+            backend_meta = store.backend_info()
+            payload.update(
+                {
+                    "env": cfg.env,
+                    "hot_reload_permitted": cfg.hot_reload_permitted,
+                    "backend": {
+                        "dialect": backend_meta.get("dialect"),
+                        "schema_migrations": store.schema_versions(),
+                    },
+                    "schema_migrations": store.schema_versions(),
+                    "kernel_sha256": registry.get_code_manifest()["kernel_sha256"],
+                }
+            )
+        return payload
 
     @application.get("/metrics")
     def metrics(principal: Principal = any_auth) -> PlainTextResponse:
@@ -391,8 +432,10 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
     @application.post("/api/auth/login")
     def auth_login(req: LoginPayload, request: Request) -> Dict[str, Any]:
         client_ip = request.client.host if request.client else "local"
-        rate_key = f"{client_ip}:{req.user_id.strip().lower()}"
-        if login_limiter.is_blocked(rate_key):
+        uid_norm = req.user_id.strip().lower()
+        rate_key = f"{client_ip}:{uid_norm}"
+        ip_key = f"ip:{client_ip}"
+        if login_limiter.is_blocked(rate_key) or ip_login_limiter.is_blocked(ip_key):
             raise HTTPException(
                 status_code=429,
                 detail="Too many failed login attempts. Try again in 60 seconds.",
@@ -400,7 +443,12 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
 
         user = next((u for u in cfg.effective_users if u.user_id == req.user_id), None)
         if user is None:
+            # Constant-time PBKDF2 work prevents timing-based username enumeration (P0-24)
+            verify_password(req.password or "invalid-password-sentinel", DUMMY_PBKDF2_HASH)
             login_limiter.record_failure(rate_key)
+            ip_login_limiter.record_failure(ip_key)
+            if DISTRIBUTED_COORDINATOR.backend_name.startswith("redis"):
+                DISTRIBUTED_COORDINATOR.check_rate_limit(f"login:{rate_key}", max_requests=5, window_sec=60)
             raise HTTPException(status_code=401, detail="Invalid user_id or credentials.")
 
         verified = False
@@ -408,9 +456,18 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
             verified = verify_password(req.password, user.password_hash)
         elif req.api_key and user.api_key:
             verified = hmac.compare_digest(req.api_key, user.api_key)
+        else:
+            verify_password(req.password or "invalid-password-sentinel", DUMMY_PBKDF2_HASH)
 
         if not verified:
             login_limiter.record_failure(rate_key)
+            ip_login_limiter.record_failure(ip_key)
+            if DISTRIBUTED_COORDINATOR.backend_name.startswith("redis"):
+                if not DISTRIBUTED_COORDINATOR.check_rate_limit(f"login:{rate_key}", max_requests=5, window_sec=60):
+                    raise HTTPException(
+                        status_code=429,
+                        detail="Too many failed login attempts. Try again in 60 seconds.",
+                    )
             raise HTTPException(status_code=401, detail="Invalid user_id or credentials.")
 
         login_limiter.clear(rate_key)
@@ -464,7 +521,7 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
         return registry.schemas()
 
     @application.post("/api/nodes/reload")
-    def reload_nodes(principal: Principal = admin_ops_auth) -> Dict[str, Any]:
+    def reload_nodes(principal: Principal = platform_admin_auth) -> Dict[str, Any]:
         if not cfg.hot_reload_permitted:
             raise HTTPException(
                 status_code=403,
@@ -501,7 +558,7 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
     @application.post("/api/data/import/arinc424")
     def import_arinc424(
         req: Arinc424ImportPayload,
-        principal: Principal = admin_ops_auth,
+        principal: Principal = platform_admin_auth,
     ) -> Dict[str, Any]:
         parsed = parse_arinc424_full_132(req.raw_text, airac_cycle=req.airac_cycle)
         rec_cnt = int(parsed["_meta"].get("parsed_records", 0))
@@ -538,7 +595,7 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
     @application.post("/api/data/airac/stage")
     def stage_airac_cycle(
         req: AIRACStagePayload,
-        principal: Principal = admin_ops_auth,
+        principal: Principal = platform_admin_auth,
     ) -> Dict[str, Any]:
         """Stage a full ARINC 424-20 AIRAC cycle into persistent dual-cycle DB storage (staged, not yet active)."""
         parsed = parse_arinc424_full_132(req.raw_text, airac_cycle=req.cycle_id)
@@ -558,7 +615,7 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
     @application.post("/api/data/airac/activate")
     def activate_airac_cycle(
         req: AIRACActivatePayload,
-        principal: Principal = chief_auth,
+        principal: Principal = platform_admin_auth,
     ) -> Dict[str, Any]:
         """Atomically promote a staged AIRAC cycle to ACTIVE navdata snapshot and invalidate stale caches."""
         try:
@@ -580,7 +637,7 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
     @application.post("/api/data/sync/airports")
     def sync_airports(
         req: AirportSyncPayload = AirportSyncPayload(),
-        principal: Principal = admin_ops_auth,
+        principal: Principal = platform_admin_auth,
     ) -> Dict[str, Any]:
         if not cfg.allow_live_fetch:
             raise HTTPException(status_code=503, detail="Live external sync is disabled (AEROFLOW_ALLOW_LIVE_FETCH=false).")
@@ -604,7 +661,7 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
     @application.post("/api/data/sync/navaids")
     def sync_navaids(
         req: NavaidSyncPayload = NavaidSyncPayload(),
-        principal: Principal = admin_ops_auth,
+        principal: Principal = platform_admin_auth,
     ) -> Dict[str, Any]:
         if not cfg.allow_live_fetch:
             raise HTTPException(status_code=503, detail="Live external sync is disabled (AEROFLOW_ALLOW_LIVE_FETCH=false).")
@@ -782,18 +839,31 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
     @application.post("/api/releases")
     def create_release(req: SaveReleasePayload, principal: Principal = admin_ops_auth) -> Dict[str, Any]:
         """
-        Server-Authoritative OFP Release Archival (v5.0 Fail-Closed):
+        Server-Authoritative OFP Release Archival (v9.0 Fail-Closed):
         - Restricted to DISPATCHER / CHIEF_DISPATCHER / ADMIN (CAPTAIN cannot mint releases).
-        - Verifies all mandatory CCAR-121 statutory DAG nodes are present in the workflow.
+        - Validates valid_minutes in [15, 360] (CCAR-121.687).
+        - Verifies all mandatory CCAR-121 statutory DAG nodes exist AND have directed dependency
+          paths reaching the target OFPBuilder (blocks disconnected node bypass attacks).
+        - In production mode, locks reference_utc to server clock (rejects skew > 300s).
         - Re-executes the submitted workflow server-side so client-side JSON cannot forge `decision='GO'`
-          or spoof `audit_hash`. Any mismatch against client-supplied fields is rejected with HTTP 400.
+          or spoof `audit_hash`.
         """
+        if req.valid_minutes < 15 or req.valid_minutes > 360:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid release validity window ({req.valid_minutes} min): must be between 15 and 360 minutes.",
+            )
+
         wf_nodes = req.workflow.get("nodes", [])
         wf_edges = req.workflow.get("edges", [])
         if len(wf_nodes) > cfg.max_nodes_per_request or len(wf_edges) > cfg.max_edges_per_request:
             raise HTTPException(status_code=413, detail="Workflow exceeds server release execution limits.")
 
-        present_types = {str(n.get("type", "")) for n in wf_nodes if isinstance(n, dict)}
+        node_type_by_id: Dict[str, str] = {}
+        for n in wf_nodes:
+            if isinstance(n, dict) and n.get("id") is not None:
+                node_type_by_id[str(n["id"])] = str(n.get("type", ""))
+        present_types = set(node_type_by_id.values())
         missing_statutory = sorted(MANDATORY_RELEASE_NODE_TYPES - present_types)
         if missing_statutory:
             raise HTTPException(
@@ -801,11 +871,64 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
                 detail=f"Statutory Release Gate Violation: workflow missing mandatory CCAR-121 nodes {missing_statutory}.",
             )
 
-        eff_ref_utc = req.reference_utc or (
+        # Directed graph reachability check: verify an OFPBuilder receives directed dataflow
+        # from EVERY mandatory statutory node type (prevents disconnected decoy-node bypass).
+        rev_adj: Dict[str, List[str]] = {}
+        for e in wf_edges:
+            if isinstance(e, dict) and e.get("source") is not None and e.get("target") is not None:
+                rev_adj.setdefault(str(e["target"]), []).append(str(e["source"]))
+
+        ofp_node_ids = [nid for nid, nt in node_type_by_id.items() if nt == "OFPBuilder"]
+        authoritative_ofp_nid: Optional[str] = None
+        for ofp_nid in ofp_node_ids:
+            visited: Set[str] = {ofp_nid}
+            q = deque([ofp_nid])
+            while q:
+                cur = q.popleft()
+                for up in rev_adj.get(cur, []):
+                    if up not in visited and up in node_type_by_id:
+                        visited.add(up)
+                        q.append(up)
+            reachable_types = {node_type_by_id[nid] for nid in visited}
+            if MANDATORY_RELEASE_NODE_TYPES.issubset(reachable_types):
+                authoritative_ofp_nid = ofp_nid
+                break
+
+        if authoritative_ofp_nid is None:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Statutory Release Gate Violation: disconnected mandatory CCAR-121 node detected — "
+                    "no OFPBuilder has directed dependency paths from all mandatory nodes."
+                ),
+            )
+
+        raw_ref_utc = req.reference_utc or (
             str(req.ofp_release.get("reference_utc"))
             if isinstance(req.ofp_release, dict) and req.ofp_release.get("reference_utc")
             else None
         )
+        server_now = utc_now()
+        if cfg.is_production and cfg.allow_live_fetch:
+            if raw_ref_utc:
+                parsed_client_ref = parse_iso_utc(raw_ref_utc)
+                if parsed_client_ref is None:
+                    raise HTTPException(status_code=400, detail=f"Invalid reference_utc timestamp: {raw_ref_utc}")
+                skew_sec = abs((server_now - parsed_client_ref).total_seconds())
+                if skew_sec > 300.0:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"Clock Integrity Violation: client reference_utc skew ({round(skew_sec)}s) "
+                            "exceeds 300s production limit."
+                        ),
+                    )
+                eff_ref_utc = iso_utc(parsed_client_ref)
+            else:
+                eff_ref_utc = iso_utc(server_now)
+        else:
+            eff_ref_utc = raw_ref_utc
+
         try:
             exec_res = engine.execute(
                 req.workflow,
@@ -817,16 +940,15 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
         except (GraphValidationError, KeyError, ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=f"Server-side release verification failed: {exc}") from exc
 
-        # Extract authoritative OFPBuilder output from server execution
+        # Extract authoritative OFPBuilder output from the verified connected OFPBuilder node
         server_ofp: Optional[Dict[str, Any]] = None
-        for nid, nres in (exec_res.get("results") or {}).items():
-            if nres.get("node_type") == "OFPBuilder":
-                raw_port = (nres.get("outputs") or {}).get("ofp_release")
-                if isinstance(raw_port, dict) and "value" in raw_port:
-                    raw_port = raw_port["value"]
-                if isinstance(raw_port, dict):
-                    server_ofp = raw_port
-                break
+        target_nres = (exec_res.get("results") or {}).get(authoritative_ofp_nid)
+        if isinstance(target_nres, dict) and target_nres.get("node_type") == "OFPBuilder":
+            raw_port = (target_nres.get("outputs") or {}).get("ofp_release")
+            if isinstance(raw_port, dict) and "value" in raw_port:
+                raw_port = raw_port["value"]
+            if isinstance(raw_port, dict):
+                server_ofp = raw_port
         if not isinstance(server_ofp, dict):
             raise HTTPException(status_code=400, detail="Server execution did not produce a valid OFPBuilder output.")
 
@@ -862,7 +984,7 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
             dest_icao=dest_icao,
             audit_hash=server_audit_hash,
             decision=server_decision,
-            reference_utc=req.reference_utc or exec_res.get("reference_utc"),
+            reference_utc=eff_ref_utc or exec_res.get("reference_utc"),
             created_by=principal.user_id,
             actor_role=principal.role,
             workflow=req.workflow,
@@ -1083,6 +1205,7 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
     @application.post("/api/occ/me/work-orders")
     def occ_me_work_order(req: MEWorkOrderPayload, principal: Principal = admin_ops_auth) -> Dict[str, Any]:
         res = store.upsert_me_work_order(
+            wo_id=req.wo_id,
             aircraft_reg=req.aircraft_reg,
             mel_code=req.mel_code,
             item_type=req.item_type,
@@ -1093,6 +1216,7 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
             airline_id=principal.airline_id,
             actor_id=principal.user_id,
         )
+        engine.clear_cache(airline_id=principal.airline_id)
         return {"ok": True, "work_order": res}
 
     @application.get("/api/occ/me/work-orders")
@@ -1108,7 +1232,7 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
             roster=req.model_dump(),
             actor_id=principal.user_id,
         )
-        engine.clear_cache()
+        engine.clear_cache(airline_id=principal.airline_id)
         return {"ok": True, "roster": rec}
 
     @application.get("/api/occ/cms/roster/{flight_no}")
@@ -1359,7 +1483,7 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
                 reason=req.reason,
                 airline_id=principal.airline_id,
             )
-            engine.clear_cache()
+            engine.clear_cache(airline_id=principal.airline_id)
             return {"ok": True, "event": evt}
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1400,7 +1524,8 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
 
     @application.post("/api/cache/clear")
     def clear_cache(principal: Principal = admin_ops_auth) -> Dict[str, Any]:
-        engine.clear_cache()
+        target_tenant = None if principal.role in ("ADMIN", "PLATFORM_ADMIN") else principal.airline_id
+        engine.clear_cache(airline_id=target_tenant)
         return {"ok": True}
 
     application.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
@@ -1416,4 +1541,14 @@ def create_app(settings: Optional[AppSettings] = None) -> FastAPI:
     return application
 
 
-app = create_app()
+_LAZY_APP: Optional[FastAPI] = None
+
+
+def __getattr__(name: str) -> Any:
+    """Lazy ASGI fallback for `uvicorn aeroflow.api.app:app` without leaking PG pools on normal import."""
+    global _LAZY_APP
+    if name == "app":
+        if _LAZY_APP is None:
+            _LAZY_APP = create_app()
+        return _LAZY_APP
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

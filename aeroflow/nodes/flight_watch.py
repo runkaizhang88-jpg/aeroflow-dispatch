@@ -159,9 +159,12 @@ class FlightWatchNode(DispatchNode):
         if len(navlog) >= 2:
             prev_pt = navlog[0]
             located = False
+            cum_burn_acc = 0.0
+            has_leg_burns = any(pt.get("leg_burn_kg") is not None for pt in navlog[1:])
             for nxt_pt in navlog[1:]:
                 t0 = float(prev_pt.get("cum_min", 0.0))
                 t1 = float(nxt_pt.get("cum_min", eet_min))
+                seg_burn = float(nxt_pt.get("leg_burn_kg") or 0.0)
                 if airborne_min <= t1 or nxt_pt is navlog[-1]:
                     span = max(0.001, t1 - t0)
                     alpha = max(0.0, min(1.0, (airborne_min - t0) / span))
@@ -185,8 +188,11 @@ class FlightWatchNode(DispatchNode):
                     c1 = float(nxt_pt.get("cum_nm", route_dist_nm))
                     dist_flown_nm = round(c0 + (c1 - c0) * alpha, 1)
                     dist_to_dest_nm = round(max(0.0, route_dist_nm - dist_flown_nm), 1)
+                    if has_leg_burns:
+                        planned_burned_airborne_kg = cum_burn_acc + seg_burn * alpha
                     located = True
                     break
+                cum_burn_acc += seg_burn
                 prev_pt = nxt_pt
             if not located:
                 last_pt = navlog[-1]
@@ -211,8 +217,12 @@ class FlightWatchNode(DispatchNode):
                     dist_flown_nm = round(float(matched_pt.get("cum_nm", dist_flown_nm)), 1)
                     dist_to_dest_nm = round(max(0.0, route_dist_nm - dist_flown_nm), 1)
                     progress_frac = max(0.0, min(1.0, dist_flown_nm / route_dist_nm))
-                    planned_burned_airborne_kg = trip_kg * progress_frac
-                    planned_fob_kg = round(max(0.0, block_fuel_kg - taxi_kg - planned_burned_airborne_kg))
+                    if matched_pt.get("efob_kg") is not None:
+                        planned_fob_kg = round(float(matched_pt["efob_kg"]))
+                        planned_burned_airborne_kg = max(0.0, takeoff_fuel_kg - planned_fob_kg)
+                    else:
+                        planned_burned_airborne_kg = trip_kg * progress_frac
+                        planned_fob_kg = round(max(0.0, block_fuel_kg - taxi_kg - planned_burned_airborne_kg))
             if live_ff_override.get("actual_fl") is not None:
                 cur_fl = int(live_ff_override["actual_fl"])
             if live_ff_override.get("actual_efob_kg") is not None:
@@ -288,14 +298,17 @@ class FlightWatchNode(DispatchNode):
             )
             alerts.append({"code": "DEST-WX-MIN", "severity": "CRITICAL", "text": dest_status_note})
 
-        # Dynamic Redispatch DP reclearance check (CCAR-121.631)
+        # Dynamic Redispatch DP reclearance check (CCAR-121.631 / B044)
         redispatch_dp = fuel.get("redispatch_dp") or {}
         redispatch_action = "N/A"
         if fuel.get("redispatch_enabled") and redispatch_dp.get("optimal_dp_fix"):
             dp_dist = float(redispatch_dp.get("dp_dist_from_dep_nm", route_dist_nm * 0.72))
+            # Verify actual FOB meets CCAR-121.631 DP->DEST2 + Cont(DP->DEST2) + ALTN2 + FINRES
+            dp_rem_trip = max(0.0, projected_rem_burn_kg)
+            dp_req_fob = float(redispatch_dp.get("min_fob_at_dp_kg") or (dp_rem_trip * 1.10 + altn_fuel_kg + final_reserve_kg))
             if dist_flown_nm < dp_dist - 50.0:
                 redispatch_action = f"PRE_DP ({redispatch_dp['optimal_dp_fix']} @ {round(dp_dist)}NM)"
-            elif fuel_state == "NOMINAL" and not dest_weather_bad:
+            elif fuel_state == "NOMINAL" and not dest_weather_bad and actual_fob_kg >= dp_req_fob:
                 redispatch_action = "RECLEARED_DEST2"
             else:
                 redispatch_action = "RECLEAR_DEST1"
@@ -303,7 +316,10 @@ class FlightWatchNode(DispatchNode):
                     {
                         "code": "REDISP-DEST1",
                         "severity": "WARN",
-                        "text": f"已过二次放行决策点 {redispatch_dp['optimal_dp_fix']} 且余油/天气不满足重放行，建议改航初始目的地 DEST1。",
+                        "text": (
+                            f"决策点 {redispatch_dp['optimal_dp_fix']} 实际油量 {actual_fob_kg}kg < 重放行需油 {round(dp_req_fob)}kg "
+                            "或目的地天气不满足，须改航初始目的地 DEST1。"
+                        ),
                     }
                 )
 
@@ -335,6 +351,7 @@ class FlightWatchNode(DispatchNode):
             "dist_to_dest_nm": dist_to_dest_nm,
             "planned_fob_kg": planned_fob_kg,
             "actual_fob_kg": actual_fob_kg,
+            "zfw_kg": fuel.get("zfw_kg"),
             "fuel_delta_kg": round(actual_fob_kg - planned_fob_kg),
             "projected_rem_burn_kg": projected_rem_burn_kg,
             "est_landing_fuel_kg": est_landing_fuel_kg,

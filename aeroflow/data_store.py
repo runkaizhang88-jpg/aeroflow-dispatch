@@ -205,21 +205,12 @@ def get_runtime_do200b_manifest():
             )
             for ds_id, rec in (ref_doc.get("entries") or {}).items():
                 manifest.entries[str(ds_id)] = dict(rec)
-            manifest.reference_manifest_loaded = True  # type: ignore[attr-defined]
+            manifest.reference_manifest_loaded = bool(manifest.entries)  # type: ignore[attr-defined]
         else:
-            manifest = DataChainManifest(source_authority="AEROFLOW_RUNTIME_DQR_FALLBACK")
+            # P0-26 Fail-Closed: NEVER self-attest by hashing untrusted disk files when the
+            # external reference manifest is deleted or missing!
+            manifest = DataChainManifest(source_authority="MISSING_REFERENCE_MANIFEST")
             manifest.reference_manifest_loaded = False  # type: ignore[attr-defined]
-            for ds_id, rel in (
-                ("airports", DATA_DIR / "airports" / "airports.json"),
-                ("navdata", DATA_DIR / "navdata" / "airways.json"),
-                ("mel", DATA_DIR / "mel" / "mel_items.json"),
-            ):
-                if rel.exists():
-                    manifest.register_file(ds_id, rel, version=f"{ds_id.upper()}-{_file_digest(rel)[:8]}")
-            for code in list_aircraft_codes():
-                p = DATA_DIR / "aircraft" / f"{code}.json"
-                if p.exists():
-                    manifest.register_file(f"aircraft:{code}", p, version=f"{code}-{_file_digest(p)[:8]}")
         _RUNTIME_DO200B_MANIFEST = manifest
     return _RUNTIME_DO200B_MANIFEST
 
@@ -229,6 +220,22 @@ def verify_runtime_data_chain(*, fail_closed: bool = True) -> Dict[str, Any]:
     from aeroflow.integrity.do200b import DataIntegrityError
 
     manifest = get_runtime_do200b_manifest()
+    ref_loaded = bool(getattr(manifest, "reference_manifest_loaded", False))
+    if not ref_loaded or not manifest.entries:
+        if fail_closed:
+            raise DataIntegrityError(
+                f"DO-200B Fail-Closed: external reference manifest missing or empty ({_DO200B_REFERENCE_PATH}). "
+                "Self-attesting fallback is prohibited."
+            )
+        return {
+            "verified": False,
+            "all_valid": False,
+            "reference_manifest_loaded": False,
+            "dataset_count": 0,
+            "checks": {},
+            "reason": "MISSING_REFERENCE_MANIFEST",
+        }
+
     checks: Dict[str, Any] = {}
     all_ok = True
     file_map = {
@@ -255,7 +262,7 @@ def verify_runtime_data_chain(*, fail_closed: bool = True) -> Dict[str, Any]:
     return {
         "verified": all_ok,
         "all_valid": all_ok,
-        "reference_manifest_loaded": bool(getattr(manifest, "reference_manifest_loaded", False)),
+        "reference_manifest_loaded": ref_loaded,
         "dataset_count": len(checks),
         "checks": checks,
     }

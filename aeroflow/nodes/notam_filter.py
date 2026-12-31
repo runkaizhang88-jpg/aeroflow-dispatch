@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from aeroflow.adapters.base import build_provenance, iso_utc, parse_iso_utc, sha256_short, utc_now
@@ -77,14 +78,16 @@ class NOTAMFilterNode(DispatchNode):
         ac = inputs.get("aircraft")
         ac_code = ac.get("code") if isinstance(ac, dict) else None
 
-        # Compute per-airport flight exposure windows [start, end] & runway counts
+        # Compute per-airport flight exposure windows anchored on STD/EOBT (fallback reference_utc)
+        std_dt = parse_iso_utc(task.get("std_utc")) if (task and task.get("std_utc")) else None
+        dep_anchor = std_dt or ref_dt
         est_eet_min = 120
         apt_by_icao: Dict[str, Dict[str, Any]] = {}
         windows_by_icao: Dict[str, Tuple[Any, Any]] = {}
         if task:
             gc = haversine_nm(task["dep"]["lat"], task["dep"]["lon"], task["dest"]["lat"], task["dest"]["lon"])
             est_eet_min = max(45, round((gc * float(task.get("route_factor", 1.07)) / 440.0) * 60.0 + 25.0))
-            dest_eta = ref_dt + timedelta(minutes=est_eet_min)
+            dest_eta = dep_anchor + timedelta(minutes=est_eet_min)
             for k in ("dep", "dest", "altn", "altn2", "takeoff_altn", "redispatch_dest1"):
                 apt = task.get(k)
                 if not isinstance(apt, dict) or not apt.get("icao"):
@@ -92,16 +95,23 @@ class NOTAMFilterNode(DispatchNode):
                 code = str(apt["icao"]).upper()
                 apt_by_icao[code] = apt
                 if k == "dep":
-                    windows_by_icao[code] = (ref_dt - timedelta(minutes=15), ref_dt + timedelta(minutes=60))
+                    windows_by_icao[code] = (dep_anchor - timedelta(minutes=15), dep_anchor + timedelta(minutes=60))
                 elif k == "takeoff_altn":
-                    windows_by_icao[code] = (ref_dt, ref_dt + timedelta(minutes=120))
+                    windows_by_icao[code] = (dep_anchor, dep_anchor + timedelta(minutes=120))
                 elif k == "dest":
                     windows_by_icao[code] = (dest_eta - timedelta(minutes=60), dest_eta + timedelta(minutes=120))
+                elif k == "redispatch_dest1":
+                    d1_gc = haversine_nm(task["dep"]["lat"], task["dep"]["lon"], apt["lat"], apt["lon"])
+                    d1_eta = dep_anchor + timedelta(minutes=max(45, round((d1_gc * 1.07 / 440.0) * 60.0 + 25.0)))
+                    windows_by_icao[code] = (d1_eta - timedelta(minutes=60), d1_eta + timedelta(minutes=120))
                 else:
-                    windows_by_icao[code] = (dest_eta - timedelta(minutes=30), dest_eta + timedelta(minutes=180))
-            default_win = (ref_dt, dest_eta + timedelta(minutes=60))
+                    div_nm = haversine_nm(task["dest"]["lat"], task["dest"]["lon"], apt["lat"], apt["lon"])
+                    div_min = max(20, round((div_nm / 360.0) * 60.0 + 15.0))
+                    altn_eta = dest_eta + timedelta(minutes=div_min)
+                    windows_by_icao[code] = (altn_eta - timedelta(minutes=60), altn_eta + timedelta(minutes=120))
+            default_win = (dep_anchor, dest_eta + timedelta(minutes=60))
         else:
-            default_win = (ref_dt, ref_dt + timedelta(minutes=180))
+            default_win = (dep_anchor, dep_anchor + timedelta(minutes=180))
 
         source = str(params.get("notam_source", "MANUAL_SCREENED")).upper()
         feed_status = str(params.get("feed_status", "VERIFIED")).upper()
@@ -111,7 +121,7 @@ class NOTAMFilterNode(DispatchNode):
         if source == "EXTERNAL_API":
             icaos = list(apt_by_icao.keys()) or ["ZBAA", "ZSSS"]
             resp = _NOTAM_API.fetch_notams(icaos, allow_live=allow_live, force_refresh=force_refresh)
-            bulletins = resp["notams"]
+            bulletins = list(resp.get("raw_notams") or resp.get("notams") or [])
             api_prov = resp["provenance"]
             data_status = "VALID" if api_prov["status"] == "OK" else api_prov["status"]
         else:
@@ -130,27 +140,55 @@ class NOTAMFilterNode(DispatchNode):
         airspace_notams: List[Dict[str, Any]] = []
         boundary_dts = []
 
-        # Expand all bulletins (including multi-feature AIXM 5.1 XML!)
         expanded_raw: List[Dict[str, Any]] = []
         for item in bulletins:
-            # First pass with flight-wide window to discover target ICAO(s)
             prelim = parse_notam_items(
                 item,
-                reference_utc=ref_dt,
+                reference_utc=dep_anchor,
                 aircraft_code=ac_code,
                 window_start_utc=default_win[0],
                 window_end_utc=default_win[1],
             )
+            if len(prelim) == 1 and prelim[0]["icao"] in windows_by_icao and windows_by_icao[prelim[0]["icao"]] != default_win:
+                w_start, w_end = windows_by_icao[prelim[0]["icao"]]
+                prelim = parse_notam_items(
+                    item,
+                    reference_utc=dep_anchor,
+                    aircraft_code=ac_code,
+                    window_start_utc=w_start,
+                    window_end_utc=w_end,
+                )
             for p in prelim:
                 w_start, w_end = windows_by_icao.get(p["icao"], default_win)
-                # Re-check exact airport exposure window boundaries
                 vf = parse_iso_utc(p.get("valid_from_utc"))
                 vt = parse_iso_utc(p.get("valid_to_utc"))
-                p["is_expired"] = bool(vt and w_start > vt)
-                p["is_future"] = bool(vf and w_end < vf)
+                if p.get("series_type") != "SNOWTAM":
+                    p["is_expired"] = bool(vt and w_start > vt)
+                    p["is_future"] = bool(vf and w_end < vf)
                 expanded_raw.append(p)
 
+        superseded_ids = {
+            str(p["replaces_id"]).upper()
+            for p in expanded_raw
+            if p.get("series_type") in ("NOTAMC", "NOTAMR") and p.get("replaces_id")
+        }
+
+        def _physical_runway_key(end_ident: str) -> str:
+            m_r = re.fullmatch(r"(\d{2})([LCR]?)", str(end_ident).strip().upper())
+            if not m_r:
+                return str(end_ident).strip().upper()
+            num = int(m_r.group(1))
+            side = m_r.group(2)
+            recip_num = ((num - 1 + 18) % 36) + 1
+            recip_side = {"L": "R", "R": "L", "C": "C", "": ""}.get(side, side)
+            a = f"{num:02d}{side}"
+            b = f"{recip_num:02d}{recip_side}"
+            return "/".join(sorted((a, b)))
+
         for p in expanded_raw:
+            if p.get("notam_id") and str(p["notam_id"]).upper() in superseded_ids:
+                alerts.append({"icao": p["icao"], "severity": "CANCELLED", "tag": "SUPERSEDED", "text": p["text"]})
+                continue
             total_parsed_items += 1
             if p["qcode"]:
                 qcode_decoded += 1
@@ -189,7 +227,11 @@ class NOTAMFilterNode(DispatchNode):
                         "ils_unserviceable": False,
                         "lda_override_m": None,
                         "tora_override_m": None,
+                        "lda_by_runway": {},
+                        "tora_by_runway": {},
+                        "rffs_cat": None,
                         "snowtam_rcr": None,
+                        "snowtam_by_runway": {},
                         "qcodes": [],
                         "notes": [],
                     },
@@ -205,27 +247,44 @@ class NOTAMFilterNode(DispatchNode):
                             entry["closed_runways"].append(rwy_id)
                 if p["ils_unserviceable"]:
                     entry["ils_unserviceable"] = True
+                target_rwys = p.get("runway_ends") or []
                 if p.get("lda_override_m") is not None:
                     prev_lda = entry["lda_override_m"]
                     entry["lda_override_m"] = min(prev_lda, p["lda_override_m"]) if prev_lda else p["lda_override_m"]
+                    for r_end in target_rwys:
+                        cur = entry["lda_by_runway"].get(r_end)
+                        entry["lda_by_runway"][r_end] = min(cur, p["lda_override_m"]) if cur else p["lda_override_m"]
                 if p.get("tora_override_m") is not None:
                     prev_tora = entry["tora_override_m"]
                     entry["tora_override_m"] = min(prev_tora, p["tora_override_m"]) if prev_tora else p["tora_override_m"]
+                    for r_end in target_rwys:
+                        cur = entry["tora_by_runway"].get(r_end)
+                        entry["tora_by_runway"][r_end] = min(cur, p["tora_override_m"]) if cur else p["tora_override_m"]
+                if p.get("rffs_cat") is not None:
+                    cur_rffs = entry["rffs_cat"]
+                    entry["rffs_cat"] = min(cur_rffs, int(p["rffs_cat"])) if cur_rffs is not None else int(p["rffs_cat"])
                 if p.get("snowtam_rcr"):
-                    entry["snowtam_rcr"] = p["snowtam_rcr"]
+                    rcr_obj = p["snowtam_rcr"]
+                    rwy_k = str(rcr_obj.get("runway") or "").upper()
+                    if rwy_k:
+                        entry["snowtam_by_runway"][rwy_k] = rcr_obj
+                    prev_rcr = entry["snowtam_rcr"]
+                    if prev_rcr is None or int(rcr_obj.get("governing_rwycc", 6)) <= int(prev_rcr.get("governing_rwycc", 6)):
+                        entry["snowtam_rcr"] = rcr_obj
                 if p["airspace_restricted"]:
                     airspace_notams.append(p)
 
             alerts.append({"icao": p["icao"], "severity": p["severity"], "tag": p["tag"], "text": p["text"]})
 
-        # Resolve multi-runway partial closure vs full aerodrome closure
+        # Resolve multi-runway partial closure vs full aerodrome closure by PHYSICAL RUNWAY PAIRS
         for code, entry in constraints.items():
             apt_info = apt_by_icao.get(code)
             rwy_count = len(apt_info.get("runways") or []) if apt_info else 1
             if entry["all_runways_closed"]:
                 entry["runway_closed"] = True
             elif entry["closed_runways"]:
-                if rwy_count <= 1 or len(entry["closed_runways"]) >= rwy_count:
+                closed_phys = {_physical_runway_key(r) for r in entry["closed_runways"]}
+                if rwy_count <= 1 or len(closed_phys) >= rwy_count:
                     entry["runway_closed"] = True
                 else:
                     entry["partial_runway_closed"] = True

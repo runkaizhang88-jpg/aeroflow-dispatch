@@ -419,6 +419,106 @@ def _m007_v8_child_rls_lmc_worm_airac_cms(conn: Any) -> None:
             )
 
 
+def _m008_v9_child_rls_backfill_and_flight_legs(conn: Any) -> None:
+    """
+    v9.0 domain & RLS hardening migration:
+    - Backfills historical child-table `airline_id` from parent `releases.airline_id` so multi-tenant rows never leak to DEFAULT.
+    - Adds first-class `flight_legs` table (`dof_utc`, `std_utc`, `etd_utc`, `ctot_utc`, `tail_reg`, `ops_state`) and `notam_state` table.
+    - Adds indexed operational columns (`std_utc`, `dof_utc`, `dep_rwy`, `dest_rwy`, `altn1_icao`, `altn2_icao`, `to_altn_icao`, `dest1_icao`, `etops_altns_json`, `row_version`) to `releases`.
+    - Adds `(airline_id, ...)` tenant-leading composite indexes for PostgreSQL query performance.
+    """
+    dialect = getattr(conn, "dialect", "sqlite")
+
+    # 1. Backfill child-table airline_id from parent releases safely (temporarily suspending FORCE RLS on PG as table owner)
+    if dialect == "postgresql":
+        for tbl in ("releases", "signoffs", "release_overrides", "flight_following_reports"):
+            conn.execute(f"ALTER TABLE {tbl} NO FORCE ROW LEVEL SECURITY")
+            conn.execute(f"ALTER TABLE {tbl} DISABLE ROW LEVEL SECURITY")
+        for child in ("signoffs", "release_overrides", "flight_following_reports"):
+            conn.execute(
+                f"UPDATE {child} AS c SET airline_id = r.airline_id "
+                f"FROM releases AS r WHERE c.release_id = r.release_id AND c.airline_id <> r.airline_id"
+            )
+        for tbl in ("releases", "signoffs", "release_overrides", "flight_following_reports"):
+            conn.execute(f"ALTER TABLE {tbl} ENABLE ROW LEVEL SECURITY")
+            conn.execute(f"ALTER TABLE {tbl} FORCE ROW LEVEL SECURITY")
+    else:
+        for child in ("signoffs", "release_overrides", "flight_following_reports"):
+            conn.execute(
+                f"UPDATE {child} SET airline_id = ("
+                f"SELECT r.airline_id FROM releases r WHERE r.release_id = {child}.release_id"
+                f") WHERE EXISTS (SELECT 1 FROM releases r WHERE r.release_id = {child}.release_id AND r.airline_id <> {child}.airline_id)"
+            )
+
+    # 2. Add operational first-class columns to releases (eliminates parsing 200 full OFP JSONs for blast radius & timeline)
+    new_rel_cols = [
+        ("std_utc", "TEXT"),
+        ("dof_utc", "TEXT"),
+        ("dep_rwy", "TEXT NOT NULL DEFAULT ''"),
+        ("dest_rwy", "TEXT NOT NULL DEFAULT ''"),
+        ("altn1_icao", "TEXT NOT NULL DEFAULT ''"),
+        ("altn2_icao", "TEXT NOT NULL DEFAULT ''"),
+        ("to_altn_icao", "TEXT NOT NULL DEFAULT ''"),
+        ("dest1_icao", "TEXT NOT NULL DEFAULT ''"),
+        ("etops_altns_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("row_version", "INTEGER NOT NULL DEFAULT 1"),
+    ]
+    for col, col_def in new_rel_cols:
+        if not _col_exists(conn, "releases", col):
+            conn.execute(f"ALTER TABLE releases ADD COLUMN {col} {col_def}")
+
+    # 3. First-class flight_legs & notam_state tables + tenant-leading composite indexes
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS flight_legs (
+            flight_leg_id TEXT PRIMARY KEY,
+            airline_id TEXT NOT NULL DEFAULT 'DEFAULT',
+            flight_no TEXT NOT NULL,
+            dof_utc TEXT NOT NULL,
+            std_utc TEXT NOT NULL,
+            etd_utc TEXT,
+            ctot_utc TEXT,
+            dep_icao TEXT NOT NULL,
+            dest_icao TEXT NOT NULL,
+            tail_reg TEXT NOT NULL DEFAULT '',
+            ops_state TEXT NOT NULL DEFAULT 'PLANNED',
+            updated_at_utc TEXT NOT NULL,
+            UNIQUE(airline_id, flight_no, dof_utc)
+        );
+        CREATE INDEX IF NOT EXISTS idx_flight_legs_tenant_std ON flight_legs(airline_id, std_utc DESC);
+
+        CREATE TABLE IF NOT EXISTS notam_state (
+            airline_id TEXT NOT NULL DEFAULT 'DEFAULT',
+            notam_id TEXT NOT NULL,
+            icao TEXT NOT NULL,
+            series_type TEXT NOT NULL DEFAULT 'NOTAMN',
+            replaces_id TEXT,
+            state TEXT NOT NULL DEFAULT 'ACTIVE',
+            raw_text TEXT NOT NULL,
+            updated_at_utc TEXT NOT NULL,
+            PRIMARY KEY (airline_id, notam_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_notam_state_icao ON notam_state(airline_id, icao, state);
+
+        CREATE INDEX IF NOT EXISTS idx_releases_tenant_created ON releases(airline_id, created_at_utc DESC, version DESC);
+        CREATE INDEX IF NOT EXISTS idx_releases_tenant_flight_dof ON releases(airline_id, flight_no, dof_utc);
+        CREATE INDEX IF NOT EXISTS idx_signoffs_tenant_rel ON signoffs(airline_id, release_id, signed_at_utc ASC);
+        CREATE INDEX IF NOT EXISTS idx_overrides_tenant_rel ON release_overrides(airline_id, release_id, created_at_utc ASC);
+        """
+    )
+
+    if dialect == "postgresql":
+        for tbl in ("flight_legs", "notam_state"):
+            conn.execute(f"ALTER TABLE {tbl} ENABLE ROW LEVEL SECURITY")
+            conn.execute(f"ALTER TABLE {tbl} FORCE ROW LEVEL SECURITY")
+            conn.execute(f"DROP POLICY IF EXISTS tenant_isolation_{tbl} ON {tbl}")
+            conn.execute(
+                f"CREATE POLICY tenant_isolation_{tbl} ON {tbl} "
+                f"USING (airline_id = current_setting('app.airline_id', true)) "
+                f"WITH CHECK (airline_id = current_setting('app.airline_id', true))"
+            )
+
+
 MIGRATIONS: List[Tuple[str, str, Callable[[Any], None]]] = [
     ("001_initial_schema", "Initial releases, signoffs, dataset_snapshots, and audit_events tables", _m001_initial),
     ("002_pki_overrides_and_tenants", "Ed25519 PKI signatures, multi-tenant airline_id, release expiry, code manifest, and audited overrides", _m002_pki_overrides_and_tenants),
@@ -427,11 +527,14 @@ MIGRATIONS: List[Tuple[str, str, Callable[[Any], None]]] = [
     ("005_rls_and_tenant_snapshots", "Multi-tenant RLS policies on core tables (platform-shared dataset_snapshots)", _m005_rls_and_tenant_snapshots),
     ("006_v7_persistent_opsspecs_aftn_efb", "Dual-dialect persistent OpsSpecs rules/history, tenant-isolated AFTN filings, EFB packages, and FORCE RLS", _m006_v7_persistent_opsspecs_aftn_efb),
     ("007_v8_child_rls_lmc_worm_airac_cms", "Child-table RLS + LTV evidence, immutable LMC amendments, DB WORM ledger, AIRAC dual-cycle & CMS crew rosters", _m007_v8_child_rls_lmc_worm_airac_cms),
+    ("008_v9_child_rls_backfill_and_flight_legs", "Child-table airline_id backfill, flight_legs & notam_state tables, indexed runway/alternate/STD columns & composite indexes", _m008_v9_child_rls_backfill_and_flight_legs),
 ]
 
 
 def run_migrations(conn: Any) -> List[str]:
-    """Execute all unapplied forward migrations idempotently and return applied version IDs."""
+    """Execute all unapplied forward migrations idempotently with cross-replica PG advisory lock."""
+    if getattr(conn, "dialect", "sqlite") == "postgresql":
+        conn.execute("SELECT pg_advisory_xact_lock(742091883104)")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS schema_migrations (

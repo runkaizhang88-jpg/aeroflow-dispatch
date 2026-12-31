@@ -95,6 +95,14 @@ def segment_intersects_polygon(
     return False
 
 
+def _hour_in_window(hr: int, start_h: int, end_h: int) -> bool:
+    """Handle both daytime [start, end) and midnight-crossing [22, 4) UTC hour windows."""
+    s, e = int(start_h), int(end_h)
+    if s <= e:
+        return s <= hr < e
+    return hr >= s or hr < e
+
+
 def _segment_hits_4d_hazard(
     lat1: float,
     lon1: float,
@@ -105,7 +113,7 @@ def _segment_hits_4d_hazard(
     restricted_zones: List[Dict[str, Any]],
     active_sigmets: List[Dict[str, Any]],
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """True 4D check: 2D polygon intersection + vertical band + valid UTC time window."""
+    """True 4D check: 2D polygon intersection + vertical band + valid UTC time window (including midnight wrap & NOTAM validity)."""
     r_hits: List[Dict[str, Any]] = []
     s_hits: List[Dict[str, Any]] = []
     cruise_ft = leg_fl * 100
@@ -113,10 +121,17 @@ def _segment_hits_4d_hazard(
     for zone in restricted_zones:
         if not (int(zone.get("min_fl", 0)) <= leg_fl <= int(zone.get("max_fl", 999))):
             continue
-        hrs = zone.get("active_utc_hours")
-        if leg_eta_utc is not None and isinstance(hrs, list) and len(hrs) == 2:
-            if not (int(hrs[0]) <= leg_eta_utc.hour < int(hrs[1])):
+        if leg_eta_utc is not None:
+            vf = parse_iso_utc(zone.get("valid_from_utc"))
+            vt = parse_iso_utc(zone.get("valid_to_utc"))
+            if vf and leg_eta_utc < vf:
                 continue
+            if vt and leg_eta_utc > vt:
+                continue
+            hrs = zone.get("active_utc_hours")
+            if isinstance(hrs, list) and len(hrs) == 2:
+                if not _hour_in_window(leg_eta_utc.hour, int(hrs[0]), int(hrs[1])):
+                    continue
         if segment_intersects_polygon(lat1, lon1, lat2, lon2, zone.get("polygon", [])):
             r_hits.append(zone)
 
@@ -163,7 +178,7 @@ def _check_rad_rule(
             continue
         hrs = rule.get("active_utc_hours")
         if isinstance(hrs, list) and len(hrs) == 2:
-            if not (int(hrs[0]) <= eta_dt.hour < int(hrs[1])):
+            if not _hour_in_window(eta_dt.hour, int(hrs[0]), int(hrs[1])):
                 continue
         action = str(rule.get("action", "")).upper()
         if action == "FORBIDDEN":
@@ -192,7 +207,7 @@ def _estimate_atfm_delay_min(
             continue
         hrs = sec.get("peak_utc_hours")
         if isinstance(hrs, list) and len(hrs) == 2:
-            if not (int(hrs[0]) <= eta_dt.hour < int(hrs[1])):
+            if not _hour_in_window(eta_dt.hour, int(hrs[0]), int(hrs[1])):
                 continue
         return int(sec.get("expected_ctot_delay_min", 0)), str(sec.get("sector", fir))
     return 0, None
@@ -220,6 +235,7 @@ def _astar_4d_label_setting(
     active_sigmets: Optional[List[Dict[str, Any]]] = None,
     auto_avoid_hazards: bool = True,
     candidate_fls: Optional[List[int]] = None,
+    cruise_fuel_burn_kg_hr: Optional[float] = None,
 ) -> Tuple[Optional[List[Tuple[str, str, int, Dict[str, Any]]]], Dict[str, Any]]:
     """
     Time-Dependent 4D A* / Label-Setting Router over state space (node, flight_level, ETA_t).
@@ -227,8 +243,7 @@ def _astar_4d_label_setting(
     Minimizes Total Trip Economic Cost ($):
       Fuel Cost ($0.85/kg) + Time Cost (CI) + FIR Overflight Fee ($) + ATFM/CTOT Delay Cost ($)
       + Vertical Step-Climb Transition Penalty + 4D Hazard Avoidance (lateral OR vertical!).
-    Honors directed (`one_way`) airways and projects true 2D upper-air wind vectors onto each edge's
-    local great-circle bearing (eliminating departure-bearing projection errors on curved/polar tracks).
+    Uses actual aircraft cruise fuel flow and charges each congested ATFM sector at most ONCE.
     """
     from aeroflow.adapters.open_meteo import project_wind_on_track
     from aeroflow.physics.geodesy import initial_bearing_deg
@@ -239,14 +254,13 @@ def _astar_4d_label_setting(
     atfm = atfm_sectors or []
     rzones = restricted_zones or []
     sigmets = active_sigmets or []
+    burn_hr = float(cruise_fuel_burn_kg_hr) if (cruise_fuel_burn_kg_hr and cruise_fuel_burn_kg_hr > 0) else (2400.0 * (mtow_kg / 79000.0))
 
-    # Candidate vertical cruise levels for joint 4D lateral + vertical routing
     fl_levels = sorted(set(candidate_fls or [cruise_fl]))
     if cruise_fl not in fl_levels:
         fl_levels.append(cruise_fl)
         fl_levels.sort()
 
-    # Build directed/bidirectional adjacency list with precomputed great-circle distances & bearings
     adj: Dict[str, List[Tuple[str, float, Dict[str, Any]]]] = {}
     for seg in airways:
         u, v = seg["from"], seg["to"]
@@ -265,20 +279,19 @@ def _astar_4d_label_setting(
         return None, {"expanded_states": 0, "rad_blocked": [], "cdr_closed": 0, "atfm_alerts": [], "avoided_hazards": []}
 
     dest_pt = waypoints[dest_icao]
-    # Optimistic admissible heuristic cost per NM (best tailwind + cheapest FIR rate)
     min_cost_per_nm = (
         (1.0 / (cruise_tas_kt + 120.0))
-        * (2400.0 * (mtow_kg / 79000.0) * 0.85 + 60.0 * max(cost_index, 1.0) * 0.45)
+        * (burn_hr * 0.85 + 60.0 * max(cost_index, 1.0) * 0.45)
     )
 
     def heuristic(ident: str) -> float:
         pt = waypoints[ident]
         return haversine_nm(pt["lat"], pt["lon"], dest_pt["lat"], dest_pt["lon"]) * min_cost_per_nm * 0.85
 
-    # Priority queue items: (f_score, g_cost, elapsed_min, curr_node, curr_fl, path, sectors_paid)
+    # Priority queue items: (f_score, g_cost, elapsed_min, curr_node, curr_fl, path, paid_sector_ids, paid_sector_labels)
     start_h = heuristic(dep_icao)
-    pq: List[Tuple[float, float, float, str, int, List[Tuple[str, str, int, Dict[str, Any]]], frozenset]] = [
-        (start_h, 0.0, 0.0, dep_icao, cruise_fl, [], frozenset())
+    pq: List[Tuple[float, float, float, str, int, List[Tuple[str, str, int, Dict[str, Any]]], frozenset, frozenset]] = [
+        (start_h, 0.0, 0.0, dep_icao, cruise_fl, [], frozenset(), frozenset())
     ]
     best_g: Dict[Tuple[str, int], float] = {(dep_icao, cruise_fl): 0.0}
 
@@ -288,9 +301,9 @@ def _astar_4d_label_setting(
     avoided_hazards: Set[str] = set()
 
     while pq:
-        _, g_cost, elapsed_min, curr, curr_fl, path, paid_sectors = heapq.heappop(pq)
+        _, g_cost, elapsed_min, curr, curr_fl, path, paid_sector_ids, paid_labels = heapq.heappop(pq)
         if curr == dest_icao:
-            atfm_alerts = sorted(paid_sectors)
+            atfm_alerts = sorted(paid_labels)
             return path, {
                 "expanded_states": expanded,
                 "rad_blocked": sorted(rad_blocked),
@@ -305,12 +318,10 @@ def _astar_4d_label_setting(
         eta_curr = reference_utc + timedelta(minutes=elapsed_min)
 
         for nxt, d_nm, meta in adj.get(curr, []):
-            # Dynamic ETA-dependent CDR check at exact waypoint arrival window!
             if not is_cdr_active(meta.get("cdr"), eta_curr):
                 cdr_closed += 1
                 continue
 
-            # Candidate flight levels on next leg (stay at curr_fl OR vertical step if allowed)
             next_fls = [curr_fl]
             if curr != dep_icao and nxt != dest_icao and len(fl_levels) > 1:
                 for fl_c in fl_levels:
@@ -320,19 +331,16 @@ def _astar_4d_label_setting(
             wu, wv = waypoints[curr], waypoints[nxt]
             seg_trk = initial_bearing_deg(wu["lat"], wu["lon"], wv["lat"], wv["lon"])
             for nxt_fl in next_fls:
-                # Airway FL band constraint
                 if not (int(meta.get("min_fl", 0)) <= nxt_fl <= int(meta.get("max_fl", 600))):
                     if curr != dep_icao and nxt != dest_icao:
                         continue
 
-                # RAD check at exact (u, v, nxt_fl, eta_curr)
                 rad_ok, rad_id = _check_rad_rule(meta, curr, nxt, nxt_fl, eta_curr, dep_icao, dest_icao, rads)
                 if not rad_ok:
                     if rad_id:
                         rad_blocked.add(rad_id)
                     continue
 
-                # True 2D wind projection along this specific edge bearing (not initial departure bearing!)
                 wvec = wind_vec_map.get(nxt) or wind_vec_map.get(curr)
                 if wvec is not None:
                     w_comp = project_wind_on_track(wvec[0], wvec[1], seg_trk)
@@ -343,7 +351,6 @@ def _astar_4d_label_setting(
                 leg_min = leg_hr * 60.0
                 eta_mid = reference_utc + timedelta(minutes=elapsed_min + leg_min * 0.5)
 
-                # Joint 4D hazard check (lateral + vertical FL + ETA time window!)
                 rh, sh = _segment_hits_4d_hazard(
                     wu["lat"], wu["lon"], wv["lat"], wv["lon"],
                     nxt_fl, eta_mid, rzones, sigmets,
@@ -355,23 +362,24 @@ def _astar_4d_label_setting(
                     for s in sh:
                         avoided_hazards.add(f"SIG:{s.get('hazard', 'HAZ')}")
                     if auto_avoid_hazards:
-                        hazard_pen = 1e6  # Strictly avoid if any clean 4D lateral/vertical path exists
+                        hazard_pen = 1e6
 
-                # ATFM / CTOT sector congestion delay (charged once per congested sector entered)
+                # P0-15 FIX: Dedup ATFM delay by canonical `sec_id` (not formatted label!) so sector is charged once!
                 delay_min, sec_id = _estimate_atfm_delay_min(meta, eta_mid, atfm)
-                new_paid = paid_sectors
-                if sec_id and delay_min > 0 and sec_id not in paid_sectors:
-                    new_paid = paid_sectors | {f"{sec_id}(+{delay_min}m)"}
+                new_paid_ids = paid_sector_ids
+                new_paid_labels = paid_labels
+                if sec_id and delay_min > 0 and sec_id not in paid_sector_ids:
+                    new_paid_ids = paid_sector_ids | {sec_id}
+                    new_paid_labels = paid_labels | {f"{sec_id}(+{delay_min}m)"}
                 else:
                     delay_min = 0
 
-                # Altitude fuel factor (small preference for nominal cruise_fl unless avoiding 4D hazard)
                 alt_dev_pen = 1.0 + abs(nxt_fl - cruise_fl) * 0.0012
                 step_climb_pen = 95.0 if nxt_fl != curr_fl else 0.0
 
-                fuel_cost_usd = leg_hr * (2400.0 * (mtow_kg / 79000.0)) * 0.85 * alt_dev_pen
+                fuel_cost_usd = leg_hr * burn_hr * 0.85 * alt_dev_pen
                 time_cost_usd = (leg_min + delay_min) * max(cost_index, 1.0) * 0.45
-                atfm_fuel_usd = (delay_min / 60.0) * (1800.0 * (mtow_kg / 79000.0)) * 0.85 * 0.35
+                atfm_fuel_usd = (delay_min / 60.0) * (burn_hr * 0.72) * 0.85 * 0.35
                 edge_cost = fuel_cost_usd + time_cost_usd + atfm_fuel_usd + meta["fee_usd"] + step_climb_pen + hazard_pen
 
                 ng = g_cost + edge_cost
@@ -386,7 +394,10 @@ def _astar_4d_label_setting(
                     nf = ng + heuristic(nxt)
                     heapq.heappush(
                         pq,
-                        (nf, ng, elapsed_min + leg_min + delay_min, nxt, nxt_fl, path + [(curr, nxt, nxt_fl, step_meta)], new_paid),
+                        (
+                            nf, ng, elapsed_min + leg_min + delay_min, nxt, nxt_fl,
+                            path + [(curr, nxt, nxt_fl, step_meta)], new_paid_ids, new_paid_labels,
+                        ),
                     )
 
     return None, {"expanded_states": expanded, "rad_blocked": sorted(rad_blocked), "cdr_closed": cdr_closed, "atfm_alerts": [], "avoided_hazards": sorted(avoided_hazards)}
@@ -410,6 +421,7 @@ def build_ats_route(
     extra_restricted_zones: Optional[List[Dict[str, Any]]] = None,
     auto_avoid_hazards: bool = True,
     max_cruise_fl: int = 410,
+    cruise_fuel_burn_kg_hr: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Build a Time-Dependent 4D A* / Label-Setting ATS Airway Route with:
@@ -532,6 +544,7 @@ def build_ats_route(
         rad_rules=rad_rules, atfm_sectors=atfm_sectors,
         restricted_zones=restricted_zones, active_sigmets=sigmets,
         auto_avoid_hazards=auto_avoid_hazards, candidate_fls=cand_fls,
+        cruise_fuel_burn_kg_hr=cruise_fuel_burn_kg_hr,
     )
     # If 4D A* found no airway graph path (e.g. partial navdata), fall back to verified company route
     if path is None and coroute_path is not None:
@@ -963,6 +976,7 @@ def compute_etp_and_driftdown(
         "oei_gs_fwd_kt": round(gs_fwd),
         "etp_divert_min": etp_divert_min,
         "etops_still_air_divert_min": etops_still_air_divert_min,
+        "max_divert_min": max(etp_divert_min, etops_still_air_divert_min),
         "etp_mass_kg": round(est_etp_mass_kg),
         "oei_driftdown_ceiling_ft": oei_driftdown_ceil_ft,
         "max_enroute_mora_ft": max_mora_ft,

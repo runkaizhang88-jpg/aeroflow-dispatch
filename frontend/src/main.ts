@@ -43,7 +43,7 @@ import {
   refreshReleasesModal,
   syncReleaseTabButtons,
 } from "./releases_modal";
-import { esc, findOfpResult, getDom, showAuthModal, state, toast } from "./state";
+import { esc, findOfpResult, getDom, safeCssColor, showAuthModal, state, toast } from "./state";
 import type { NodeSchema, OFPReleaseUI, WorkflowDefinition } from "./types";
 
 /* -------------------- Bootstrap & Data Loading -------------------- */
@@ -224,16 +224,24 @@ function renderSocketLegend(): void {
   for (const meta of Object.values(state.socketTypes)) {
     const span = document.createElement("span");
     span.className = "legend-item";
-    span.innerHTML = `<span class="legend-dot" style="background:${meta.color}"></span><span>${esc(meta.label_zh)}</span>`;
+    span.innerHTML = `<span class="legend-dot" style="background:${safeCssColor(meta.color)}"></span><span>${esc(meta.label_zh)}</span>`;
     el.appendChild(span);
   }
 }
 
 /* -------------------- Execution -------------------- */
 
-let _isExecuting = false;
+let _activeExecController: AbortController | null = null;
+let _execSeq = 0;
 let _paletteMatches: NodeSchema[] = [];
 let _paletteFocusIdx = 0;
+
+function abortActiveExecution(): void {
+  if (_activeExecController) {
+    _activeExecController.abort();
+    _activeExecController = null;
+  }
+}
 
 function scheduleAutoRun(): void {
   if (!getDom().chkAutoRun.checked) return;
@@ -244,8 +252,11 @@ function scheduleAutoRun(): void {
 }
 
 async function executeGraph(force = false, refreshExternal = false): Promise<void> {
-  if (_isExecuting) return;
-  _isExecuting = true;
+  // Abort any in-flight superseded SSE stream cleanly before launching the latest run
+  abortActiveExecution();
+  const controller = new AbortController();
+  _activeExecController = controller;
+  const seq = ++_execSeq;
   const dom = getDom();
   dom.btnRun.classList.add("is-busy");
   dom.btnForceRun.classList.add("is-busy");
@@ -259,6 +270,7 @@ async function executeGraph(force = false, refreshExternal = false): Promise<voi
       force,
       refreshExternal,
       (ev) => {
+        if (seq !== _execSeq) return;
         if (ev.event === "node_start" && ev.node_id) {
           setNodeLiveStatus(ev.node_id, "running", "RUN...");
           dom.telemetryPill.innerHTML = `<span class="tele-run">SSE ${ev.index || 0}/${ev.total || state.workflow.nodes.length}</span><span>·</span><span>${esc(ev.title || ev.node_type || "")}</span>`;
@@ -273,8 +285,10 @@ async function executeGraph(force = false, refreshExternal = false): Promise<voi
         } else if (ev.event === "coupled_iteration") {
           dom.telemetryPill.innerHTML = `<span class="tele-run">COUPLED IT#${ev.iteration || 1}</span><span>·</span><span>Δ${ev.delta_tow_kg ?? 0}kg</span>`;
         }
-      }
+      },
+      controller.signal
     );
+    if (seq !== _execSeq) return;
     state.results = resp.results || {};
     state.telemetry = resp.telemetry || null;
     state.provenanceLedger = resp.provenance_ledger || [];
@@ -308,15 +322,22 @@ async function executeGraph(force = false, refreshExternal = false): Promise<voi
       }
     }
   } catch (err) {
-    toast(err instanceof Error ? err.message : String(err), "error", 5000);
+    if (err instanceof DOMException && err.name === "AbortError") {
+      return;
+    }
+    if (seq === _execSeq) {
+      toast(err instanceof Error ? err.message : String(err), "error", 5000);
+    }
   } finally {
-    _isExecuting = false;
-    dom.btnRun.classList.remove("is-busy");
-    dom.btnForceRun.classList.remove("is-busy");
-    dom.btnRefreshLive.classList.remove("is-busy");
-    dom.btnRun.disabled = false;
-    dom.btnForceRun.disabled = false;
-    dom.btnRefreshLive.disabled = false;
+    if (seq === _execSeq) {
+      _activeExecController = null;
+      dom.btnRun.classList.remove("is-busy");
+      dom.btnForceRun.classList.remove("is-busy");
+      dom.btnRefreshLive.classList.remove("is-busy");
+      dom.btnRun.disabled = false;
+      dom.btnForceRun.disabled = false;
+      dom.btnRefreshLive.disabled = false;
+    }
   }
 }
 

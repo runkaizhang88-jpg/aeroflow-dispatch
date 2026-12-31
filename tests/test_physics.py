@@ -44,7 +44,7 @@ class TestAviationPhysics(unittest.TestCase):
         tas = mach_to_tas_kt(0.78, 35000, isa_dev_c=0.0)
         self.assertTrue(440.0 <= tas <= 458.0, f"Unexpected FL350 M0.78 TAS: {tas}")
         pa = pressure_altitude_ft(1000, 1003.25)
-        self.assertAlmostEqual(pa, 1273.0, places=0)
+        self.assertAlmostEqual(pa, 1274.2, places=0)
         da = density_altitude_ft(6903, 1013.25, 25.0)
         self.assertGreater(da, 9000.0)
 

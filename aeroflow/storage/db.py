@@ -28,16 +28,27 @@ from aeroflow.security.pki import PKIManager, get_hsm_provider_status
 from aeroflow.storage.backend import DBConnectionWrapper, StorageBackend
 from aeroflow.storage.migrations import run_migrations
 
-# Checks eligible for Chief Dispatcher audited manual override (ambiguous NOTAM / approach / conditional WX / MEL advisory).
-# Hard structural, physical, weather-feed validity, volcanic/SIGMET, LVTO, OpsSpecs, convergence, and crew legality checks are strictly NON-OVERRIDABLE.
-OVERRIDABLE_CHECKS = {"NTM-AMB", "NTM-ILS", "WX-DEST", "MEL-CFG"}
+# Checks eligible for Chief Dispatcher audited manual override (ambiguous NOTAM / ILS procedure / MEL advisory only).
+# Hard structural, physical, weather-feed validity, CCAR-121.619 destination/alternate weather, volcanic/SIGMET,
+# LVTO, OpsSpecs, operational curtailment, convergence, and crew legality checks are strictly NON-OVERRIDABLE.
+OVERRIDABLE_CHECKS = {"NTM-AMB", "NTM-ILS", "MEL-CFG"}
 HARD_SAFETY_CHECKS = {
-    "DATA-VAL", "DATA-SYNC", "FL-RVSM", "SIG-AIR", "WX-ADV", "WX-ALTN", "WX-DEP-LVTO", "CREW-LEG",
-    "NTM-RWY", "NTM-LDA", "MEL-WET", "MEL-ICE", "MEL-TS",
+    "DATA-VAL", "DATA-SYNC", "FL-RVSM", "SIG-AIR", "WX-ADV", "WX-DEST", "WX-ALTN", "WX-DEP-LVTO", "CREW-LEG",
+    "NTM-RWY", "NTM-LDA", "MEL-WET", "MEL-ICE", "MEL-TS", "MEL-UNK",
     "MEL-ETOPS", "MEL-EXP", "MEL-CONFLICT", "MEL-OM", "TO-ALTN", "ALTN-GATE",
-    "FUEL-CAP", "ETP-DRFT", "WB-WT", "WB-MASS", "WB-CG", "RWY-PERF", "PCR-PAV",
+    "FUEL-CAP", "ETP-DRFT", "ETOPS-CARGO-FIRE", "WB-WT", "WB-MASS", "WB-CG", "WB-CURT", "RWY-PERF", "PCR-PAV",
     "OPSSPECS", "COUPLED-CONV", "BUFFET-13G",
 }
+
+
+class _NoOpLock:
+    """Zero-contention lock used for PostgreSQL where MVCC + pg_advisory_xact_lock handle concurrency."""
+
+    def __enter__(self) -> "_NoOpLock":
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        return None
 
 
 def _utc_now() -> datetime:
@@ -73,7 +84,8 @@ class DispatchStore:
         self.backend = StorageBackend(self.db_path, database_url=database_url)
         self.pki = PKIManager(pki_dir or (self.db_path.parent / "pki"))
         self.worm = WORMComplianceArchive(self.db_path.parent / "worm")
-        self._lock = threading.RLock()
+        # SQLite uses a process RLock to serialize writes; PostgreSQL relies on MVCC + advisory/row locks so the pool scales freely.
+        self._lock: Any = threading.RLock() if self.backend.dialect == "sqlite" else _NoOpLock()
         self.applied_migrations: List[str] = []
         self._init_schema()
 
@@ -102,10 +114,32 @@ class DispatchStore:
                 conn.close()
 
     def is_ready(self) -> bool:
-        """Dialect-agnostic readiness probe (works identically for PostgreSQL DSN and SQLite WAL)."""
-        if self.backend.dialect == "postgresql":
-            return True
-        return self.db_path.exists()
+        """Real DB connectivity readiness probe executing SELECT 1 on PostgreSQL and SQLite."""
+        try:
+            if self.backend.dialect != "postgresql" and not self.db_path.exists():
+                return False
+            conn = self._connect()
+            try:
+                with conn:
+                    row = conn.execute("SELECT 1").fetchone()
+                return bool(row is not None and int(row[0]) == 1)
+            finally:
+                conn.close()
+        except Exception:
+            return False
+
+    def verify_pg_rls_role(self) -> Dict[str, Any]:
+        """Verify PostgreSQL runtime DB role is non-superuser and NOBYPASSRLS so tenant RLS cannot be silently bypassed."""
+        if self.backend.dialect != "postgresql":
+            return {"dialect": self.backend.dialect, "enforced": True, "role_name": "sqlite_local"}
+        res = self.backend.verify_pg_rls_role()
+        if not res.get("enforced"):
+            raise RuntimeError(
+                f"PostgreSQL RLS Fail-Closed: runtime DB role '{res.get('role_name')}' has "
+                f"rolsuper={res.get('rolsuper')}, rolbypassrls={res.get('rolbypassrls')}. "
+                "Production deployments MUST connect using a non-superuser NOBYPASSRLS role."
+            )
+        return res
 
     def backend_info(self) -> Dict[str, Any]:
         return {
@@ -138,10 +172,28 @@ class DispatchStore:
     ) -> Dict[str, Any]:
         now_dt = _utc_now()
         now = _utc_iso(now_dt)
-        valid_until = _utc_iso(now_dt + timedelta(minutes=max(10, int(valid_minutes))))
+        valid_until = _utc_iso(now_dt + timedelta(minutes=max(10, min(360, int(valid_minutes)))))
         tenant = airline_id.strip().upper() or "DEFAULT"
         release_id = f"REL-{flight_no}-{uuid.uuid4().hex[:8].upper()}"
         ac_reg = str(ofp_release.get("registration") or "").strip().upper()
+
+        # Extract indexed operational metadata so OCC Gantt & Blast Radius never lose runway/alternate/STD anchors
+        rwy_perf = ofp_release.get("rwy_perf") if isinstance(ofp_release.get("rwy_perf"), dict) else {}
+        dep_rwy = str(ofp_release.get("dep_runway") or rwy_perf.get("dep_runway_ident") or "").strip().upper()
+        dest_rwy = str(ofp_release.get("dest_runway") or rwy_perf.get("dest_runway_ident") or "").strip().upper()
+        altn1 = str(ofp_release.get("altn_icao") or "").strip().upper()
+        altn2 = str(ofp_release.get("altn2_icao") or "").strip().upper()
+        to_altn = str(ofp_release.get("takeoff_altn_icao") or "").strip().upper()
+        redisp = ofp_release.get("redispatch") if isinstance(ofp_release.get("redispatch"), dict) else {}
+        dest1 = str(ofp_release.get("dest1_icao") or redisp.get("dest1_icao") or "").strip().upper()
+        etops_altns = [
+            str(x).strip().upper()
+            for x in (ofp_release.get("etops_alternates") or [])
+            if str(x).strip()
+        ]
+        std_utc = str(ofp_release.get("std_utc") or reference_utc or now).strip()
+        dof_utc = str(ofp_release.get("dof_utc") or std_utc[:10]).strip()
+        leg_id = f"LEG-{tenant}-{flight_no.strip().upper()}-{dof_utc}"
 
         with self._lock:
             conn = self._connect_tenant(airline_id)
@@ -159,8 +211,9 @@ class DispatchStore:
                             release_id, flight_no, dep_icao, dest_icao, version, audit_hash,
                             decision, status, reference_utc, created_at_utc, created_by,
                             workflow_json, ofp_json, provenance_json, airline_id, valid_until_utc,
-                            code_manifest_json, parent_release_id, amendment_seq, lifecycle_state, aircraft_reg
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'DRAFT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PLANNED', ?)
+                            code_manifest_json, parent_release_id, amendment_seq, lifecycle_state, aircraft_reg,
+                            std_utc, dof_utc, dep_rwy, dest_rwy, altn1_icao, altn2_icao, to_altn_icao, dest1_icao, etops_altns_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'DRAFT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PLANNED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             release_id, flight_no, dep_icao, dest_icao, next_ver, audit_hash,
@@ -170,7 +223,24 @@ class DispatchStore:
                             json.dumps(provenance_ledger, ensure_ascii=False),
                             tenant, valid_until, json.dumps(code_manifest or {}, ensure_ascii=False),
                             parent_release_id, int(amendment_seq), ac_reg,
+                            std_utc, dof_utc, dep_rwy, dest_rwy, altn1, altn2, to_altn, dest1,
+                            json.dumps(etops_altns, ensure_ascii=False),
                         ),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO flight_legs (
+                            flight_leg_id, airline_id, flight_no, dof_utc, std_utc,
+                            dep_icao, dest_icao, tail_reg, ops_state, updated_at_utc
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PLANNED', ?)
+                        ON CONFLICT(airline_id, flight_no, dof_utc) DO UPDATE SET
+                            std_utc = excluded.std_utc,
+                            dep_icao = excluded.dep_icao,
+                            dest_icao = excluded.dest_icao,
+                            tail_reg = excluded.tail_reg,
+                            updated_at_utc = excluded.updated_at_utc
+                        """,
+                        (leg_id, tenant, flight_no.strip().upper(), dof_utc, std_utc, dep_icao, dest_icao, ac_reg, now),
                     )
                     if parent_release_id:
                         conn.execute(
@@ -194,6 +264,18 @@ class DispatchStore:
         )
         return self.get_release(release_id, airline_id=tenant)  # type: ignore[return-value]
 
+    @staticmethod
+    def _compute_release_expired(valid_until_utc: Optional[str], lifecycle_state: str, now_dt: datetime) -> bool:
+        """
+        CCAR-121.687 release validity: BOTH DRAFT and JOINT_RELEASED releases expire if not yet
+        departed (i.e. not AIRBORNE/COMPLETED/ARRIVED/CANCELLED) once `valid_until_utc` passes.
+        """
+        lc = str(lifecycle_state or "").upper()
+        if lc in ("AIRBORNE", "COMPLETED", "ARRIVED", "CANCELLED"):
+            return False
+        exp_dt = _parse_iso(valid_until_utc)
+        return bool(exp_dt is not None and now_dt > exp_dt)
+
     def list_releases(self, limit: int = 50, airline_id: Optional[str] = None) -> List[Dict[str, Any]]:
         now_dt = _utc_now()
         with self._lock:
@@ -204,7 +286,8 @@ class DispatchStore:
                         """
                         SELECT release_id, flight_no, dep_icao, dest_icao, version, audit_hash,
                                decision, status, reference_utc, created_at_utc, created_by, airline_id,
-                               valid_until_utc, parent_release_id, amendment_seq, lifecycle_state, aircraft_reg
+                               valid_until_utc, parent_release_id, amendment_seq, lifecycle_state, aircraft_reg,
+                               std_utc, dof_utc, dep_rwy, dest_rwy
                         FROM releases
                         WHERE airline_id = ?
                         ORDER BY created_at_utc DESC, version DESC
@@ -217,7 +300,8 @@ class DispatchStore:
                         """
                         SELECT release_id, flight_no, dep_icao, dest_icao, version, audit_hash,
                                decision, status, reference_utc, created_at_utc, created_by, airline_id,
-                               valid_until_utc, parent_release_id, amendment_seq, lifecycle_state, aircraft_reg
+                               valid_until_utc, parent_release_id, amendment_seq, lifecycle_state, aircraft_reg,
+                               std_utc, dof_utc, dep_rwy, dest_rwy
                         FROM releases
                         ORDER BY created_at_utc DESC, version DESC
                         LIMIT ?
@@ -256,8 +340,9 @@ class DispatchStore:
                 for r in rows:
                     item = dict(r)
                     rid = item["release_id"]
-                    exp_dt = _parse_iso(item.get("valid_until_utc"))
-                    item["is_expired"] = bool(exp_dt is not None and now_dt > exp_dt and item["status"] != "JOINT_RELEASED")
+                    item["is_expired"] = self._compute_release_expired(
+                        item.get("valid_until_utc"), str(item.get("lifecycle_state") or ""), now_dt
+                    )
                     item["signoffs"] = signoffs_by_rel.get(rid, [])
                     item["overrides"] = overrides_by_rel.get(rid, [])
                     items.append(item)
@@ -279,95 +364,146 @@ class DispatchStore:
                     row = conn.execute("SELECT * FROM releases WHERE release_id = ?", (release_id,)).fetchone()
                 if row is None:
                     return None
-                s_rows = conn.execute(
-                    "SELECT signoff_id, role, signer_id, signer_name, license_no, signature_sha256, "
-                    "signature_ed25519_b64, public_key_pem, key_fingerprint, signer_cert_pem, cert_serial_hex, "
-                    "rfc3161_token_b64, tsa_token_sha256, tsa_mode, attestation_level, canonical_payload, "
-                    "ltv_bundle_json, signed_at_utc, remarks FROM signoffs WHERE release_id = ? ORDER BY signed_at_utc ASC, rowid ASC",
-                    (release_id,),
-                ).fetchall()
-                o_rows = conn.execute(
-                    "SELECT * FROM release_overrides WHERE release_id = ? ORDER BY created_at_utc ASC, rowid ASC",
-                    (release_id,),
-                ).fetchall()
-                ff_rows = conn.execute(
-                    "SELECT * FROM flight_following_reports WHERE release_id = ? ORDER BY reported_at_utc DESC, rowid DESC LIMIT 30",
-                    (release_id,),
-                ).fetchall()
-                occ_rows = conn.execute(
-                    "SELECT * FROM occ_events WHERE release_id = ? ORDER BY created_at_utc DESC, rowid DESC LIMIT 40",
-                    (release_id,),
-                ).fetchall()
-                lmc_rows = conn.execute(
-                    "SELECT * FROM lmc_amendments WHERE release_id = ? ORDER BY created_at_utc DESC LIMIT 20",
-                    (release_id,),
-                ).fetchall()
-
-                signoffs: List[Dict[str, Any]] = []
-                pki_all_valid = True
-                for s in s_rows:
-                    sd = dict(s)
-                    ver_detail: Dict[str, Any] = {"pki_verified": False, "ocsp_status": "UNVERIFIED"}
-                    if sd.get("signature_ed25519_b64") and sd.get("public_key_pem") and sd.get("canonical_payload"):
-                        try:
-                            payload_obj = json.loads(sd["canonical_payload"])
-                            ver_detail = self.pki.verify_full_signature(
-                                payload=payload_obj,
-                                signature_ed25519_b64=sd["signature_ed25519_b64"],
-                                public_key_pem=sd["public_key_pem"],
-                                signer_cert_pem=sd.get("signer_cert_pem") or "",
-                                rfc3161_token_b64=sd.get("rfc3161_token_b64") or "",
-                                signed_at_utc=sd.get("signed_at_utc"),
-                            )
-                        except Exception:
-                            ver_detail = {"pki_verified": False, "ocsp_status": "ERROR"}
-                    sd["pki_verified"] = bool(ver_detail.get("pki_verified", False))
-                    sd["pki_verification"] = ver_detail
-                    if not sd["pki_verified"]:
-                        pki_all_valid = False
-                    signoffs.append(sd)
-
-                exp_dt = _parse_iso(row["valid_until_utc"])
-                is_expired = bool(exp_dt is not None and now_dt > exp_dt and row["status"] != "JOINT_RELEASED")
-                return {
-                    "release_id": row["release_id"],
-                    "airline_id": row["airline_id"],
-                    "flight_no": row["flight_no"],
-                    "aircraft_reg": row["aircraft_reg"],
-                    "dep_icao": row["dep_icao"],
-                    "dest_icao": row["dest_icao"],
-                    "version": row["version"],
-                    "parent_release_id": row["parent_release_id"],
-                    "amendment_seq": row["amendment_seq"],
-                    "lifecycle_state": row["lifecycle_state"],
-                    "audit_hash": row["audit_hash"],
-                    "decision": row["decision"],
-                    "status": row["status"],
-                    "valid_until_utc": row["valid_until_utc"],
-                    "is_expired": is_expired,
-                    "pki_all_verified": pki_all_valid if signoffs else None,
-                    "reference_utc": row["reference_utc"],
-                    "created_at_utc": row["created_at_utc"],
-                    "created_by": row["created_by"],
-                    "code_manifest": json.loads(row["code_manifest_json"] or "{}"),
-                    "workflow": json.loads(row["workflow_json"]),
-                    "ofp_release": json.loads(row["ofp_json"]),
-                    "provenance_ledger": json.loads(row["provenance_json"]),
-                    "signoffs": signoffs,
-                    "overrides": [dict(o) for o in o_rows],
-                    "lmc_amendments": [dict(m) for m in lmc_rows],
-                    "flight_following": [dict(f) for f in ff_rows],
-                    "occ_events": [
-                        {
-                            **dict(e),
-                            "payload": json.loads(e["payload_json"]),
-                            "processed_result": json.loads(e["processed_result_json"]),
-                        }
-                        for e in occ_rows
-                    ],
-                }
+                row_d = dict(row)
+                s_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT signoff_id, role, signer_id, signer_name, license_no, signature_sha256, "
+                        "signature_ed25519_b64, public_key_pem, key_fingerprint, signer_cert_pem, cert_serial_hex, "
+                        "rfc3161_token_b64, tsa_token_sha256, tsa_mode, attestation_level, canonical_payload, "
+                        "ltv_bundle_json, signed_at_utc, remarks FROM signoffs WHERE release_id = ? ORDER BY signed_at_utc ASC, rowid ASC",
+                        (release_id,),
+                    ).fetchall()
+                ]
+                o_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM release_overrides WHERE release_id = ? ORDER BY created_at_utc ASC, rowid ASC",
+                        (release_id,),
+                    ).fetchall()
+                ]
+                ff_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM flight_following_reports WHERE release_id = ? ORDER BY reported_at_utc DESC, rowid DESC LIMIT 30",
+                        (release_id,),
+                    ).fetchall()
+                ]
+                occ_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM occ_events WHERE release_id = ? ORDER BY created_at_utc DESC, rowid DESC LIMIT 40",
+                        (release_id,),
+                    ).fetchall()
+                ]
+                lmc_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM lmc_amendments WHERE release_id = ? ORDER BY created_at_utc DESC LIMIT 20",
+                        (release_id,),
+                    ).fetchall()
+                ]
             finally:
                 conn.close()
+
+        # Perform PKI / CRL / OCSP / TSA cryptographic verification OUTSIDE DB lock & connection pool!
+        signoffs: List[Dict[str, Any]] = []
+        pki_all_valid = True
+        for sd in s_rows:
+            ver_detail: Dict[str, Any] = {"pki_verified": False, "ocsp_status": "UNVERIFIED"}
+            if sd.get("signature_ed25519_b64") and sd.get("public_key_pem") and sd.get("canonical_payload"):
+                try:
+                    payload_obj = json.loads(sd["canonical_payload"])
+                    signed_ts = str(payload_obj.get("signed_at_utc") or sd.get("signed_at_utc") or "")
+                    ltv_obj = json.loads(sd.get("ltv_bundle_json") or "{}")
+                    ver_detail = self.pki.verify_full_signature(
+                        payload=payload_obj,
+                        signature_ed25519_b64=sd["signature_ed25519_b64"],
+                        public_key_pem=sd["public_key_pem"],
+                        signer_cert_pem=sd.get("signer_cert_pem") or "",
+                        rfc3161_token_b64=sd.get("rfc3161_token_b64") or "",
+                        signed_at_utc=signed_ts,
+                        ltv_bundle=ltv_obj if isinstance(ltv_obj, dict) else None,
+                    )
+                except Exception:
+                    ver_detail = {"pki_verified": False, "ocsp_status": "ERROR"}
+            sd["pki_verified"] = bool(ver_detail.get("pki_verified", False))
+            sd["pki_verification"] = ver_detail
+            if not sd["pki_verified"]:
+                pki_all_valid = False
+            signoffs.append(sd)
+
+        overrides: List[Dict[str, Any]] = []
+        overrides_all_valid = True
+        for od in o_rows:
+            ver_ov: Dict[str, Any] = {"pki_verified": False, "ocsp_status": "UNVERIFIED"}
+            if od.get("signature_ed25519_b64") and od.get("public_key_pem") and od.get("canonical_payload"):
+                try:
+                    ov_payload = json.loads(od["canonical_payload"])
+                    ov_ts = str(ov_payload.get("signed_at_utc") or od.get("created_at_utc") or "")
+                    ov_ltv = json.loads(od.get("ltv_bundle_json") or "{}")
+                    ver_ov = self.pki.verify_full_signature(
+                        payload=ov_payload,
+                        signature_ed25519_b64=od["signature_ed25519_b64"],
+                        public_key_pem=od["public_key_pem"],
+                        signer_cert_pem=od.get("signer_cert_pem") or "",
+                        rfc3161_token_b64=od.get("rfc3161_token_b64") or "",
+                        signed_at_utc=ov_ts,
+                        ltv_bundle=ov_ltv if isinstance(ov_ltv, dict) else None,
+                    )
+                except Exception:
+                    ver_ov = {"pki_verified": False, "ocsp_status": "ERROR"}
+            od["pki_verified"] = bool(ver_ov.get("pki_verified", False))
+            od["pki_verification"] = ver_ov
+            if not od["pki_verified"]:
+                overrides_all_valid = False
+            overrides.append(od)
+
+        is_expired = self._compute_release_expired(
+            row_d.get("valid_until_utc"), str(row_d.get("lifecycle_state") or ""), now_dt
+        )
+        return {
+            "release_id": row_d["release_id"],
+            "airline_id": row_d["airline_id"],
+            "flight_no": row_d["flight_no"],
+            "aircraft_reg": row_d["aircraft_reg"],
+            "dep_icao": row_d["dep_icao"],
+            "dest_icao": row_d["dest_icao"],
+            "dep_rwy": row_d.get("dep_rwy", ""),
+            "dest_rwy": row_d.get("dest_rwy", ""),
+            "std_utc": row_d.get("std_utc") or row_d["reference_utc"],
+            "dof_utc": row_d.get("dof_utc") or str(row_d["reference_utc"] or "")[:10],
+            "version": row_d["version"],
+            "parent_release_id": row_d["parent_release_id"],
+            "amendment_seq": row_d["amendment_seq"],
+            "lifecycle_state": row_d["lifecycle_state"],
+            "audit_hash": row_d["audit_hash"],
+            "decision": row_d["decision"],
+            "status": row_d["status"],
+            "valid_until_utc": row_d["valid_until_utc"],
+            "is_expired": is_expired,
+            "pki_all_verified": pki_all_valid if signoffs else None,
+            "overrides_all_verified": overrides_all_valid if overrides else None,
+            "reference_utc": row_d["reference_utc"],
+            "created_at_utc": row_d["created_at_utc"],
+            "created_by": row_d["created_by"],
+            "code_manifest": json.loads(row_d["code_manifest_json"] or "{}"),
+            "workflow": json.loads(row_d["workflow_json"]),
+            "ofp_release": json.loads(row_d["ofp_json"]),
+            "provenance_ledger": json.loads(row_d["provenance_json"]),
+            "signoffs": signoffs,
+            "overrides": overrides,
+            "lmc_amendments": lmc_rows,
+            "flight_following": ff_rows,
+            "occ_events": [
+                {
+                    **e,
+                    "payload": json.loads(e["payload_json"]),
+                    "processed_result": json.loads(e["processed_result_json"]),
+                }
+                for e in occ_rows
+            ],
+        }
 
     # ---------------- Chief Dispatcher Audited Manual Override (X.509 + RFC 3161) ----------------
 
@@ -434,12 +570,11 @@ class DispatchStore:
         except (PermissionError, RuntimeError) as exc:
             raise SignoffError(str(exc)) from exc
 
-        ltv_bundle = {
+        ltv_bundle = dict(env.ltv_bundle) if getattr(env, "ltv_bundle", None) else {
             "signed_at_utc": now,
             "cert_serial_hex": env.cert_serial_hex,
             "tsa_mode": env.tsa_mode,
             "tsa_token_sha256": env.tsa_token_sha256,
-            "ocsp_status_at_signing": "GOOD",
         }
 
         with self._lock:
@@ -484,15 +619,10 @@ class DispatchStore:
                         c for c in checks if c.get("status") == "FAIL" and c.get("code") not in overridden_codes
                     ]
                     if rel["decision"] == "NO-GO" and not remaining_fails:
+                        # v9.0 Immutability Guard: never mutate archived ofp_json in place!
                         conn.execute(
                             "UPDATE releases SET decision = 'CAUTION' WHERE release_id = ? AND airline_id = ?",
                             (release_id, rel_airline),
-                        )
-                        ofp["decision"] = "CAUTION"
-                        ofp["verdict"] = f"OVERRIDDEN · CAUTION ({len(overridden_codes)} AUDITED OVERRIDE)"
-                        conn.execute(
-                            "UPDATE releases SET ofp_json = ? WHERE release_id = ? AND airline_id = ?",
-                            (json.dumps(ofp, ensure_ascii=False), release_id, rel_airline),
                         )
             finally:
                 conn.close()
@@ -604,12 +734,11 @@ class DispatchStore:
         except (PermissionError, RuntimeError) as exc:
             raise SignoffError(str(exc)) from exc
 
-        ltv_bundle = {
+        ltv_bundle = dict(env.ltv_bundle) if getattr(env, "ltv_bundle", None) else {
             "signed_at_utc": now,
             "cert_serial_hex": env.cert_serial_hex,
             "tsa_mode": env.tsa_mode,
             "tsa_token_sha256": env.tsa_token_sha256,
-            "ocsp_status_at_signing": "GOOD",
         }
 
         # Phase 3: Re-validate & commit atomically under tenant transaction lock
@@ -708,73 +837,129 @@ class DispatchStore:
         recompute_fn: Optional[Callable[[Dict[str, Any], Optional[str]], Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """
-        Ingest DCS Last Minute Change (LMC).
-        - Computes delta ZFW/TOW/LW and remaining underload margin.
-        - If `|delta_mass_kg| <= lmc_threshold_kg` AND `new_tow <= effective_mtow` AND `new_lw <= effective_mlw`:
-          records an in-envelope LMC bulletin attached to the release without invalidating co-signatures.
-        - If `|delta_mass_kg| > lmc_threshold_kg` OR structural/operational weight limit breached:
-          automatically spawns an **Amended Release** (`parent_release_id`, `amendment_seq + 1`, status `DRAFT`)
-          requiring fresh Dispatcher -> Captain X.509 co-signatures!
+        Ingest DCS Last Minute Change (LMC) with cumulative envelope & threshold accounting (v9.0):
+        - Acquires tenant transaction lock on `release_id` and sums all prior `lmc_amendments`.
+        - Checks BOTH incremental and cumulative `|cum_delta_mass_kg| <= lmc_threshold_kg` AND `new_underload >= 0`.
+        - Never mutates `releases.ofp_json` in place; appends to `lmc_amendments` when within tolerance,
+          or spawns an **Amended Release** (`parent_release_id`, `amendment_seq + 1`, `DRAFT`) with the full
+          cumulative payload delta whenever cumulative LMC exceeds threshold or breaches structural limits!
         """
-        rel = self.get_release(release_id, airline_id=airline_id)
-        if rel is None:
-            raise SignoffError(f"Release not found: {release_id}")
-
-        ofp = copy.deepcopy(rel["ofp_release"])
         delta_mass = round(pax_delta * 84.0 + cargo_delta_kg + baggage_delta_kg)
-        old_zfw = float(ofp.get("zfw_kg", 0))
-        old_tow = float(ofp.get("tow_kg", 0))
-        old_lw = float(ofp.get("lw_kg", 0))
-        old_underload = float(ofp.get("underload_kg", 0))
+        with self._lock:
+            conn = self._connect_tenant(airline_id)
+            try:
+                with conn:
+                    rel_row = conn.execute("SELECT * FROM releases WHERE release_id = ?", (release_id,)).fetchone()
+                    if rel_row is None:
+                        raise SignoffError(f"Release not found: {release_id}")
+                    if airline_id and str(rel_row["airline_id"]).upper() != airline_id.strip().upper():
+                        raise SignoffError("Tenant isolation violation: release belongs to another airline.")
+                    rel_airline = str(rel_row["airline_id"])
+                    conn.acquire_tenant_lock(f"lmc:{release_id}", rel_airline)
+                    # Re-read under lock to serialize concurrent LMC submissions
+                    rel_row = conn.execute("SELECT * FROM releases WHERE release_id = ?", (release_id,)).fetchone()
+                    assert rel_row is not None
+                    ofp = json.loads(rel_row["ofp_json"])
+                    workflow_obj = json.loads(rel_row["workflow_json"])
+                    prov_obj = json.loads(rel_row["provenance_json"])
+                    code_manifest_obj = json.loads(rel_row["code_manifest_json"] or "{}")
+                    prior = conn.execute(
+                        "SELECT COALESCE(SUM(zfw_delta_kg), 0) AS sum_zfw, "
+                        "COALESCE(SUM(pax_delta), 0) AS sum_pax, "
+                        "COALESCE(SUM(cargo_delta_kg), 0) AS sum_cargo "
+                        "FROM lmc_amendments WHERE release_id = ?",
+                        (release_id,),
+                    ).fetchone()
+                    prior_zfw_delta = round(float(prior["sum_zfw"] or 0.0)) if prior else 0
+                    prior_pax_delta = int(prior["sum_pax"] or 0) if prior else 0
+                    prior_cargo_delta = float(prior["sum_cargo"] or 0.0) if prior else 0.0
 
-        new_zfw = round(old_zfw + delta_mass)
-        new_tow = round(old_tow + delta_mass)
-        new_lw = round(old_lw + delta_mass)
-        new_underload = round(old_underload - delta_mass)
+                    cum_delta_mass = round(prior_zfw_delta + delta_mass)
+                    cum_pax_delta = prior_pax_delta + int(pax_delta)
+                    cum_cargo_bag_delta = prior_cargo_delta + float(cargo_delta_kg + baggage_delta_kg)
 
-        breaches_limit = new_underload < 0
-        exceeds_threshold = abs(delta_mass) > lmc_threshold_kg
-        amendment_triggered = breaches_limit or exceeds_threshold
+                    base_zfw = float(ofp.get("zfw_kg", 0))
+                    base_tow = float(ofp.get("tow_kg", 0))
+                    base_lw = float(ofp.get("lw_kg", 0))
+                    base_underload = float(ofp.get("underload_kg", 0))
 
-        ofp["zfw_kg"] = new_zfw
-        ofp["tow_kg"] = new_tow
-        ofp["lw_kg"] = new_lw
-        ofp["underload_kg"] = new_underload
-        ofp["payload_kg"] = round(float(ofp.get("payload_kg", 0)) + delta_mass)
+                    new_zfw = round(base_zfw + cum_delta_mass)
+                    new_tow = round(base_tow + cum_delta_mass)
+                    new_lw = round(base_lw + cum_delta_mass)
+                    new_underload = round(base_underload - cum_delta_mass)
+
+                    breaches_limit = new_underload < 0
+                    exceeds_threshold = (abs(delta_mass) > lmc_threshold_kg) or (abs(cum_delta_mass) > lmc_threshold_kg)
+                    amendment_triggered = breaches_limit or exceeds_threshold
+
+                    rel_status = str(rel_row["status"] or "").upper()
+                    is_signed = rel_status in ("DISPATCHER_SIGNED", "JOINT_RELEASED")
+                    rel_decision = str(rel_row["decision"])
+                    rel_flight_no = str(rel_row["flight_no"])
+                    rel_dep = str(rel_row["dep_icao"])
+                    rel_dest = str(rel_row["dest_icao"])
+                    rel_ref_utc = rel_row["reference_utc"]
+                    rel_audit_hash = str(rel_row["audit_hash"])
+                    rel_amend_seq = int(rel_row["amendment_seq"] or 0)
+
+                    if not amendment_triggered:
+                        lmc_id = f"LMC-{uuid.uuid4().hex[:10].upper()}"
+                        conn.execute(
+                            """
+                            INSERT INTO lmc_amendments (
+                                lmc_id, airline_id, release_id, pax_delta, cargo_delta_kg,
+                                zfw_delta_kg, new_zfw_kg, new_tow_kg, threshold_kg, actor_id,
+                                pic_reack_required, created_at_utc
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                lmc_id, rel_airline, release_id, int(pax_delta), float(cargo_delta_kg + baggage_delta_kg),
+                                float(delta_mass), float(new_zfw), float(new_tow), float(lmc_threshold_kg),
+                                actor_id, 1 if is_signed else 0, _utc_iso(),
+                            ),
+                        )
+            finally:
+                conn.close()
+
         lmc_record = {
             "pax_delta": pax_delta,
             "cargo_delta_kg": cargo_delta_kg,
             "baggage_delta_kg": baggage_delta_kg,
             "total_delta_kg": delta_mass,
+            "cumulative_delta_kg": cum_delta_mass,
             "reason": reason,
             "applied_at_utc": _utc_iso(),
             "amendment_triggered": amendment_triggered,
             "breaches_limit": breaches_limit,
         }
-        ofp["lmc_applied"] = lmc_record
-        lmc_hist = list(ofp.get("lmc_history") or [])
-        lmc_hist.append(lmc_record)
-        ofp["lmc_history"] = lmc_hist
 
         amended_release: Optional[Dict[str, Any]] = None
         if amendment_triggered:
-            updated_wf = copy.deepcopy(rel["workflow"])
+            ofp["zfw_kg"] = new_zfw
+            ofp["tow_kg"] = new_tow
+            ofp["lw_kg"] = new_lw
+            ofp["underload_kg"] = new_underload
+            ofp["payload_kg"] = round(float(ofp.get("payload_kg", 0)) + cum_delta_mass)
+            ofp["lmc_applied"] = lmc_record
+            lmc_hist = list(ofp.get("lmc_history") or [])
+            lmc_hist.append(lmc_record)
+            ofp["lmc_history"] = lmc_hist
+
+            updated_wf = copy.deepcopy(workflow_obj)
             for node in updated_wf.get("nodes", []):
                 if isinstance(node, dict) and node.get("type") == "PayloadManifest":
                     p = node.setdefault("params", {})
-                    if pax_delta:
-                        p["pax_count"] = max(0, int(p.get("pax_count", 150)) + int(pax_delta))
-                    if cargo_delta_kg:
-                        p["cargo_kg"] = max(0.0, float(p.get("cargo_kg", 2000)) + float(cargo_delta_kg))
-                    if baggage_delta_kg:
-                        p["baggage_kg"] = max(0.0, float(p.get("baggage_kg", 1500)) + float(baggage_delta_kg))
+                    if cum_pax_delta:
+                        p["pax_count"] = max(0, int(p.get("pax_count", 150)) + int(cum_pax_delta))
+                    if cum_cargo_bag_delta:
+                        p["cargo_kg"] = max(0.0, float(p.get("cargo_kg", 2000)) + float(cum_cargo_bag_delta))
 
             recomputed_ofp: Optional[Dict[str, Any]] = None
             recomputed_hash: Optional[str] = None
             recomputed_prov: Optional[List[Dict[str, Any]]] = None
             if callable(recompute_fn):
                 try:
-                    exec_res = recompute_fn(updated_wf, rel["reference_utc"])
+                    exec_res = recompute_fn(updated_wf, rel_ref_utc)
                     for nres in (exec_res.get("results") or {}).values():
                         if nres.get("node_type") == "OFPBuilder":
                             val = (nres.get("outputs") or {}).get("ofp_release")
@@ -799,84 +984,54 @@ class DispatchStore:
                 new_lw = round(float(ofp.get("lw_kg", new_lw)))
                 new_underload = round(float(ofp.get("underload_kg", new_underload)))
             else:
-                new_decision = "NO-GO" if breaches_limit else ("CAUTION" if rel["decision"] == "GO" else rel["decision"])
+                new_decision = "NO-GO" if breaches_limit else ("CAUTION" if rel_decision == "GO" else rel_decision)
                 ofp["decision"] = new_decision
                 new_audit_hash = hashlib.sha256(
-                    f"{rel['audit_hash']}|LMC|{delta_mass}|{new_tow}|{_utc_iso()}".encode("utf-8")
-                ).hexdigest()[:16]
+                    f"{rel_audit_hash}|LMC|{cum_delta_mass}|{new_tow}|{_utc_iso()}".encode("utf-8")
+                ).hexdigest()
                 ofp["audit_hash"] = new_audit_hash
 
             amended_release = self.save_release(
-                flight_no=rel["flight_no"],
-                dep_icao=rel["dep_icao"],
-                dest_icao=rel["dest_icao"],
+                flight_no=rel_flight_no,
+                dep_icao=rel_dep,
+                dest_icao=rel_dest,
                 audit_hash=new_audit_hash,
                 decision=new_decision,
-                reference_utc=rel["reference_utc"],
+                reference_utc=rel_ref_utc,
                 created_by=actor_id,
                 actor_role="DCS_SYSTEM",
                 workflow=updated_wf,
                 ofp_release=ofp,
-                provenance_ledger=recomputed_prov if recomputed_prov is not None else rel["provenance_ledger"],
-                airline_id=rel["airline_id"],
-                code_manifest=rel["code_manifest"],
+                provenance_ledger=recomputed_prov if recomputed_prov is not None else prov_obj,
+                airline_id=rel_airline,
+                code_manifest=code_manifest_obj,
                 parent_release_id=release_id,
-                amendment_seq=int(rel.get("amendment_seq", 0)) + 1,
+                amendment_seq=rel_amend_seq + 1,
             )
-        else:
-            # v8.0 Immutability Guard: NEVER mutate signed/WORM-sealed releases.ofp_json in place!
-            # Record an immutable append-only `lmc_amendments` bulletin instead, requiring PIC re-ack.
-            rel_airline = str(rel["airline_id"])
-            is_signed = str(rel.get("status") or "").upper() in ("DISPATCHER_SIGNED", "JOINT_RELEASED")
-            lmc_id = f"LMC-{uuid.uuid4().hex[:10].upper()}"
-            with self._lock:
-                conn = self._connect_tenant(rel_airline)
-                try:
-                    with conn:
-                        conn.execute(
-                            """
-                            INSERT INTO lmc_amendments (
-                                lmc_id, airline_id, release_id, pax_delta, cargo_delta_kg,
-                                zfw_delta_kg, new_zfw_kg, new_tow_kg, threshold_kg, actor_id,
-                                pic_reack_required, created_at_utc
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                lmc_id, rel_airline, release_id, int(pax_delta), float(cargo_delta_kg + baggage_delta_kg),
-                                float(delta_mass), float(new_zfw), float(new_tow), float(lmc_threshold_kg),
-                                actor_id, 1 if is_signed else 0, _utc_iso(),
-                            ),
-                        )
-                        if not is_signed:
-                            # Unsigned DRAFT may still refresh its working OFP copy
-                            conn.execute(
-                                "UPDATE releases SET ofp_json = ? WHERE release_id = ? AND airline_id = ?",
-                                (json.dumps(ofp, ensure_ascii=False), release_id, rel_airline),
-                            )
-                finally:
-                    conn.close()
 
         result = {
             "release_id": release_id,
             "delta_mass_kg": delta_mass,
+            "cumulative_delta_mass_kg": cum_delta_mass,
+            "cumulative_delta_kg": cum_delta_mass,
             "new_zfw_kg": new_zfw,
             "new_tow_kg": new_tow,
             "new_lw_kg": new_lw,
             "new_underload_kg": new_underload,
             "within_lmc_tolerance": not amendment_triggered,
             "amendment_triggered": amendment_triggered,
-            "immutable_signed_ofp_preserved": bool((not amendment_triggered) and str(rel.get("status") or "").upper() in ("DISPATCHER_SIGNED", "JOINT_RELEASED")),
-            "pic_reack_required": bool((not amendment_triggered) and str(rel.get("status") or "").upper() in ("DISPATCHER_SIGNED", "JOINT_RELEASED")),
+            "immutable_signed_ofp_preserved": bool((not amendment_triggered) and is_signed),
+            "pic_reack_required": bool((not amendment_triggered) and is_signed),
             "recomputed_from_dag": bool(amendment_triggered and callable(recompute_fn)),
             "amended_release_id": amended_release["release_id"] if amended_release else None,
-            "amended_decision": amended_release["decision"] if amended_release else rel["decision"],
+            "amended_decision": amended_release["decision"] if amended_release else rel_decision,
         }
         self._record_occ_event(
-            airline_id=rel["airline_id"],
+            airline_id=rel_airline,
             release_id=amended_release["release_id"] if amended_release else release_id,
             source_system="DCS_LMC",
             event_type="LMC_AMENDED_RELEASE" if amendment_triggered else "LMC_WITHIN_LIMIT",
-            payload={"pax_delta": pax_delta, "cargo_delta_kg": cargo_delta_kg, "baggage_delta_kg": baggage_delta_kg, "reason": reason},
+            payload={"pax_delta": pax_delta, "cargo_delta_kg": cargo_delta_kg, "baggage_delta_kg": baggage_delta_kg, "cumulative_delta_kg": cum_delta_mass, "reason": reason},
             processed_result=result,
         )
         return result
@@ -895,14 +1050,21 @@ class DispatchStore:
         due_days: int = 10,
         airline_id: str = "DEFAULT",
         actor_id: str = "ME_SYSTEM",
+        wo_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Ingest dynamic M&E MEL/CDL defect work order for a specific tail registration."""
+        """
+        Ingest or update (including CLOSED/CLEARED) dynamic M&E MEL/CDL defect work order for a tail.
+        - Passing an existing `wo_id` updates that work order in place via `ON CONFLICT(wo_id) DO UPDATE`.
+        - Closing an OPEN work order without passing `wo_id` matches the open work order for `(airline_id, aircraft_reg, mel_code)`.
+        """
         now_dt = _utc_now()
         now = _utc_iso(now_dt)
-        due = _utc_iso(now_dt + timedelta(days=max(1, int(due_days))))
+        # CCAR-121 / MMEL calendar day rule: starts 00:00 UTC the day AFTER discovery!
+        next_day_midnight = datetime(now_dt.year, now_dt.month, now_dt.day, tzinfo=timezone.utc) + timedelta(days=1)
+        due = _utc_iso(next_day_midnight + timedelta(days=max(1, int(due_days))))
         reg = aircraft_reg.strip().upper()
+        code = mel_code.strip().upper()
         tenant = airline_id.strip().upper() or "DEFAULT"
-        wo_id = f"WO-{reg}-{uuid.uuid4().hex[:6].upper()}"
         st = status.strip().upper()
 
         impacted_releases: List[str] = []
@@ -910,17 +1072,32 @@ class DispatchStore:
             conn = self._connect_tenant(airline_id)
             try:
                 with conn:
+                    resolved_wo_id = (wo_id or "").strip().upper()
+                    if not resolved_wo_id and st in ("CLOSED", "CLEARED", "RECTIFIED"):
+                        match = conn.execute(
+                            "SELECT wo_id FROM occ_work_orders WHERE airline_id = ? AND aircraft_reg = ? AND mel_code = ? AND status = 'OPEN' ORDER BY opened_at_utc DESC LIMIT 1",
+                            (tenant, reg, code),
+                        ).fetchone()
+                        if match is not None:
+                            resolved_wo_id = str(match["wo_id"])
+                    if not resolved_wo_id:
+                        resolved_wo_id = f"WO-{reg}-{uuid.uuid4().hex[:6].upper()}"
+
                     conn.execute(
                         """
                         INSERT INTO occ_work_orders (
                             wo_id, airline_id, aircraft_reg, mel_code, item_type, category,
                             status, opened_at_utc, due_at_utc, description
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(wo_id) DO UPDATE SET
+                            status = excluded.status,
+                            category = excluded.category,
+                            due_at_utc = excluded.due_at_utc,
+                            description = CASE WHEN excluded.description <> '' THEN excluded.description ELSE occ_work_orders.description END
                         """,
-                        (wo_id, tenant, reg, mel_code.strip().upper(), item_type.strip().upper(), category.strip().upper(), st, now, due, description),
+                        (resolved_wo_id, tenant, reg, code, item_type.strip().upper(), category.strip().upper(), st, now, due, description),
                     )
                     if st == "OPEN":
-                        # Flag any non-departed releases for this tail as requiring MEL/CDL amendment
                         rows = conn.execute(
                             """
                             SELECT release_id FROM releases
@@ -939,10 +1116,10 @@ class DispatchStore:
                 conn.close()
 
         res = {
-            "wo_id": wo_id,
+            "wo_id": resolved_wo_id,
             "airline_id": tenant,
             "aircraft_reg": reg,
-            "mel_code": mel_code.strip().upper(),
+            "mel_code": code,
             "item_type": item_type.strip().upper(),
             "category": category.strip().upper(),
             "status": st,
@@ -955,7 +1132,7 @@ class DispatchStore:
             release_id=impacted_releases[0] if impacted_releases else None,
             source_system="ME_WORK_ORDER",
             event_type=f"ME_{item_type.upper()}_{st}",
-            payload={"aircraft_reg": reg, "mel_code": mel_code, "description": description},
+            payload={"wo_id": resolved_wo_id, "aircraft_reg": reg, "mel_code": code, "description": description},
             processed_result=res,
         )
         return res
@@ -1767,19 +1944,29 @@ class DispatchStore:
         self,
         *,
         cycle_id: str,
-        effective_from_utc: str,
-        effective_until_utc: str,
-        payload: Dict[str, Any],
+        effective_from_utc: Optional[str] = None,
+        effective_until_utc: Optional[str] = None,
+        payload: Optional[Dict[str, Any]] = None,
         provider: str = "arinc424_132",
+        # Aliases accepted by API & AIRACDualCycleManager (P0-01 signature unification)
+        effective_utc: Optional[str] = None,
+        expires_utc: Optional[str] = None,
+        navdata: Optional[Dict[str, Any]] = None,
+        actor_id: str = "system",
+        airline_id: str = "DEFAULT",
     ) -> Dict[str, Any]:
         from aeroflow.integrity.do200b import compute_crc32_hex
 
         cid = cycle_id.strip().upper()
-        raw_str = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        eff_from = (effective_from_utc or effective_utc or _utc_iso()).strip()
+        eff_until = (effective_until_utc or expires_utc or eff_from).strip()
+        data_obj = payload if payload is not None else (navdata if navdata is not None else {})
+        raw_str = json.dumps(data_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         raw_bytes = raw_str.encode("utf-8")
         crc32_hex = compute_crc32_hex(raw_bytes)
         sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
-        rec_count = int(payload.get("record_count") or len(payload.get("waypoints") or {}))
+        meta_obj = data_obj.get("_meta") if isinstance(data_obj.get("_meta"), dict) else {}
+        rec_count = int(data_obj.get("record_count") or meta_obj.get("parsed_records") or len(data_obj.get("waypoints") or {}))
         now = _utc_iso()
         with self._lock:
             conn = self._connect()
@@ -1802,22 +1989,40 @@ class DispatchStore:
                             payload_json = excluded.payload_json,
                             staged_at_utc = excluded.staged_at_utc
                         """,
-                        (cid, effective_from_utc, effective_until_utc, crc32_hex, sha256_hex, rec_count, provider, raw_str, now),
+                        (cid, eff_from, eff_until, crc32_hex, sha256_hex, rec_count, provider, raw_str, now),
                     )
             finally:
                 conn.close()
+        self.log_audit_event(
+            event_type="AIRAC_CYCLE_STAGED",
+            actor_id=actor_id,
+            actor_role="PLATFORM_ADMIN",
+            resource_id=cid,
+            airline_id=airline_id,
+            summary=f"Staged AIRAC {cid} ({rec_count} records, CRC32={crc32_hex})",
+            metadata={"cycle_id": cid, "effective_from_utc": eff_from, "effective_until_utc": eff_until, "crc32_hex": crc32_hex},
+        )
         return {
             "cycle_id": cid,
             "state": "STAGED",
-            "effective_from_utc": effective_from_utc,
-            "effective_until_utc": effective_until_utc,
+            "effective_from_utc": eff_from,
+            "effective_until_utc": eff_until,
+            "effective_utc": eff_from,
+            "expires_utc": eff_until,
             "crc32_hex": crc32_hex,
             "sha256_hex": sha256_hex,
             "record_count": rec_count,
             "provider": provider,
         }
 
-    def activate_airac_cycle(self, cycle_id: str) -> Dict[str, Any]:
+    def activate_airac_cycle(
+        self,
+        cycle_id: str,
+        *,
+        actor_id: str = "system",
+        airline_id: str = "DEFAULT",
+    ) -> Dict[str, Any]:
+        """Atomically promote staged AIRAC cycle AND update navdata snapshot inside one DB transaction."""
         from aeroflow.integrity.do200b import compute_crc32_hex
 
         cid = cycle_id.strip().upper()
@@ -1829,29 +2034,53 @@ class DispatchStore:
                     row = conn.execute("SELECT * FROM airac_cycles WHERE cycle_id = ?", (cid,)).fetchone()
                     if row is None:
                         raise KeyError(f"AIRAC cycle '{cid}' is not staged.")
-                    raw_bytes = str(row["payload_json"]).encode("utf-8")
+                    raw_str = str(row["payload_json"])
+                    raw_bytes = raw_str.encode("utf-8")
                     if compute_crc32_hex(raw_bytes) != str(row["crc32_hex"]):
                         raise RuntimeError(f"DO-200B CRC32 mismatch on staged AIRAC cycle '{cid}' — cutover aborted.")
                     conn.execute("UPDATE airac_cycles SET state = 'ARCHIVED' WHERE state = 'ACTIVE'")
                     conn.execute("UPDATE airac_cycles SET state = 'ACTIVE', activated_at_utc = ? WHERE cycle_id = ?", (now, cid))
-                    payload = json.loads(row["payload_json"])
+                    snap_meta = {
+                        "provider": str(row["provider"]),
+                        "mode": "ARINC424_132_ACTIVE_CYCLE",
+                        "airac_cycle": cid,
+                        "dataset_version": f"ARINC424-{cid}-{str(row['crc32_hex'])}",
+                        "content_sha256": str(row["sha256_hex"]),
+                        "crc32_hex": str(row["crc32_hex"]),
+                        "synced_at_utc": now,
+                    }
+                    conn.execute(
+                        """
+                        INSERT INTO dataset_snapshots (dataset_name, dataset_version, content_sha256, meta_json, payload_json, updated_at_utc)
+                        VALUES ('navdata', ?, ?, ?, ?, ?)
+                        ON CONFLICT(dataset_name) DO UPDATE SET
+                            dataset_version = excluded.dataset_version,
+                            content_sha256 = excluded.content_sha256,
+                            meta_json = excluded.meta_json,
+                            payload_json = excluded.payload_json,
+                            updated_at_utc = excluded.updated_at_utc
+                        """,
+                        (
+                            snap_meta["dataset_version"],
+                            snap_meta["content_sha256"],
+                            json.dumps(snap_meta, ensure_ascii=False),
+                            raw_str,
+                            now,
+                        ),
+                    )
+                    crc32_hex = str(row["crc32_hex"])
             finally:
                 conn.close()
-        # Synchronize activated AIRAC into navdata snapshot atomically
-        self.save_dataset_snapshot(
-            "navdata",
-            payload,
-            {
-                "provider": str(row["provider"]),
-                "mode": "ARINC424_132_ACTIVE_CYCLE",
-                "airac_cycle": cid,
-                "dataset_version": f"ARINC424-{cid}-{str(row['crc32_hex'])}",
-                "content_sha256": str(row["sha256_hex"])[:16],
-                "crc32_hex": str(row["crc32_hex"]),
-                "synced_at_utc": now,
-            },
+        self.log_audit_event(
+            event_type="AIRAC_CYCLE_ACTIVATED",
+            actor_id=actor_id,
+            actor_role="PLATFORM_ADMIN",
+            resource_id=cid,
+            airline_id=airline_id,
+            summary=f"Atomically activated AIRAC {cid} (CRC32={crc32_hex})",
+            metadata={"cycle_id": cid, "crc32_hex": crc32_hex, "activated_at_utc": now},
         )
-        return {"cycle_id": cid, "state": "ACTIVE", "crc32_hex": str(row["crc32_hex"]), "activated_at_utc": now}
+        return {"cycle_id": cid, "state": "ACTIVE", "crc32_hex": crc32_hex, "activated_at_utc": now}
 
     def list_airac_cycles(self) -> List[Dict[str, Any]]:
         with self._lock:
@@ -1911,10 +2140,17 @@ class DispatchStore:
             finally:
                 conn.close()
 
-    def list_fleet_timeline(self, airline_id: str = "DEFAULT", limit: int = 50) -> List[Dict[str, Any]]:
+    def list_fleet_timeline(
+        self,
+        airline_id: str = "DEFAULT",
+        limit: int = 50,
+        *,
+        active_only: bool = False,
+    ) -> List[Dict[str, Any]]:
         """
-        Real DB-backed OCC 24H Fleet Timeline (replaces fake hardcoded AFL101..AFL106 Gantt rows).
-        Joins latest version per flight from `releases` with active AFTN CTOT and EFB acknowledgement status.
+        Real DB-backed OCC 24H Fleet Timeline (v9.0):
+        Uses indexed STD/DOF/runway/alternate columns (falling back to rwy_perf.dep_runway_ident/dest_runway_ident),
+        deduplicates by (flight_no, dof_utc), and joins latest AFTN CTOT & EFB status.
         """
         aid = (airline_id or "DEFAULT").strip().upper()
         with self._lock:
@@ -1924,22 +2160,29 @@ class DispatchStore:
                     rel_rows = conn.execute(
                         """
                         SELECT release_id, flight_no, aircraft_reg, dep_icao, dest_icao, version,
-                               decision, status, lifecycle_state, reference_utc, created_at_utc, ofp_json
+                               decision, status, lifecycle_state, reference_utc, created_at_utc,
+                               std_utc, dof_utc, dep_rwy, dest_rwy, altn1_icao, altn2_icao,
+                               to_altn_icao, dest1_icao, etops_altns_json, ofp_json
                         FROM releases
                         WHERE airline_id = ?
-                        ORDER BY created_at_utc DESC
+                        ORDER BY created_at_utc DESC, version DESC
                         LIMIT ?
                         """,
-                        (aid, min(200, max(10, int(limit) * 3))),
+                        (aid, min(250, max(10, int(limit) * 3))),
                     ).fetchall()
-                    aftn_rows = conn.execute(
-                        "SELECT release_id, state, ctot_utc, eobt_utc FROM aftn_filings WHERE airline_id = ? ORDER BY updated_at_utc DESC",
-                        (aid,),
-                    ).fetchall()
-                    efb_rows = conn.execute(
-                        "SELECT release_id, status, measured_fob_kg FROM efb_packages WHERE airline_id = ? ORDER BY created_at_utc DESC",
-                        (aid,),
-                    ).fetchall()
+                    rel_ids = [str(r["release_id"]) for r in rel_rows]
+                    aftn_rows = []
+                    efb_rows = []
+                    if rel_ids:
+                        ph = ",".join("?" for _ in rel_ids)
+                        aftn_rows = conn.execute(
+                            f"SELECT release_id, state, ctot_utc, eobt_utc FROM aftn_filings WHERE airline_id = ? AND release_id IN ({ph}) ORDER BY updated_at_utc DESC",
+                            (aid, *rel_ids),
+                        ).fetchall()
+                        efb_rows = conn.execute(
+                            f"SELECT release_id, status, measured_fob_kg FROM efb_packages WHERE airline_id = ? AND release_id IN ({ph}) ORDER BY created_at_utc DESC",
+                            (aid, *rel_ids),
+                        ).fetchall()
             finally:
                 conn.close()
 
@@ -1952,16 +2195,40 @@ class DispatchStore:
             if e["release_id"] and e["release_id"] not in efb_by_rel:
                 efb_by_rel[str(e["release_id"])] = dict(e)
 
-        seen_flights: set[str] = set()
+        seen_legs: set[Tuple[str, str]] = set()
         timeline: List[Dict[str, Any]] = []
         for r in rel_rows:
-            fn = str(r["flight_no"])
-            if fn in seen_flights:
+            lc = str(r["lifecycle_state"] or "").upper()
+            if lc == "AMENDED_SUPERSEDED":
                 continue
-            seen_flights.add(fn)
+            if active_only and lc in ("COMPLETED", "ARRIVED", "CANCELLED"):
+                continue
+            fn = str(r["flight_no"])
+            std_raw = str(r["std_utc"] or r["reference_utc"] or r["created_at_utc"] or "")
+            dof = str(r["dof_utc"] or std_raw[:10])
+            leg_key = (fn, dof)
+            if leg_key in seen_legs:
+                continue
+            seen_legs.add(leg_key)
+
             ofp = json.loads(r["ofp_json"] or "{}")
-            ref_dt = _parse_iso(r["reference_utc"]) or _parse_iso(r["created_at_utc"]) or _utc_now()
-            std_hr = round(ref_dt.hour + ref_dt.minute / 60.0, 2)
+            rwy_perf = ofp.get("rwy_perf") if isinstance(ofp.get("rwy_perf"), dict) else {}
+            redisp = ofp.get("redispatch") if isinstance(ofp.get("redispatch"), dict) else {}
+            dep_rwy = str(r["dep_rwy"] or ofp.get("dep_runway") or rwy_perf.get("dep_runway_ident") or "").strip().upper()
+            dest_rwy = str(r["dest_rwy"] or ofp.get("dest_runway") or rwy_perf.get("dest_runway_ident") or "").strip().upper()
+            altn1 = str(r["altn1_icao"] or ofp.get("altn_icao") or "").strip().upper()
+            altn2 = str(r["altn2_icao"] or ofp.get("altn2_icao") or "").strip().upper()
+            to_altn = str(r["to_altn_icao"] or ofp.get("takeoff_altn_icao") or "").strip().upper()
+            dest1 = str(r["dest1_icao"] or ofp.get("dest1_icao") or redisp.get("dest1_icao") or "").strip().upper()
+            try:
+                etops_altns = json.loads(r["etops_altns_json"] or "[]")
+            except Exception:
+                etops_altns = []
+            if not etops_altns and isinstance(ofp.get("etops_alternates"), list):
+                etops_altns = [str(x).strip().upper() for x in ofp["etops_alternates"] if str(x).strip()]
+
+            std_dt = _parse_iso(std_raw) or _parse_iso(r["reference_utc"]) or _parse_iso(r["created_at_utc"]) or _utc_now()
+            std_hr = round(std_dt.hour + std_dt.minute / 60.0, 2)
             eet_min = float(ofp.get("eet_min") or 120.0)
             dur_hr = round(max(0.5, eet_min / 60.0), 2)
             rid = str(r["release_id"])
@@ -1971,16 +2238,22 @@ class DispatchStore:
                 {
                     "release_id": rid,
                     "flight_no": fn,
+                    "dof_utc": dof,
+                    "std_utc": std_raw,
                     "aircraft_reg": str(r["aircraft_reg"] or ofp.get("registration") or ""),
                     "dep_icao": str(r["dep_icao"]),
                     "dest_icao": str(r["dest_icao"]),
-                    "altn_icao": str(ofp.get("altn_icao") or ""),
-                    "dep_runway": str(ofp.get("dep_runway") or ""),
-                    "dest_runway": str(ofp.get("dest_runway") or ""),
+                    "altn_icao": altn1,
+                    "altn2_icao": altn2,
+                    "takeoff_altn_icao": to_altn,
+                    "dest1_icao": dest1,
+                    "etops_alternates": etops_altns,
+                    "dep_runway": dep_rwy,
+                    "dest_runway": dest_rwy,
                     "version": int(r["version"]),
                     "decision": str(r["decision"]),
                     "status": str(r["status"]),
-                    "lifecycle_state": str(r["lifecycle_state"]),
+                    "lifecycle_state": lc,
                     "std_utc_hr": std_hr,
                     "duration_hr": dur_hr,
                     "eet_min": round(eet_min),
@@ -2005,32 +2278,62 @@ class DispatchStore:
         aircraft_reg: str = "",
     ) -> Dict[str, Any]:
         """
-        Fleet-level Blast Radius Analyzer (v8.0):
-        Given an impacted airport/runway (e.g. NOTAM closing ZBAA 36R) or tail registration
-        (new M&E MEL defect), identifies all active/planned flights for this tenant requiring re-dispatch.
+        Fleet-level Blast Radius Analyzer (v9.0):
+        Matches ONLY active/non-completed flights across departure, destination, ALL alternate classes
+        (altn1, altn2, takeoff_altn, redispatch dest1, ETOPS alternates), exact selected runway ends
+        (splitting bidirectional closures like '18L/36R'), and tail registration.
         """
         apt = (airport_icao or "").strip().upper()
-        rwy = (runway_ident or "").strip().upper()
+        rwy_tokens = {tok.strip().upper() for tok in (runway_ident or "").split("/") if tok.strip()}
         reg = (aircraft_reg or "").strip().upper()
-        fleet = self.list_fleet_timeline(airline_id=airline_id, limit=100)
+        fleet = self.list_fleet_timeline(airline_id=airline_id, limit=150, active_only=True)
         impacted: List[Dict[str, Any]] = []
         for f in fleet:
             reasons: List[str] = []
-            if apt and apt in (f["dep_icao"], f["dest_icao"], f["altn_icao"]):
-                if rwy:
-                    if (apt == f["dep_icao"] and f["dep_runway"] == rwy) or (apt == f["dest_icao"] and f["dest_runway"] == rwy) or not (f["dep_runway"] or f["dest_runway"]):
-                        reasons.append(f"Selected runway {apt}/{rwy} impacted")
-                    else:
-                        reasons.append(f"Aerodrome {apt} active (alternate runway {rwy} closed)")
+            altn_slots: List[Tuple[str, str]] = [
+                ("ALTN1", f["altn_icao"]),
+                ("ALTN2", f.get("altn2_icao", "")),
+                ("TAKEOFF_ALTN", f.get("takeoff_altn_icao", "")),
+                ("REDISPATCH_DEST1", f.get("dest1_icao", "")),
+            ]
+            for ea in f.get("etops_alternates") or []:
+                altn_slots.append(("ETOPS_ALTN", str(ea).upper()))
+
+            touched_roles: List[str] = []
+            if apt and apt == f["dep_icao"]:
+                touched_roles.append("DEP")
+            if apt and apt == f["dest_icao"]:
+                touched_roles.append("DEST")
+            for role_lbl, code in altn_slots:
+                if apt and code and apt == code:
+                    touched_roles.append(role_lbl)
+
+            if apt and touched_roles:
+                if rwy_tokens:
+                    dep_rwy = f.get("dep_runway", "")
+                    dest_rwy = f.get("dest_runway", "")
+                    rwy_hit = False
+                    if "DEP" in touched_roles and dep_rwy and dep_rwy in rwy_tokens:
+                        reasons.append(f"Selected departure runway {apt}/{dep_rwy} closed/impacted")
+                        rwy_hit = True
+                    if "DEST" in touched_roles and dest_rwy and dest_rwy in rwy_tokens:
+                        reasons.append(f"Selected arrival runway {apt}/{dest_rwy} closed/impacted")
+                        rwy_hit = True
+                    if any(r not in ("DEP", "DEST") for r in touched_roles):
+                        alt_roles = [r for r in touched_roles if r not in ("DEP", "DEST")]
+                        reasons.append(f"Alternate aerodrome {apt} ({'/'.join(alt_roles)}) runway {'/'.join(sorted(rwy_tokens))} impacted")
+                        rwy_hit = True
+                    if not rwy_hit and (("DEP" in touched_roles and not dep_rwy) or ("DEST" in touched_roles and not dest_rwy)):
+                        reasons.append(f"Aerodrome {apt} active (selected runway unrecorded; manual check for {'/'.join(sorted(rwy_tokens))})")
                 else:
-                    reasons.append(f"Aerodrome {apt} in flight plan ({f['dep_icao']}->{f['dest_icao']})")
+                    reasons.append(f"Aerodrome {apt} in flight plan ({'/'.join(touched_roles)}: {f['dep_icao']}->{f['dest_icao']})")
             if reg and f["aircraft_reg"].upper() == reg:
                 reasons.append(f"Tail {reg} MEL/CDL defect")
             if reasons:
                 impacted.append({**f, "impact_reasons": reasons, "recompute_recommended": True})
         return {
             "airline_id": (airline_id or "DEFAULT").strip().upper(),
-            "query": {"airport_icao": apt, "runway_ident": rwy, "aircraft_reg": reg},
+            "query": {"airport_icao": apt, "runway_ident": (runway_ident or "").strip().upper(), "aircraft_reg": reg},
             "total_active_flights": len(fleet),
             "impacted_count": len(impacted),
             "impacted_flights": impacted,

@@ -156,7 +156,25 @@ class OpenMeteoUpperAirAdapter:
 
         wafs = WAFSGRIB2Adapter()
         if wafs.is_available():
-            return wafs.sample_route_from_grib2(points, cruise_fl, step_levels=step_levels)
+            wafs_res = wafs.sample_route_from_grib2(
+                points,
+                cruise_fl,
+                step_levels=step_levels,
+                reference_utc=iso_utc(reference_utc),
+            )
+            # Populate climb/descent profiles from low/mid-level samples if present so climb/descent wind != 0 kt
+            if wafs_res.get("available") and wafs_res.get("samples"):
+                s0 = wafs_res["samples"][0]
+                s_last = wafs_res["samples"][-1]
+                wafs_res.setdefault(
+                    "climb_profile",
+                    [{"fl": fl_c, "wind_dir_deg": s0["wind_dir_deg"], "wind_speed_kt": round(s0["wind_speed_kt"] * (fl_c / max(cruise_fl, 100)), 1)} for fl_c in (100, 200, 260)],
+                )
+                wafs_res.setdefault(
+                    "descent_profile",
+                    [{"fl": fl_d, "wind_dir_deg": s_last["wind_dir_deg"], "wind_speed_kt": round(s_last["wind_speed_kt"] * (fl_d / max(cruise_fl, 100)), 1)} for fl_d in (260, 200, 100)],
+                )
+            return wafs_res
 
         if not points:
             return {
@@ -192,7 +210,7 @@ class OpenMeteoUpperAirAdapter:
                         observed_at_utc=p["forecast_time_utc"],
                         dataset_version=cached["dataset_version"],
                         content_sha256=cached["content_sha256"],
-                        detail=f"Cached 4D GFS 8-level profile ({len(p['samples'])} fixes @ FL{cruise_fl})",
+                        detail=f"Cached 4D GFS 9-level profile ({len(p['samples'])} fixes @ FL{cruise_fl})",
                     ),
                 }
 
@@ -225,10 +243,8 @@ class OpenMeteoUpperAirAdapter:
                 f"{base_url}?latitude={lats}&longitude={lons}"
                 f"&hourly={vars_csv}&wind_speed_unit=kn&forecast_days=2&timezone=GMT"
             )
-            if api_key:
-                url += f"&apikey={api_key}"
-
-            raw = http_get_text(url, timeout_sec=12.0)
+            req_headers = {"X-API-Key": api_key, "Authorization": f"Bearer {api_key}"} if api_key else None
+            raw = http_get_text(url, timeout_sec=12.0, headers=req_headers)
             parsed = json.loads(raw)
             items = parsed if isinstance(parsed, list) else [parsed]
 

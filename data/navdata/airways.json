@@ -14,7 +14,7 @@
     "ZSNJ": { "ident": "ZSNJ", "type": "APT", "lat": 31.7350, "lon": 118.8659, "mora_ft": 3800, "fir": "ZSHA" },
     "ZGGG": { "ident": "ZGGG", "type": "APT", "lat": 23.3924, "lon": 113.2988, "mora_ft": 5200, "fir": "ZGZU" },
     "ZGSZ": { "ident": "ZGSZ", "type": "APT", "lat": 22.6393, "lon": 113.8107, "mora_ft": 4800, "fir": "ZGZU" },
-    "VHHH": { "ident": "VHHH", "type": "APT", "lat": 22.3089, "lon": 113.9146, "mora_ft": 5000, "fir": "ZGZU" },
+    "VHHH": { "ident": "VHHH", "type": "APT", "lat": 22.3089, "lon": 113.9146, "mora_ft": 5000, "fir": "VHHK" },
     "ZUUU": { "ident": "ZUUU", "type": "APT", "lat": 30.5785, "lon": 103.9471, "mora_ft": 12500, "fir": "ZPKM" },
     "ZUCK": { "ident": "ZUCK", "type": "APT", "lat": 29.7192, "lon": 106.6417, "mora_ft": 9200, "fir": "ZPKM" },
     "ZULS": { "ident": "ZULS", "type": "APT", "lat": 29.2978, "lon": 90.9119, "mora_ft": 22500, "fir": "ZPKM" },
@@ -74,8 +74,8 @@
     "MIDP1": { "ident": "MIDP1", "type": "FIX", "lat": 31.0000, "lon": 166.0000, "mora_ft": 6500, "fir": "RJJJ" },
     "MIDP2": { "ident": "MIDP2", "type": "FIX", "lat": 24.0000, "lon": -162.0000,"mora_ft": 6500, "fir": "KZOA" },
     "ADK":   { "ident": "ADK",   "type": "VOR", "lat": 51.8780, "lon": -176.6460,"mora_ft": 9000, "fir": "PAZA" },
-    "SEA":   { "ident": "SEA",   "type": "VOR", "lat": 47.4354, "lon": -122.3096,"mora_ft": 12000, "fir": "KZLA" },
-    "SFO":   { "ident": "SFO",   "type": "VOR", "lat": 37.6195, "lon": -122.3739,"mora_ft": 8500, "fir": "KZLA" }
+    "SEA":   { "ident": "SEA",   "type": "VOR", "lat": 47.4354, "lon": -122.3096,"mora_ft": 12000, "fir": "KZSE" },
+    "SFO":   { "ident": "SFO",   "type": "VOR", "lat": 37.6195, "lon": -122.3739,"mora_ft": 8500, "fir": "KZOA" }
   },
   "airways": [
     { "airway": "W40",  "from": "ZBAA",  "to": "LADIX", "path_terminator": "CF", "min_fl": 100, "max_fl": 411, "pbn": "RNAV1", "fir": "ZBPE" },
@@ -133,18 +133,18 @@
     { "airway": "NOPAC", "from": "COMET", "to": "NOPAC1","path_terminator": "TF", "min_fl": 290, "max_fl": 430, "pbn": "RNP4",  "fir": "UHPP" },
     { "airway": "NOPAC", "from": "NOPAC1","to": "NOPAC2","path_terminator": "TF", "min_fl": 290, "max_fl": 430, "pbn": "RNP4",  "fir": "PAZA" },
     { "airway": "NOPAC", "from": "NOPAC2","to": "PANC",  "path_terminator": "TF", "min_fl": 290, "max_fl": 430, "pbn": "RNP4",  "fir": "PAZA" },
-    { "airway": "J501",  "from": "PANC",  "to": "SEA",   "path_terminator": "TF", "min_fl": 290, "max_fl": 430, "pbn": "RNAV1", "fir": "KZLA" },
-    { "airway": "Q1",    "from": "SEA",   "to": "SFO",   "path_terminator": "TF", "min_fl": 290, "max_fl": 430, "pbn": "RNAV1", "fir": "KZLA" },
+    { "airway": "J501",  "from": "PANC",  "to": "SEA",   "path_terminator": "TF", "min_fl": 290, "max_fl": 430, "pbn": "RNAV1", "fir": "KZSE" },
+    { "airway": "Q1",    "from": "SEA",   "to": "SFO",   "path_terminator": "TF", "min_fl": 290, "max_fl": 430, "pbn": "RNAV1", "fir": "KZOA" },
     { "airway": "Q1",    "from": "SFO",   "to": "KLAX",  "path_terminator": "RF", "min_fl": 150, "max_fl": 430, "pbn": "RNAV1", "fir": "KZLA" },
 
     { "airway": "PACOTM","from": "COMET", "to": "MIDP1", "path_terminator": "TF", "min_fl": 290, "max_fl": 430, "pbn": "RNP4",  "fir": "RJJJ", "cdr": {"type": "CDR2", "open_utc_hour": 0, "close_utc_hour": 24} },
     { "airway": "PACOTM","from": "MIDP1", "to": "MIDP2", "path_terminator": "TF", "min_fl": 290, "max_fl": 430, "pbn": "RNP4",  "fir": "KZOA" },
-    { "airway": "PACOTM","from": "MIDP2", "to": "SFO",   "path_terminator": "TF", "min_fl": 290, "max_fl": 430, "pbn": "RNP4",  "fir": "KZLA" },
+    { "airway": "PACOTM","from": "MIDP2", "to": "SFO",   "path_terminator": "TF", "min_fl": 290, "max_fl": 430, "pbn": "RNP4",  "fir": "KZOA" },
 
     { "airway": "PACOTS","from": "COMET", "to": "PACOT1","path_terminator": "TF", "min_fl": 290, "max_fl": 430, "pbn": "RNP4",  "fir": "RJJJ", "cdr": {"type": "CDR2", "open_utc_hour": 0, "close_utc_hour": 24} },
     { "airway": "PACOTS","from": "PACOT1","to": "PACOT2","path_terminator": "TF", "min_fl": 290, "max_fl": 430, "pbn": "RNP4",  "fir": "KZOA" },
     { "airway": "PACOTS","from": "PACOT2","to": "PACOT3","path_terminator": "TF", "min_fl": 290, "max_fl": 430, "pbn": "RNP4",  "fir": "KZOA" },
-    { "airway": "PACOTS","from": "PACOT3","to": "SFO",   "path_terminator": "TF", "min_fl": 290, "max_fl": 430, "pbn": "RNP4",  "fir": "KZLA" }
+    { "airway": "PACOTS","from": "PACOT3","to": "SFO",   "path_terminator": "TF", "min_fl": 290, "max_fl": 430, "pbn": "RNP4",  "fir": "KZOA" }
   ],
   "rad_rules": [
     {

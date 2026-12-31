@@ -617,7 +617,7 @@ class TestV3CCAR121OpsLoopAndFPL(unittest.TestCase):
     def test_cdl_fairing_missing_stacks_drag_penalty_without_blocking_legal_dispatch(self) -> None:
         wf = _load_preset("01_trunk_standard_zbaa_zsss.json")
         ac_id = _node_by_type(wf, "AircraftConfig")["id"]
-        wf["nodes"].append({"id": "cdl_1", "type": "MELDeviation", "position": {"x": 300, "y": 100}, "params": {"mel_id": "CDL-57-10-01", "enabled": True}})
+        wf["nodes"].append({"id": "cdl_1", "type": "MELDeviation", "position": {"x": 300, "y": 100}, "params": {"mel_id": "CDL-57-10-01", "enabled": True, "om_verified": True}})
         # Rewire aircraft edges through cdl_1
         for e in wf["edges"]:
             if e["source"] == ac_id and e["source_port"] == "aircraft":

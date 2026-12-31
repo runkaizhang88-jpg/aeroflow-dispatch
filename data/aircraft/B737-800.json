@@ -1,12 +1,13 @@
 {
   "code": "B737-800",
-  "name": "Boeing 737-800 (CFM56-7B26)",
+  "name": "Boeing 737-800 (CFM56-7B27)",
   "wake_category": "M",
   "seats": 168,
   "limits": {
     "oew_kg": 41413,
     "mzfw_kg": 62730,
     "mtow_kg": 79015,
+    "mrw_kg": 79242,
     "mlw_kg": 66360,
     "max_fuel_kg": 20890,
     "max_cruise_fl": 410,
@@ -14,7 +15,9 @@
     "min_runway_m": 2200,
     "max_crosswind_dry_kt": 33,
     "max_crosswind_wet_kt": 25,
-    "max_tailwind_kt": 10
+    "max_tailwind_kt": 10,
+    "etops_certified_min": 120,
+    "cargo_fire_suppression_min": 135
   },
   "performance": {
     "mach_lrc": 0.775,
@@ -57,8 +60,8 @@
       "aft_cabin_arm_m": 24.0,
       "fwd_cargo_arm_m": 11.2,
       "aft_cargo_arm_m": 22.8,
-      "wing_fuel_arm_m": 16.65,
-      "center_fuel_arm_m": 16.15,
+      "wing_fuel_arm_m": 16.95,
+      "center_fuel_arm_m": 16.60,
       "wing_tank_cap_kg": 7830
     },
     "envelope_polygon": [

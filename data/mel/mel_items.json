@@ -158,5 +158,36 @@
       "mtow_penalty_kg": 350,
       "operational_note": "CDL minor fairing loss requires +1.5% fuel factor and weight decrement."
     }
+  },
+  "MEL-30-11-01": {
+    "id": "MEL-30-11-01",
+    "kind": "MEL",
+    "title": "ATA 30-11-01 · Wing / Engine Anti-Ice Valve Inoperative",
+    "ata": "ATA 30",
+    "category": "CAT C (10d)",
+    "cat_days": 10,
+    "summary": "Operations into known or forecast icing prohibited; Flex/Assumed-Temp takeoff prohibited.",
+    "procedures": ["(O) Verify zero icing conditions at DEP/DEST/enroute; use full TOGA takeoff thrust.", "(M) Lock affected anti-ice valve closed and placard overhead panel."],
+    "conflicts_with": [],
+    "penalties": {
+      "forbid_icing": true,
+      "forbid_flex_takeoff": true,
+      "operational_note": "Aircraft prohibited from flight into known or forecast icing conditions; no Flex derate."
+    }
+  },
+  "MEL-73-21-01": {
+    "id": "MEL-73-21-01",
+    "kind": "MEL",
+    "title": "ATA 73-21-01 · Assumed-Temperature Flex Thrust Rating Inoperative",
+    "ata": "ATA 73",
+    "category": "CAT C (10d)",
+    "cat_days": 10,
+    "summary": "Flex / Assumed-Temperature reduced thrust takeoff prohibited (TOGA mandatory).",
+    "procedures": ["(O) Compute and perform full rated TOGA takeoff only; do not enter assumed temp in FMC/MCDU."],
+    "conflicts_with": [],
+    "penalties": {
+      "forbid_flex_takeoff": true,
+      "operational_note": "Assumed-temperature reduced thrust takeoff prohibited; full TOGA mandatory."
+    }
   }
 }

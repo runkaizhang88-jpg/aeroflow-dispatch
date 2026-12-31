@@ -36,7 +36,7 @@ def _sha256_file(path: Path) -> str:
     with path.open("rb") as f:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
-    return h.hexdigest()[:16]
+    return h.hexdigest()
 
 
 class NodeRegistry:
@@ -56,13 +56,13 @@ class NodeRegistry:
     def _compute_kernel_sha256(self) -> str:
         h = hashlib.sha256()
         h.update(f"aeroflow:{__version__}:py:{platform.python_version()}".encode("utf-8"))
-        for sub in ("physics", "engine"):
+        for sub in ("physics", "engine", "rules", "contracts", "adapters", "occ", "security", "integrity"):
             d = self.project_root / "aeroflow" / sub
             if d.exists():
                 for py_f in sorted(d.glob("*.py")):
-                    h.update(py_f.name.encode("utf-8"))
+                    h.update(f"{sub}/{py_f.name}".encode("utf-8"))
                     h.update(_sha256_file(py_f).encode("ascii"))
-        return h.hexdigest()[:16]
+        return h.hexdigest()
 
     def discover(self, force: bool = False) -> None:
         if self.frozen and self._nodes and not force:

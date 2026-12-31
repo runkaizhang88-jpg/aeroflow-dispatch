@@ -37,7 +37,11 @@ BADA4_TEM_CATALOG: Dict[str, Dict[str, Any]] = {
         "thrust_sl_per_eng_n": 121400.0,  # CFM56-7B27 (~27,300 lbf)
         "sfc_cruise_kg_n_s": 1.62e-5,
         "v_tire_max_kt": 195.0,
-        "max_brake_energy_mj": 62.0,
+        "tire_pressure_psi": 205.0,
+        "n_main_tires": 4,
+        "tire_width_m": 0.41,
+        "bleedless_airframe": False,
+        "max_brake_energy_mj": 220.0,  # Total certified 4-wheel brake-stack RTO heat-sink capacity (MJ, ~55 MJ/wheel)
         "flap_aero": {
             "FLAP_1":  {"cl_max": 1.88, "dcd": 0.0095, "v2_over_vs": 1.20},
             "FLAP_5":  {"cl_max": 2.15, "dcd": 0.0175, "v2_over_vs": 1.18},
@@ -46,7 +50,7 @@ BADA4_TEM_CATALOG: Dict[str, Dict[str, Any]] = {
         # ICAO Annex 14 ACR values [at OEW, at MTOW] by pavement type & subgrade (A=High..D=Ultra-low)
         "acr_rigid": {"A": (210, 420), "B": (240, 485), "C": (275, 555), "D": (315, 625)},
         "acr_flex":  {"A": (200, 390), "B": (225, 445), "C": (260, 520), "D": (310, 610)},
-        "tire_pressure_code": "W",  # <= 1.75 MPa (high)
+        "tire_pressure_code": "X",  # ~1.41 MPa (<= 1.75 MPa -> compatible with W or X, NOT Y or Z)
     },
     "A320-214": {
         "n_engines": 2,
@@ -59,7 +63,11 @@ BADA4_TEM_CATALOG: Dict[str, Dict[str, Any]] = {
         "thrust_sl_per_eng_n": 120100.0,  # CFM56-5B4 (~27,000 lbf)
         "sfc_cruise_kg_n_s": 1.59e-5,
         "v_tire_max_kt": 195.0,
-        "max_brake_energy_mj": 60.0,
+        "tire_pressure_psi": 200.0,
+        "n_main_tires": 4,
+        "tire_width_m": 0.40,
+        "bleedless_airframe": False,
+        "max_brake_energy_mj": 210.0,  # Total certified 4-wheel brake-stack RTO heat-sink capacity (MJ)
         "flap_aero": {
             "CONF_1F": {"cl_max": 1.92, "dcd": 0.0092, "v2_over_vs": 1.20},
             "CONF_2":  {"cl_max": 2.20, "dcd": 0.0170, "v2_over_vs": 1.18},
@@ -67,7 +75,7 @@ BADA4_TEM_CATALOG: Dict[str, Dict[str, Any]] = {
         },
         "acr_rigid": {"A": (205, 410), "B": (235, 470), "C": (270, 535), "D": (305, 600)},
         "acr_flex":  {"A": (195, 380), "B": (220, 435), "C": (255, 505), "D": (300, 590)},
-        "tire_pressure_code": "W",
+        "tire_pressure_code": "X",
     },
     "C919-STD": {
         "n_engines": 2,
@@ -80,7 +88,11 @@ BADA4_TEM_CATALOG: Dict[str, Dict[str, Any]] = {
         "thrust_sl_per_eng_n": 133500.0,  # LEAP-1C (~30,000 lbf)
         "sfc_cruise_kg_n_s": 1.46e-5,
         "v_tire_max_kt": 195.0,
-        "max_brake_energy_mj": 64.0,
+        "tire_pressure_psi": 205.0,
+        "n_main_tires": 4,
+        "tire_width_m": 0.41,
+        "bleedless_airframe": False,
+        "max_brake_energy_mj": 220.0,  # Total certified 4-wheel carbon brake-stack RTO capacity (MJ)
         "flap_aero": {
             "FLAP_1": {"cl_max": 1.95, "dcd": 0.0088, "v2_over_vs": 1.20},
             "FLAP_2": {"cl_max": 2.22, "dcd": 0.0165, "v2_over_vs": 1.18},
@@ -88,7 +100,7 @@ BADA4_TEM_CATALOG: Dict[str, Dict[str, Any]] = {
         },
         "acr_rigid": {"A": (215, 430), "B": (245, 490), "C": (280, 560), "D": (320, 630)},
         "acr_flex":  {"A": (205, 395), "B": (230, 450), "C": (265, 525), "D": (315, 615)},
-        "tire_pressure_code": "W",
+        "tire_pressure_code": "X",
     },
     "B787-9": {
         "n_engines": 2,
@@ -101,7 +113,11 @@ BADA4_TEM_CATALOG: Dict[str, Dict[str, Any]] = {
         "thrust_sl_per_eng_n": 333600.0,  # GEnx-1B74 / Trent 1000 (~75,000 lbf)
         "sfc_cruise_kg_n_s": 1.41e-5,
         "v_tire_max_kt": 204.0,
-        "max_brake_energy_mj": 148.0,
+        "tire_pressure_psi": 215.0,
+        "n_main_tires": 8,
+        "tire_width_m": 0.51,
+        "bleedless_airframe": True,  # Electric ECS & electro-thermal wing anti-ice (no pneumatic engine bleed)
+        "max_brake_energy_mj": 660.0,  # Total certified 8-wheel electric carbon brake-stack RTO capacity (MJ, ~82.5 MJ/wheel)
         "flap_aero": {
             "FLAP_5":  {"cl_max": 1.98, "dcd": 0.0092, "v2_over_vs": 1.20},
             "FLAP_15": {"cl_max": 2.28, "dcd": 0.0170, "v2_over_vs": 1.18},
@@ -109,9 +125,52 @@ BADA4_TEM_CATALOG: Dict[str, Dict[str, Any]] = {
         },
         "acr_rigid": {"A": (420, 740), "B": (460, 815), "C": (510, 910), "D": (565, 1020)},
         "acr_flex":  {"A": (385, 675), "B": (430, 755), "C": (485, 865), "D": (555, 985)},
-        "tire_pressure_code": "W",
+        "tire_pressure_code": "X",
     },
 }
+
+
+def compute_engine_takeoff_thrust_n(
+    bada: Dict[str, Any],
+    *,
+    sigma: float,
+    d_isa: float,
+    mach: float = 0.0,
+    packs_on: bool = True,
+    anti_ice: str = "OFF",
+    thrust_d_isa: Optional[float] = None,
+) -> float:
+    """
+    Unified high-bypass turbofan per-engine takeoff thrust model (v9.0):
+    - Shared between ground roll (takeoff_landing.py) and OEI climb gradients (performance_models.py).
+    - Supports Assumed Temperature (Flex) via `thrust_d_isa` while keeping ambient `sigma` fixed.
+    - Enforces 25% maximum Flex thrust derate cap (CCAR-25 / FAA AC 25-13).
+    - Distinguishes bleedless electric airframes (B787-9) from pneumatic-bleed narrowbodies.
+    """
+    bleedless = bool(bada.get("bleedless_airframe", False))
+    bleed_mult = 1.0
+    if packs_on:
+        bleed_mult -= 0.004 if bleedless else 0.022
+    ai = (anti_ice or "OFF").upper()
+    if ai == "ENG":
+        bleed_mult -= 0.008 if bleedless else 0.024
+    elif ai == "ENG_WING":
+        bleed_mult -= 0.012 if bleedless else 0.055
+
+    toga_flat_lapse = max(0.55, 1.0 - max(0.0, float(d_isa) - 15.0) * 0.0095)
+    eff_d_isa = float(d_isa) if thrust_d_isa is None else max(float(d_isa), float(thrust_d_isa))
+    flex_flat_lapse = max(0.55, 1.0 - max(0.0, eff_d_isa - 15.0) * 0.0095)
+    # Never allow Flex reduction exceeding 25% of full TOGA thrust at actual ambient conditions
+    eff_flat_lapse = max(toga_flat_lapse * 0.75, flex_flat_lapse)
+
+    mach_lapse = max(0.58, 1.0 - 0.62 * max(0.0, float(mach)))
+    return (
+        float(bada["thrust_sl_per_eng_n"])
+        * (max(0.25, float(sigma)) ** 0.72)
+        * eff_flat_lapse
+        * mach_lapse
+        * max(0.75, bleed_mult)
+    )
 
 
 def resolve_flap_aero(aircraft_code: str, flap: str) -> Tuple[str, Dict[str, float]]:
@@ -467,6 +526,9 @@ def compute_segmented_slope(slope_profile: List[Tuple[float, float]]) -> Dict[st
     }
 
 
+_TIRE_PRESSURE_RANK: Dict[str, int] = {"Z": 1, "Y": 2, "X": 3, "W": 4}
+
+
 def evaluate_acr_pcr_compatibility(
     *,
     aircraft_code: str,
@@ -474,11 +536,13 @@ def evaluate_acr_pcr_compatibility(
     struct_mtow_kg: float,
     actual_mass_kg: float,
     pcr_info: Dict[str, Any],
+    concession_approved: bool = False,
 ) -> Dict[str, Any]:
     """
     ICAO Annex 14 (14th Ed.) Aircraft Classification Rating (ACR) vs Pavement Classification Rating (PCR).
-    Allows standard overload concession up to 5% on Rigid (R) and 10% on Flexible (F) pavements,
-    and computes exact pavement-limited MTOW.
+    - Enforces tire pressure category compatibility (W > X > Y > Z).
+    - By default requires strict ACR <= PCR without unapproved overload concessions; overload up to
+      5% (Rigid) / 10% (Flexible) is only permitted when explicit airport authority `concession_approved=True`.
     """
     bada = BADA4_TEM_CATALOG.get(aircraft_code, BADA4_TEM_CATALOG["B737-800"])
     pav_type = str(pcr_info.get("pavement", "R")).upper()
@@ -486,6 +550,14 @@ def evaluate_acr_pcr_compatibility(
     if subgrade not in ("A", "B", "C", "D"):
         subgrade = "B"
     pcr_val = float(pcr_info.get("value", 750.0))
+
+    ac_tire_code = str(bada.get("tire_pressure_code", "X")).upper()
+    pcr_tire_code = str(pcr_info.get("tire", "W")).upper()
+    if not pcr_tire_code and isinstance(pcr_info.get("code"), str):
+        parts = pcr_info["code"].split("/")
+        if len(parts) >= 4:
+            pcr_tire_code = parts[3].upper()
+    tire_pressure_ok = _TIRE_PRESSURE_RANK.get(pcr_tire_code, 4) >= _TIRE_PRESSURE_RANK.get(ac_tire_code, 3)
 
     table = bada["acr_rigid"] if pav_type == "R" else bada["acr_flex"]
     acr_oew, acr_mtow = table[subgrade]
@@ -496,27 +568,33 @@ def evaluate_acr_pcr_compatibility(
 
     ratio = actual_acr / max(pcr_val, 1.0)
     concession_limit = 1.05 if pav_type == "R" else 1.10
-    pavement_ok = ratio <= concession_limit
+    allowed_ratio = concession_limit if concession_approved else 1.0
+    pavement_ok = (ratio <= allowed_ratio) and tire_pressure_ok
     concession_required = 1.0 < ratio <= concession_limit
 
-    # Compute exact pavement-limited MTOW (strict ACR <= PCR, or <= PCR * concession_limit)
-    if acr_mtow <= pcr_val:
+    if not tire_pressure_ok:
+        pavement_mtow_kg = 0
+    elif acr_mtow <= pcr_val * allowed_ratio:
         pavement_mtow_kg = round(struct_mtow_kg)
-    elif acr_oew >= pcr_val * concession_limit:
+    elif acr_oew > pcr_val * allowed_ratio:
         pavement_mtow_kg = 0
     else:
-        max_acr_allowed = pcr_val * concession_limit
+        max_acr_allowed = pcr_val * allowed_ratio
         frac_lim = max(0.0, min(1.0, (max_acr_allowed - acr_oew) / max(acr_mtow - acr_oew, 1.0)))
         pavement_mtow_kg = round(oew_kg + frac_lim * mass_span)
 
     return {
         "aircraft_acr": actual_acr,
         "runway_pcr": round(pcr_val),
-        "pcr_code": pcr_info.get("code", f"{round(pcr_val)}/{pav_type}/{subgrade}/W/T"),
+        "pcr_code": pcr_info.get("code", f"{round(pcr_val)}/{pav_type}/{subgrade}/{pcr_tire_code}/T"),
         "pavement_type": pav_type,
         "subgrade": subgrade,
+        "aircraft_tire_code": ac_tire_code,
+        "runway_tire_code": pcr_tire_code,
+        "tire_pressure_ok": tire_pressure_ok,
         "overload_ratio": round(ratio, 3),
         "concession_limit": concession_limit,
+        "concession_approved": bool(concession_approved),
         "concession_required": concession_required,
         "pavement_ok": pavement_ok,
         "pavement_mtow_kg": pavement_mtow_kg,
@@ -566,10 +644,13 @@ class OpenTEMAdapter(PerformanceEngineAdapter):
             obstacles=list(request.get("obstacles", [])),
             packs_on=bool(request.get("packs_on", True)),
             anti_ice=str(request.get("anti_ice", "OFF")),
+            eosid_bank_deg=float(request.get("eosid_bank_deg", 0.0)),
+            screen_height_ft=float(request.get("screen_height_ft", 35.0)),
         )
         return {
             "tier": self.TIER,
             "certified": self.CERTIFIED,
+            "certified_complete": False,
             "climb_2seg_mtow_kg": climb_mtow,
             "obstacle_mtow_kg": obs_mtow,
             "nfp": nfp,
@@ -610,8 +691,12 @@ class SCAPSubprocessAdapter(PerformanceEngineAdapter):
         if proc.returncode != 0:
             raise RuntimeError(f"SCAP subprocess exited {proc.returncode}: {proc.stderr.decode('utf-8', 'replace')[:240]}")
         out = json.loads(proc.stdout.decode("utf-8"))
-        out.setdefault("tier", self.TIER)
-        out.setdefault("certified", True)
+        has_rtow = ("rtow_kg" in out) or ("fll_mtow_kg" in out)
+        has_vspeeds = all(k in out for k in ("v1_kt", "vr_kt", "v2_kt"))
+        certified_complete = bool(has_rtow and has_vspeeds)
+        out["certified_complete"] = certified_complete
+        out["tier"] = self.TIER if certified_complete else "ADVISORY_OPENTEM_FALLBACK"
+        out["certified"] = certified_complete
         if "rtow_kg" in out:
             rtow = int(out["rtow_kg"])
             out.setdefault("fll_mtow_kg", rtow)
@@ -621,9 +706,15 @@ class SCAPSubprocessAdapter(PerformanceEngineAdapter):
             "nfp",
             {
                 "gradients": {
+                    "gross_seg1_pct": float(out.get("gross_seg1_pct", 1.2)),
                     "gross_seg2_pct": float(out.get("gross_seg2_pct", 3.2)),
                     "net_seg2_pct": float(out.get("net_seg2_pct", 2.4)),
+                    "gross_final_pct": float(out.get("gross_final_pct", 2.1)),
+                    "net_final_pct": float(out.get("net_final_pct", 1.3)),
+                    "seg1_compliant": True,
                     "seg2_compliant": True,
+                    "final_compliant": True,
+                    "all_segments_compliant": True,
                 },
                 "all_obstacles_cleared": bool(out.get("all_obstacles_cleared", True)),
                 "obstacles_in_funnel": int(out.get("obstacles_in_funnel", 0)),
@@ -638,7 +729,7 @@ class SCAPSubprocessAdapter(PerformanceEngineAdapter):
 
 def get_performance_adapter(executable_path: Optional[str] = None) -> PerformanceEngineAdapter:
     """
-    Runtime performance engine adapter factory (v8.0):
+    Runtime performance engine adapter factory (v9.0):
     - Returns `SCAPSubprocessAdapter` whenever `AEROFLOW_SCAP_BINARY` (or explicit `executable_path`)
       is configured.
     - Otherwise returns `OpenTEMAdapter` (honestly marked `NON_CERTIFIED_TEM`).
@@ -698,12 +789,15 @@ def compute_bada4_oei_gradients(
     oat_c: float,
     packs_on: bool = True,
     anti_ice: str = "OFF",
+    thrust_d_isa: Optional[float] = None,
+    eosid_bank_deg: float = 0.0,
 ) -> Dict[str, Any]:
     """
-    Open Total Energy Model (TEM) OEI takeoff climb gradient calculation:
-    Computes aerodynamic CL, CD (induced + parasitic + flap + OEI windmilling),
-    available single-engine thrust T_OEI(h, OAT, M, bleed), Gross Gradient (T-D)/W,
-    and CCAR-121.189 Net Gradient (Gross - 0.8% for 2-engine, -0.9% 3-eng, -1.0% 4-eng).
+    Open Total Energy Model (TEM) OEI takeoff climb gradient calculation (v9.0):
+    - Uses unified `compute_engine_takeoff_thrust_n` shared with ground-roll solver.
+    - Supports Assumed Temperature (Flex) via `thrust_d_isa` (density/TAS locked to real `oat_c`).
+    - Models curved EOSID bank-angle load factor (CL ~ 1/cos(phi), induced drag ~ 1/cos^2(phi)).
+    - Checks ALL 3 CCAR-25.121 segments: 1st (>=0.0%), 2nd (>=2.4%), and Final (>=1.2%) for twins.
     """
     bada = BADA4_TEM_CATALOG.get(aircraft_code, BADA4_TEM_CATALOG["B737-800"])
     _, fa = resolve_flap_aero(aircraft_code, flap)
@@ -712,75 +806,94 @@ def compute_bada4_oei_gradients(
     weight_n = max(10000.0, mass_kg * 9.80665)
     wing_s = float(bada["wing_area_m2"])
 
-    # V_S1g and V2 (TAS m/s)
+    # V_S1g and V2 (TAS m/s) at real ambient density
     v_stall_ms = math.sqrt((2.0 * weight_n) / max(1.0, rho * wing_s * fa["cl_max"]))
     v2_tas_ms = v_stall_ms * fa["v2_over_vs"]
     v2_ias_kt = (v2_tas_ms * math.sqrt(max(0.25, sigma))) / 0.514444
 
+    # Bank-angle load factor for curved EOSID departures
+    bank_rad = math.radians(max(0.0, min(30.0, float(eosid_bank_deg))))
+    load_factor = 1.0 / max(0.80, math.cos(bank_rad))
+
     # Dynamic pressure & Lift/Drag at V2 (gear retracted -> Segment 2)
     q_pa = 0.5 * rho * (v2_tas_ms ** 2)
-    cl_v2 = weight_n / max(1.0, q_pa * wing_s)
+    cl_v2 = (weight_n * load_factor) / max(1.0, q_pa * wing_s)
     cd_seg2 = bada["cd0_clean"] + bada["cd2_clean"] * (cl_v2 ** 2) + fa["dcd"] + bada["dcd_oei_windmill"]
     drag_seg2_n = q_pa * wing_s * cd_seg2
 
-    # Segment 1 (gear extended)
-    cd_seg1 = cd_seg2 + bada["dcd_gear"]
-    drag_seg1_n = q_pa * wing_s * cd_seg1
+    # Segment 1 (gear extended, wings level at V_LOF ~ 0.96 V2)
+    cl_seg1 = weight_n / max(1.0, (q_pa * 0.92) * wing_s)
+    cd_seg1 = bada["cd0_clean"] + bada["cd2_clean"] * (cl_seg1 ** 2) + fa["dcd"] + bada["dcd_oei_windmill"] + bada["dcd_gear"]
+    drag_seg1_n = (q_pa * 0.92) * wing_s * cd_seg1
 
-    # Available OEI Takeoff Thrust (flat-rated up to ISA+15C, then temperature lapse)
+    # Unified OEI Takeoff Thrust at V2 Mach (ambient rho/sigma, optional Flex thrust_d_isa)
     a_sound = math.sqrt(1.4 * 287.058 * max(180.0, oat_c + 273.15))
     mach_v2 = v2_tas_ms / a_sound
-    flat_rate_lapse = 1.0 - max(0.0, d_isa - 15.0) * 0.0095
-    bleed_mult = 1.0
-    if packs_on:
-        bleed_mult -= 0.022
-    ai = (anti_ice or "OFF").upper()
-    if ai == "ENG":
-        bleed_mult -= 0.025
-    elif ai == "ENG_WING":
-        bleed_mult -= 0.060
-
-    n_oei = max(1, int(bada["n_engines"]) - 1)
-    thrust_oei_n = (
-        n_oei
-        * float(bada["thrust_sl_per_eng_n"])
-        * (max(0.25, sigma) ** 0.72)
-        * max(0.60, 1.0 - 0.34 * mach_v2)
-        * max(0.65, flat_rate_lapse)
-        * max(0.75, bleed_mult)
+    n_eng = int(bada["n_engines"])
+    n_oei = max(1, n_eng - 1)
+    thrust_oei_n = n_oei * compute_engine_takeoff_thrust_n(
+        bada,
+        sigma=sigma,
+        d_isa=d_isa,
+        mach=mach_v2,
+        packs_on=packs_on,
+        anti_ice=anti_ice,
+        thrust_d_isa=thrust_d_isa,
     )
 
     gross_seg1_pct = ((thrust_oei_n - drag_seg1_n) / weight_n) * 100.0
     gross_seg2_pct = ((thrust_oei_n - drag_seg2_n) / weight_n) * 100.0
 
     # CCAR-121.189 / CS-25.115 Net Flight Path deduction
-    n_eng = int(bada["n_engines"])
     net_deduction = 0.8 if n_eng == 2 else (0.9 if n_eng == 3 else 1.0)
     net_seg2_pct = gross_seg2_pct - net_deduction
 
-    # Final Segment (clean configuration, MCT ~ 92% TOGA thrust, V_FTO ~ 1.25 V_S_clean)
-    cl_clean = cl_v2 * 0.68
+    # Final Segment (clean configuration, MCT ~ 91% TOGA thrust, V_FTO ~ 1.25 V_S_clean -> q ~ 1.50 * q_v2)
+    q_fto = q_pa * 1.50
+    cl_clean = weight_n / max(1.0, q_fto * wing_s)
     cd_clean = bada["cd0_clean"] + bada["cd2_clean"] * (cl_clean ** 2) + bada["dcd_oei_windmill"]
-    drag_final_n = q_pa * 1.48 * wing_s * cd_clean
-    thrust_mct_n = thrust_oei_n * 0.91
+    drag_final_n = q_fto * wing_s * cd_clean
+    # MCT is NOT reduced by Flex takeoff assumed temperature (crew sets MCT at thrust reduction/acceleration)
+    thrust_mct_n = n_oei * 0.91 * compute_engine_takeoff_thrust_n(
+        bada,
+        sigma=sigma,
+        d_isa=d_isa,
+        mach=min(0.42, mach_v2 * 1.22),
+        packs_on=packs_on,
+        anti_ice=anti_ice,
+        thrust_d_isa=None,
+    )
     gross_final_pct = ((thrust_mct_n - drag_final_n) / weight_n) * 100.0
     net_final_pct = gross_final_pct - net_deduction
 
-    # CCAR-25.121 minimum required gross 2nd-segment gradient: 2.4% (2-eng), 2.7% (3-eng), 3.0% (4-eng)
+    # CCAR-25.121 minimum required gross climb gradients
+    req_gross_1seg = 0.0 if n_eng == 2 else (0.3 if n_eng == 3 else 0.5)
     req_gross_2seg = 2.4 if n_eng == 2 else (2.7 if n_eng == 3 else 3.0)
+    req_gross_final = 1.2 if n_eng == 2 else (1.5 if n_eng == 3 else 1.7)
+
+    seg1_ok = gross_seg1_pct > req_gross_1seg
+    seg2_ok = gross_seg2_pct >= req_gross_2seg
+    final_ok = gross_final_pct >= req_gross_final
 
     return {
         "v2_ias_kt": round(v2_ias_kt, 1),
         "v2_tas_kt": round(v2_tas_ms / 0.514444, 1),
         "thrust_oei_kn": round(thrust_oei_n / 1000.0, 1),
         "drag_seg2_kn": round(drag_seg2_n / 1000.0, 1),
+        "thrust_mct_kn": round(thrust_mct_n / 1000.0, 1),
+        "drag_final_kn": round(drag_final_n / 1000.0, 1),
         "gross_seg1_pct": round(gross_seg1_pct, 2),
         "gross_seg2_pct": round(gross_seg2_pct, 2),
         "net_seg2_pct": round(net_seg2_pct, 2),
         "gross_final_pct": round(gross_final_pct, 2),
         "net_final_pct": round(net_final_pct, 2),
+        "req_gross_1seg_pct": req_gross_1seg,
         "req_gross_2seg_pct": req_gross_2seg,
-        "seg2_compliant": gross_seg2_pct >= req_gross_2seg,
+        "req_gross_final_pct": req_gross_final,
+        "seg1_compliant": seg1_ok,
+        "seg2_compliant": seg2_ok,
+        "final_compliant": final_ok,
+        "all_segments_compliant": bool(seg1_ok and seg2_ok and final_ok),
     }
 
 
@@ -798,12 +911,14 @@ def evaluate_etod_net_flight_path(
     anti_ice: str = "OFF",
     screen_height_ft: float = 35.0,
     accel_height_ft: float = 1000.0,
+    thrust_d_isa: Optional[float] = None,
+    eosid_bank_deg: float = 0.0,
 ) -> Dict[str, Any]:
     """
-    CCAR-121.189 / ICAO Annex 15 eTOD Multi-Segment OEI Net Flight Path Verification.
-    - Filters obstacles inside lateral splay corridor: half-width = min(600m, 90m + 0.125 * D)
-    - Integrates Net Flight Path height across Segment 2 (screen -> accel_height),
-      Segment 3 (level acceleration ~ 1400m horizontal), and Final Segment (clean OEI climb)
+    CCAR-121.189 / ICAO Annex 15 eTOD Multi-Segment OEI Net Flight Path Verification (v9.0).
+    - Filters obstacles inside lateral splay corridor: half-width = min(600m, 90m + 0.125 * D).
+    - Integrates Net Flight Path across Segment 2, physics-based Segment 3 level acceleration
+      (scaling with density altitude, excess thrust & mass from V2 to V_FTO), and Final Segment.
     - Verifies vertical clearance >= 35 ft over every obstacle in the takeoff funnel.
     """
     grad = compute_bada4_oei_gradients(
@@ -814,11 +929,13 @@ def evaluate_etod_net_flight_path(
         oat_c=oat_c,
         packs_on=packs_on,
         anti_ice=anti_ice,
+        thrust_d_isa=thrust_d_isa,
+        eosid_bank_deg=eosid_bank_deg,
     )
-    # Wind factor for ground-referenced climb gradient (credit only 50% headwind, penalize 150% tailwind per CCAR-25)
-    v_tas = max(110.0, float(grad["v2_tas_kt"]))
-    eff_wind = 0.5 * max(0.0, headwind_kt) - 1.5 * max(0.0, tailwind_kt)
-    gs_ratio = max(0.55, (v_tas - eff_wind) / v_tas)
+    # Wind factor for ground-referenced climb gradient (credit 50% headwind, penalize 150% tailwind)
+    v_tas_kt = max(110.0, float(grad["v2_tas_kt"]))
+    eff_wind_kt = 0.5 * max(0.0, headwind_kt) - 1.5 * max(0.0, tailwind_kt)
+    gs_ratio = max(0.55, (v_tas_kt - eff_wind_kt) / v_tas_kt)
 
     net_seg2_gnd = float(grad["net_seg2_pct"]) / 100.0 / gs_ratio
     net_final_gnd = float(grad["net_final_pct"]) / 100.0 / gs_ratio
@@ -828,7 +945,15 @@ def evaluate_etod_net_flight_path(
         d_seg2_end_m = ((accel_height_ft - screen_height_ft) * 0.3048) / net_seg2_gnd
     else:
         d_seg2_end_m = 99999.0
-    d_seg3_end_m = d_seg2_end_m + 1400.0  # Level acceleration & flap retraction
+
+    # Physics-based Segment 3 level acceleration distance (V2 -> V_FTO ~ 1.24 * V2_tas)
+    # Net excess force = average(seg2, final) net gradient * W (accounts for net path deduction)
+    v2_gs_ms = max(45.0, (v_tas_kt - eff_wind_kt) * 0.514444)
+    vfto_gs_ms = max(v2_gs_ms + 12.0, (v_tas_kt * 1.24 - eff_wind_kt) * 0.514444)
+    avg_net_grad = max(0.005, 0.5 * (max(0.004, float(grad["net_seg2_pct"]) / 100.0) + max(0.004, float(grad["net_final_pct"]) / 100.0)))
+    accel_ms2 = max(0.08, avg_net_grad * 9.80665)
+    d_seg3_accel_m = max(900.0, min(5500.0, (vfto_gs_ms ** 2 - v2_gs_ms ** 2) / (2.0 * accel_ms2)))
+    d_seg3_end_m = d_seg2_end_m + d_seg3_accel_m
 
     def net_height_ft_at(dist_m: float) -> float:
         d = max(0.0, dist_m)
@@ -884,6 +1009,7 @@ def evaluate_etod_net_flight_path(
         "critical_obstacle": critical_obs,
         "checked_obstacles": checked,
         "seg2_end_dist_m": round(min(99999.0, d_seg2_end_m)),
+        "seg3_accel_dist_m": round(d_seg3_accel_m),
     }
 
 
@@ -900,30 +1026,33 @@ def solve_bada4_etod_obstacle_rtow(
     obstacles: List[Dict[str, Any]],
     packs_on: bool = True,
     anti_ice: str = "OFF",
+    eosid_bank_deg: float = 0.0,
+    screen_height_ft: float = 35.0,
 ) -> Tuple[int, int, Dict[str, Any]]:
     """
-    Binary-search exact 2nd-Segment Climb-Limited MTOW AND eTOD Obstacle-Limited MTOW
-    under CCAR-25.121 & CCAR-121.189.
+    Binary-search exact CCAR-25.121 Climb-Limited MTOW (1st + 2nd + Final segments)
+    AND CCAR-121.189 eTOD Obstacle-Limited MTOW.
 
-    Fail-Closed Safety Invariant (v5.0):
+    Fail-Closed Safety Invariant:
     Always evaluates lower bound `oew_kg` first. If even an empty aircraft at OEW fails
-    the required 2nd-segment climb gradient or eTOD obstacle clearance, returns `0` kg
-    (infeasible / NO-GO) instead of falsely clamping to OEW.
+    any required climb segment or eTOD obstacle clearance, returns `0` kg (infeasible / NO-GO).
     """
-    # 1. Binary search 2nd-segment gross climb >= required (2.4% for twin)
+    # 1. Binary search all CCAR-25.121 climb segments (1st > 0%, 2nd >= 2.4%, Final >= 1.2%)
     g_lo = compute_bada4_oei_gradients(
         aircraft_code=aircraft_code, mass_kg=oew_kg, flap=flap,
         press_alt_ft=press_alt_ft, oat_c=oat_c, packs_on=packs_on, anti_ice=anti_ice,
+        eosid_bank_deg=eosid_bank_deg,
     )
-    if not g_lo["seg2_compliant"]:
+    if not g_lo["all_segments_compliant"]:
         climb_mtow = 0
     else:
         lo, hi = oew_kg, struct_mtow_kg
         g_hi = compute_bada4_oei_gradients(
             aircraft_code=aircraft_code, mass_kg=hi, flap=flap,
             press_alt_ft=press_alt_ft, oat_c=oat_c, packs_on=packs_on, anti_ice=anti_ice,
+            eosid_bank_deg=eosid_bank_deg,
         )
-        if g_hi["seg2_compliant"]:
+        if g_hi["all_segments_compliant"]:
             climb_mtow = round(hi)
         else:
             for _ in range(14):
@@ -931,8 +1060,9 @@ def solve_bada4_etod_obstacle_rtow(
                 gm = compute_bada4_oei_gradients(
                     aircraft_code=aircraft_code, mass_kg=mid, flap=flap,
                     press_alt_ft=press_alt_ft, oat_c=oat_c, packs_on=packs_on, anti_ice=anti_ice,
+                    eosid_bank_deg=eosid_bank_deg,
                 )
-                if gm["seg2_compliant"]:
+                if gm["all_segments_compliant"]:
                     lo = mid
                 else:
                     hi = mid
@@ -943,6 +1073,7 @@ def solve_bada4_etod_obstacle_rtow(
         aircraft_code=aircraft_code, mass_kg=oew_kg, flap=flap,
         press_alt_ft=press_alt_ft, oat_c=oat_c, headwind_kt=headwind_kt,
         tailwind_kt=tailwind_kt, obstacles=obstacles, packs_on=packs_on, anti_ice=anti_ice,
+        screen_height_ft=screen_height_ft, eosid_bank_deg=eosid_bank_deg,
     )
     if not nfp_lo["all_obstacles_cleared"]:
         return climb_mtow, 0, nfp_lo
@@ -951,6 +1082,7 @@ def solve_bada4_etod_obstacle_rtow(
         aircraft_code=aircraft_code, mass_kg=struct_mtow_kg, flap=flap,
         press_alt_ft=press_alt_ft, oat_c=oat_c, headwind_kt=headwind_kt,
         tailwind_kt=tailwind_kt, obstacles=obstacles, packs_on=packs_on, anti_ice=anti_ice,
+        screen_height_ft=screen_height_ft, eosid_bank_deg=eosid_bank_deg,
     )
     if nfp_hi["all_obstacles_cleared"]:
         return climb_mtow, round(struct_mtow_kg), nfp_hi
@@ -963,6 +1095,7 @@ def solve_bada4_etod_obstacle_rtow(
             aircraft_code=aircraft_code, mass_kg=mid, flap=flap,
             press_alt_ft=press_alt_ft, oat_c=oat_c, headwind_kt=headwind_kt,
             tailwind_kt=tailwind_kt, obstacles=obstacles, packs_on=packs_on, anti_ice=anti_ice,
+            screen_height_ft=screen_height_ft, eosid_bank_deg=eosid_bank_deg,
         )
         if nfp_m["all_obstacles_cleared"]:
             lo = mid

@@ -19,14 +19,15 @@ Capabilities:
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import struct
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from aeroflow.adapters.base import build_provenance, iso_utc, sha256_short, utc_now
+from aeroflow.adapters.base import build_provenance, iso_utc, parse_iso_utc, sha256_short, utc_now
 
 
 # WMO GRIB2 Parameter Category & Number mapping (Discipline 0 = Meteorological)
@@ -409,7 +410,10 @@ def parse_grib2_messages(raw_bytes: bytes) -> List[Dict[str, Any]]:
                     "fl": WAFS_PRESSURE_TO_FL.get(level_hpa, 0),
                 }
             elif sec_num == 5 and sec_len >= 21:
-                n_pts, tmpl, ref_val, bin_scale, dec_scale, bits = struct.unpack(">IHfhhB", sec[5:20])
+                # WMO GRIB2 Section 5 uses sign-magnitude (MSB 0x8000 = negative), NOT two's complement!
+                n_pts, tmpl, ref_val, raw_bin, raw_dec, bits = struct.unpack(">IHfHHB", sec[5:20])
+                bin_scale = -(raw_bin & 0x7FFF) if (raw_bin & 0x8000) else raw_bin
+                dec_scale = -(raw_dec & 0x7FFF) if (raw_dec & 0x8000) else raw_dec
                 rep = {
                     "n_pts": n_pts,
                     "template": tmpl,
@@ -449,7 +453,7 @@ def parse_grib2_messages(raw_bytes: bytes) -> List[Dict[str, Any]]:
 
 
 def _bilinear_sample(msg: Dict[str, Any], lat: float, lon: float) -> Optional[float]:
-    """Bilinear spatial interpolation on a 0.25-deg WAFS Lat/Lon GRIB2 grid (supports S->N and N->S scan modes)."""
+    """Bilinear spatial interpolation on a 0.25-deg WAFS Lat/Lon GRIB2 grid (handles S->N, N->S & antimeridian wrap)."""
     g = msg.get("grid") or {}
     vals = msg.get("values") or []
     ni, nj = int(g.get("ni", 0)), int(g.get("nj", 0))
@@ -460,17 +464,28 @@ def _bilinear_sample(msg: Dict[str, Any], lat: float, lon: float) -> Optional[fl
     scan_mode = int(g.get("scan_mode", 0x40))
     lon_norm = lon % 360.0
     lon1_norm = float(g["lon1_deg"]) % 360.0
-    fi = (lon_norm - lon1_norm) / dlon
-    # WMO Code Table 3.4 bit 2 (0x40): 1 = +j (South->North), 0 = -j (North->South)
+    # Antimeridian-safe cyclic offset in [0, 360)
+    delta_lon = (lon_norm - lon1_norm) % 360.0
+    is_global_lon = (ni * dlon) >= 359.5
+    fi = delta_lon / dlon
+    if is_global_lon:
+        i0 = int(fi) % ni
+        i1 = (i0 + 1) % ni
+        dx = fi - int(fi)
+    else:
+        fi = max(0.0, min(ni - 1.0001, fi))
+        i0 = int(fi)
+        i1 = min(ni - 1, i0 + 1)
+        dx = fi - i0
+
     if scan_mode & 0x40:
         fj = (lat - float(g["lat1_deg"])) / dlat
     else:
         fj = (float(g["lat1_deg"]) - lat) / dlat
-    fi = max(0.0, min(ni - 1.0001, fi))
     fj = max(0.0, min(nj - 1.0001, fj))
-    i0, j0 = int(fi), int(fj)
-    i1, j1 = min(ni - 1, i0 + 1), min(nj - 1, j0 + 1)
-    dx, dy = fi - i0, fj - j0
+    j0 = int(fj)
+    j1 = min(nj - 1, j0 + 1)
+    dy = fj - j0
 
     v00 = vals[j0 * ni + i0]
     v10 = vals[j0 * ni + i1]
@@ -479,11 +494,15 @@ def _bilinear_sample(msg: Dict[str, Any], lat: float, lon: float) -> Optional[fl
     return (v00 * (1 - dx) + v10 * dx) * (1 - dy) + (v01 * (1 - dx) + v11 * dx) * dy
 
 
+_GRIB2_PARSE_CACHE: Dict[Tuple[str, int, int], Tuple[List[Dict[str, Any]], str]] = {}
+
+
 class WAFSGRIB2Adapter:
     """
-    Statutory ICAO Annex 3 WAFS GRIB2 Adapter (0.25 deg global grid).
+    Statutory ICAO Annex 3 WAFS GRIB2 Adapter (0.25 deg global 4D grid).
     Loads official binary GRIB2 files from `AEROFLOW_WAFS_GRIB2_PATH` or raw buffer,
-    samples spatially via bilinear interpolation, and interpolates vertically via PCHIP.
+    caches decoded grids by (path, mtime, size), interpolates in 4D (lat, lon, FL PCHIP, forecast_hr),
+    and hashes the complete file payload for DO-200B provenance.
     """
 
     PROVIDER = "ICAO WAFS GRIB2 (0.25 deg Statutory)"
@@ -497,16 +516,32 @@ class WAFSGRIB2Adapter:
             return True
         return bool(self.grib2_path and Path(self.grib2_path).is_file())
 
+    def _load_messages_cached(self) -> Tuple[List[Dict[str, Any]], str]:
+        if self.raw_bytes is not None:
+            digest = hashlib.sha256(self.raw_bytes).hexdigest()
+            return parse_grib2_messages(self.raw_bytes), digest
+        p = Path(self.grib2_path)
+        st = p.stat()
+        ckey = (str(p.resolve()), int(st.st_mtime_ns), int(st.st_size))
+        cached = _GRIB2_PARSE_CACHE.get(ckey)
+        if cached is not None:
+            return cached
+        raw = p.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        msgs = parse_grib2_messages(raw)
+        if len(_GRIB2_PARSE_CACHE) >= 8:
+            _GRIB2_PARSE_CACHE.clear()
+        _GRIB2_PARSE_CACHE[ckey] = (msgs, digest)
+        return msgs, digest
+
     def sample_route_from_grib2(
         self,
         points: List[Dict[str, Any]],
         cruise_fl: int,
         step_levels: Optional[List[int]] = None,
+        reference_utc: Optional[str] = None,
     ) -> Dict[str, Any]:
-        raw = self.raw_bytes
-        if raw is None and self.grib2_path and Path(self.grib2_path).is_file():
-            raw = Path(self.grib2_path).read_bytes()
-        if not raw:
+        if self.raw_bytes is None and not (self.grib2_path and Path(self.grib2_path).is_file()):
             return {
                 "available": False,
                 "samples": [],
@@ -519,24 +554,51 @@ class WAFSGRIB2Adapter:
                 ),
             }
 
-        msgs = parse_grib2_messages(raw)
+        msgs, full_sha256 = self._load_messages_cached()
         if not msgs:
             raise ValueError("Invalid or empty WAFS GRIB2 binary stream")
 
-        # Index decoded grids by (param, level_hpa)
-        by_param_lvl: Dict[Tuple[str, int], Dict[str, Any]] = {}
+        # Index decoded grids in 4D by (param, level_hpa, forecast_hr) — NEVER overwrite multi-step forecasts!
+        by_param_lvl_hr: Dict[Tuple[str, int], Dict[int, Dict[str, Any]]] = {}
         avail_levels: set[int] = set()
+        avail_hours: set[int] = set()
         center_name = msgs[0]["meta"].get("center_name", "WAFC")
         ref_time = msgs[0]["meta"].get("ref_time_utc") or iso_utc(utc_now())
+        ref_run_dt = parse_iso_utc(ref_time)
+        base_eval_dt = parse_iso_utc(reference_utc) if reference_utc else ref_run_dt
         grid_res = round(float(msgs[0]["grid"].get("dlat_deg", 0.25)), 3)
 
         for m in msgs:
             p = m["product"].get("param", "")
             lvl = int(m["product"].get("level_hpa", 0))
+            fhr = int(m["product"].get("forecast_hr", 0))
             if p and lvl > 0:
-                by_param_lvl[(p, lvl)] = m
+                by_param_lvl_hr.setdefault((p, lvl), {})[fhr] = m
+                avail_hours.add(fhr)
                 if p in ("UGRD", "VGRD", "TMP"):
                     avail_levels.add(lvl)
+
+        def _sample_4d(param: str, hpa: int, lat: float, lon: float, target_fhr: float) -> Optional[float]:
+            hr_map = by_param_lvl_hr.get((param, hpa))
+            if not hr_map:
+                return None
+            hrs = sorted(hr_map.keys())
+            if len(hrs) == 1 or target_fhr <= hrs[0]:
+                return _bilinear_sample(hr_map[hrs[0]], lat, lon)
+            if target_fhr >= hrs[-1]:
+                return _bilinear_sample(hr_map[hrs[-1]], lat, lon)
+            for i in range(len(hrs) - 1):
+                h0, h1 = hrs[i], hrs[i + 1]
+                if h0 <= target_fhr <= h1:
+                    v0 = _bilinear_sample(hr_map[h0], lat, lon)
+                    v1 = _bilinear_sample(hr_map[h1], lat, lon)
+                    if v0 is None:
+                        return v1
+                    if v1 is None:
+                        return v0
+                    w = (target_fhr - h0) / max(1e-6, float(h1 - h0))
+                    return v0 * (1.0 - w) + v1 * w
+            return _bilinear_sample(hr_map[hrs[0]], lat, lon)
 
         eval_fls = sorted({int(cruise_fl), *[int(f) for f in (step_levels or []) if 180 <= int(f) <= 450]})
         samples: List[Dict[str, Any]] = []
@@ -544,6 +606,16 @@ class WAFSGRIB2Adapter:
 
         for idx, pt in enumerate(points):
             lat, lon = float(pt["lat"]), float(pt["lon"])
+            pt_dt = parse_iso_utc(pt.get("eta_utc")) if pt.get("eta_utc") else None
+            if pt_dt is None and base_eval_dt is not None:
+                # Approximate elapsed flight hour along route points if point ETA not explicitly provided
+                offset_hr = float(pt.get("cum_time_min") or (idx * 30.0)) / 60.0
+                pt_dt = base_eval_dt + timedelta(hours=offset_hr)
+            if pt_dt is not None and ref_run_dt is not None:
+                target_fhr = max(0.0, (pt_dt - ref_run_dt).total_seconds() / 3600.0)
+            else:
+                target_fhr = float(min(avail_hours) if avail_hours else 0)
+
             column: List[Dict[str, float]] = []
             max_edr = 0.0
             max_icing = 0.0
@@ -552,12 +624,11 @@ class WAFSGRIB2Adapter:
                 fl_lvl = WAFS_PRESSURE_TO_FL.get(hpa)
                 if not fl_lvl:
                     continue
-                u_ms = _bilinear_sample(by_param_lvl[(("UGRD", hpa))], lat, lon) if ("UGRD", hpa) in by_param_lvl else None
-                v_ms = _bilinear_sample(by_param_lvl[(("VGRD", hpa))], lat, lon) if ("VGRD", hpa) in by_param_lvl else None
-                t_k = _bilinear_sample(by_param_lvl[(("TMP", hpa))], lat, lon) if ("TMP", hpa) in by_param_lvl else None
+                u_ms = _sample_4d("UGRD", hpa, lat, lon, target_fhr)
+                v_ms = _sample_4d("VGRD", hpa, lat, lon, target_fhr)
+                t_k = _sample_4d("TMP", hpa, lat, lon, target_fhr)
                 if u_ms is None or v_ms is None or t_k is None:
                     continue
-                # Meteorological wind convention: convert (u_east, v_north) m/s to wind-from vector (kt)
                 column.append(
                     {
                         "fl": float(fl_lvl),
@@ -566,12 +637,10 @@ class WAFSGRIB2Adapter:
                         "v_kt": (-v_ms) * 1.943844,
                     }
                 )
-                if ("EDR_CAT", hpa) in by_param_lvl:
-                    edr_s = _bilinear_sample(by_param_lvl[("EDR_CAT", hpa)], lat, lon) or 0.0
-                    max_edr = max(max_edr, edr_s)
-                if ("ICING", hpa) in by_param_lvl:
-                    ice_s = _bilinear_sample(by_param_lvl[("ICING", hpa)], lat, lon) or 0.0
-                    max_icing = max(max_icing, ice_s)
+                edr_s = _sample_4d("EDR_CAT", hpa, lat, lon, target_fhr) or 0.0
+                max_edr = max(max_edr, edr_s)
+                ice_s = _sample_4d("ICING", hpa, lat, lon, target_fhr) or 0.0
+                max_icing = max(max_icing, ice_s)
 
             if not column:
                 continue
@@ -584,7 +653,7 @@ class WAFSGRIB2Adapter:
             if max_icing > 0.0:
                 interp["icing_severity"] = "SEVERE" if max_icing >= 0.7 else ("MODERATE" if max_icing >= 0.4 else "LIGHT")
 
-            sample = {"ident": pt.get("ident", f"PT{idx}"), "lat": round(lat, 3), "lon": round(lon, 3), "fl": pt_fl, **interp}
+            sample = {"ident": pt.get("ident", f"PT{idx}"), "lat": round(lat, 3), "lon": round(lon, 3), "fl": pt_fl, "forecast_hr_used": round(target_fhr, 2), **interp}
             samples.append(sample)
             for cfl in eval_fls:
                 levels_by_fl[str(cfl)].append({"ident": sample["ident"], "fl": cfl, **interpolate_vertical_column_pchip(column, cfl)})
@@ -596,6 +665,8 @@ class WAFSGRIB2Adapter:
             "wafc_center": center_name,
             "grid_resolution_deg": grid_res,
             "levels_decoded": len(avail_levels),
+            "forecast_hours_decoded": sorted(avail_hours),
+            "temporal_4d_interpolated": len(avail_hours) > 1,
             "messages_decoded": len(msgs),
             "samples": samples,
             "levels_by_fl": levels_by_fl,
@@ -607,7 +678,7 @@ class WAFSGRIB2Adapter:
                 fetched_at_utc=iso_utc(utc_now()),
                 observed_at_utc=ref_time,
                 dataset_version=ver,
-                content_sha256=sha256_short(raw.hex()[:2048]),
-                detail=f"Decoded {len(msgs)} WMO GRIB2 grids ({grid_res} deg, {len(avail_levels)} levels, PCHIP vertical)",
+                content_sha256=full_sha256,
+                detail=f"Decoded {len(msgs)} WMO GRIB2 grids ({grid_res} deg, {len(avail_levels)} levels, {len(avail_hours)} forecast steps, 4D PCHIP)",
             ),
         }

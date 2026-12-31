@@ -1,8 +1,8 @@
 {
   "name": "aeroflow-dispatch-frontend",
-  "version": "8.0.0",
+  "version": "9.0.0",
   "private": true,
-  "description": "Strict TypeScript frontend workbench for AeroFlow Dispatch Studio v8.0",
+  "description": "Strict TypeScript frontend workbench for AeroFlow Dispatch Studio v9.0",
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "esbuild src/main.ts --bundle --format=iife --target=es2022 --sourcemap --outfile=../web/dist/app.js",

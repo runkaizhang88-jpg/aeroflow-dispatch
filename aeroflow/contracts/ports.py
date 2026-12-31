@@ -105,6 +105,12 @@ class NavlogLegContract(_PortBase):
     wind_comp: float
 
 
+class BuffetCeilingContract(_PortBase):
+    max_fl_buffet: float = Field(ge=100, le=510)
+    opt_fl_dynamic: Optional[float] = None
+    margin_to_13g_ft: Optional[float] = None
+
+
 class RouteNavContract(_PortBase):
     route_dist_nm: float = Field(gt=0)
     eet_min: float = Field(gt=0)
@@ -112,6 +118,12 @@ class RouteNavContract(_PortBase):
     cruise_gs_kt: float = Field(gt=100)
     cruise_tas_kt: float = Field(gt=100)
     navlog: List[NavlogLegContract] = Field(min_length=2)
+    buffet_ceiling: Optional[BuffetCeilingContract] = None
+
+
+class UpperAirContract(_PortBase):
+    source_provider: Optional[str] = None
+    levels_hpa: Optional[List[int]] = None
 
 
 class AlternatePolicyContract(_PortBase):
@@ -152,6 +164,12 @@ class FuelPlanContract(_PortBase):
     within_tank_limit: bool
 
 
+class CoupledConvergenceContract(_PortBase):
+    converged: bool
+    delta_tow_kg: float = Field(ge=0.0)
+    iterations: int = Field(ge=1)
+
+
 class LoadsheetContract(_PortBase):
     manifest_hash: str = Field(min_length=8)
     zfw_kg: float = Field(gt=0)
@@ -161,6 +179,7 @@ class LoadsheetContract(_PortBase):
     effective_mlw_kg: float = Field(ge=0)
     cg_ok: bool
     all_ok: bool
+    coupled_convergence: Optional[CoupledConvergenceContract] = None
 
 
 class ComplianceContract(_PortBase):
@@ -197,11 +216,19 @@ class DivertPlanContract(_PortBase):
     alternates: List[Dict[str, Any]]
 
 
+class DiffReportContract(_PortBase):
+    label_a: str
+    label_b: str
+    deltas: Dict[str, Any]
+    recommendation: str
+
+
 PORT_CONTRACTS: Dict[str, Type[BaseModel]] = {
     "FLIGHT_TASK": FlightTaskContract,
     "AIRCRAFT": AircraftContract,
     "PAYLOAD_MANIFEST": PayloadManifestContract,
     "WX_DATA": WeatherBundleContract,
+    "UPPER_AIR": UpperAirContract,
     "NOTAM_DATA": NotamReportContract,
     "ROUTE_NAV": RouteNavContract,
     "ALTN_POLICY": AlternatePolicyContract,
@@ -212,6 +239,7 @@ PORT_CONTRACTS: Dict[str, Type[BaseModel]] = {
     "OFP_RELEASE": OFPReleaseContract,
     "FLIGHT_WATCH": FlightWatchContract,
     "DIVERT_PLAN": DivertPlanContract,
+    "DIFF_REPORT": DiffReportContract,
 }
 
 

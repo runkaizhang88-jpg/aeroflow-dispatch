@@ -119,7 +119,7 @@ class UpperAirGridNode(DispatchNode):
             sigmet_prov = sig_resp.get("provenance")
 
         if mode == "LIVE_GFS":
-            step_cands = [c for c in (fl, fl + 20) if c <= max_fl]
+            step_cands = [c for c in (fl - 40, fl - 20, fl, fl + 20) if 200 <= c <= max_fl]
             gfs_snap_key = f"gfs9l:{fl}:{step_cands}:{[(round(p['lat'], 2), round(p['lon'], 2)) for p in pts_4d]}"
             if gfs_snap_key in ext_snap and not force_refresh:
                 resp = ext_snap[gfs_snap_key]
