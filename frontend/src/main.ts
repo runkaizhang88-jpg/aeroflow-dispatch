@@ -10,6 +10,7 @@ import {
   fetchSchemas,
   fetchWorkflowById,
   fetchWorkflowList,
+  getReleaseApi,
   loginWithPasswordApi,
 } from "./api";
 import {
@@ -29,7 +30,12 @@ import {
 } from "./canvas";
 import { closeContextMenu, showContextMenu } from "./context_menu";
 import { renderInspector } from "./inspector";
-import { initOccDeskCallbacks, openOccDeskModal, refreshOccDeskModal } from "./occ_desk";
+import {
+  initNationalOccCallbacks,
+  renderNationalOccView,
+  renderRegulatorView,
+} from "./national_occ";
+import { initOccDeskCallbacks, refreshOccDeskModal } from "./occ_desk";
 import { rankNodeSchemas } from "./sse";
 import {
   archiveCurrentRelease,
@@ -44,7 +50,36 @@ import {
   syncReleaseTabButtons,
 } from "./releases_modal";
 import { esc, findOfpResult, getDom, safeCssColor, showAuthModal, state, toast } from "./state";
-import type { NodeSchema, OFPReleaseUI, WorkflowDefinition } from "./types";
+import type { NodeSchema, OFPReleaseUI, WorkflowDefinition, WorkspaceMode } from "./types";
+
+/* -------------------- Workspace Mode Switcher (v10.0) -------------------- */
+
+export function setWorkspaceMode(mode: WorkspaceMode): void {
+  const dom = getDom();
+  state.workspaceMode = mode;
+  dom.studioWorkspace.hidden = mode !== "studio";
+  dom.nationalOccView.hidden = mode !== "occ";
+  dom.regulatorView.hidden = mode !== "regulator";
+
+  const pairs: Array<[HTMLButtonElement, WorkspaceMode]> = [
+    [dom.modeBtnStudio, "studio"],
+    [dom.modeBtnOcc, "occ"],
+    [dom.modeBtnRegulator, "regulator"],
+  ];
+  for (const [btn, m] of pairs) {
+    const active = m === mode;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-selected", String(active));
+  }
+
+  if (mode === "occ") {
+    void renderNationalOccView(dom.nationalOccView);
+  } else if (mode === "regulator") {
+    void renderRegulatorView(dom.regulatorView);
+  } else {
+    requestAnimationFrame(() => requestAnimationFrame(renderEdges));
+  }
+}
 
 /* -------------------- Bootstrap & Data Loading -------------------- */
 
@@ -89,6 +124,7 @@ async function init(): Promise<void> {
   });
   initReleasesModalCallbacks({
     onReplayWorkflow: async (wf) => {
+      setWorkspaceMode("studio");
       setWorkflow(wf);
       await executeGraph(true, false);
       requestAnimationFrame(() => requestAnimationFrame(fitView));
@@ -96,11 +132,37 @@ async function init(): Promise<void> {
   });
   initOccDeskCallbacks({
     onLoadPreset: async (wfId) => {
+      setWorkspaceMode("studio");
       await loadWorkflowById(wfId);
     },
     onOpenReleaseSignoff: async (rid) => {
       await openReleasesModal(rid);
     },
+  });
+  initNationalOccCallbacks({
+    onLoadPresetInStudio: async (wfId) => {
+      setWorkspaceMode("studio");
+      await loadWorkflowById(wfId);
+    },
+    onReplayReleaseInStudio: async (releaseId) => {
+      try {
+        const res = await getReleaseApi(releaseId);
+        if (res?.release?.workflow) {
+          setWorkspaceMode("studio");
+          setWorkflow(res.release.workflow);
+          await executeGraph(true, false);
+          requestAnimationFrame(() => requestAnimationFrame(fitView));
+        } else {
+          toast(`放行单 ${releaseId} 未包含可复现工作流快照`, "info");
+        }
+      } catch (err) {
+        toast(`载入放行单失败: ${err instanceof Error ? err.message : String(err)}`, "error");
+      }
+    },
+    onOpenReleaseSignoff: async (rid) => {
+      await openReleasesModal(rid);
+    },
+    onSwitchToStudio: () => setWorkspaceMode("studio"),
   });
 
   bindEvents();
@@ -439,10 +501,13 @@ function bindEvents(): void {
       );
     }
   });
+  dom.modeBtnStudio.addEventListener("click", () => setWorkspaceMode("studio"));
+  dom.modeBtnOcc.addEventListener("click", () => setWorkspaceMode("occ"));
+  dom.modeBtnRegulator.addEventListener("click", () => setWorkspaceMode("regulator"));
   dom.btnRun.addEventListener("click", () => void executeGraph(false, false));
   dom.btnForceRun.addEventListener("click", () => void executeGraph(true, false));
   dom.btnRefreshLive.addEventListener("click", () => void executeGraph(false, true));
-  dom.btnOpenOccDesk.addEventListener("click", () => void openOccDeskModal());
+  dom.btnOpenOccDesk.addEventListener("click", () => setWorkspaceMode("occ"));
   dom.btnRefreshOccDesk.addEventListener("click", () => void refreshOccDeskModal());
   dom.btnCloseOccDesk.addEventListener("click", () => (dom.occDeskBackdrop.hidden = true));
   dom.occDeskBackdrop.addEventListener("click", (e) => {

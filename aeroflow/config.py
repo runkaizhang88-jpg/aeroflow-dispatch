@@ -14,7 +14,17 @@ from typing import List, Tuple
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-VALID_ROLES = ("ADMIN", "CHIEF_DISPATCHER", "DISPATCHER", "CAPTAIN", "VIEWER")
+VALID_ROLES = (
+    "PLATFORM_ADMIN",
+    "ADMIN",
+    "CHIEF_DISPATCHER",
+    "DISPATCHER",
+    "CAPTAIN",
+    "VIEWER",
+    "CAAC_INSPECTOR",
+    "GROUP_AUDITOR",
+)
+VALID_CRYPTO_SUITES = ("DUAL", "GM_SM2", "INTERNATIONAL")
 
 
 def _parse_bool(val: str | None, default: bool) -> bool:
@@ -101,9 +111,11 @@ class AppSettings:
     users_file: str = ""  # Mounted Kubernetes Secret / Vault JSON file (avoids plaintext .env AEROFLOW_USERS_JSON)
     rfc3161_tsa_url: str = ""
     hsm_provider: str = "LOCAL_SOFTWARE_VAULT"
+    crypto_suite: str = "DUAL"  # DUAL | GM_SM2 | INTERNATIONAL (GM/T SM2+SM3 + Ed25519)
+    compute_workers: int = 8  # Bounded 1..64 concurrent workers for DistributedComputePool
     wafs_grib2_path: str = ""
     data_dir: str = field(default_factory=lambda: str(PROJECT_ROOT / "var"))
-    database_url: str = ""  # PostgreSQL DSN (postgresql://...) or default SQLite WAL
+    database_url: str = ""  # PostgreSQL/Xinchuang DSN (postgresql://, opengauss://, kingbase://, dm://) or SQLite WAL
     redis_url: str = ""  # Distributed Redis URL (redis://...) for cache/lock/rate-limit
     allow_live_fetch: bool = True
     allow_hot_reload: bool = False  # Strictly blocked in production for deterministic reproducibility
@@ -181,12 +193,32 @@ class AppSettings:
 
     @property
     def storage_engine_label(self) -> str:
-        if self.database_url.startswith(("postgres://", "postgresql://")):
+        low = self.database_url.strip().lower()
+        if low.startswith("opengauss://"):
+            return "opengauss-xinchuang"
+        if low.startswith(("kingbase://", "kingbase8://")):
+            return "kingbasees-xinchuang"
+        if low.startswith(("dm://", "dm8://")):
+            return "dameng-dm8-xinchuang"
+        if low.startswith(("postgres://", "postgresql://")):
             return "postgresql-dsn"
         return "sqlite-wal"
 
     def validate(self) -> List[str]:
         warnings: List[str] = []
+        suite = (self.crypto_suite or "").strip().upper()
+        if suite not in VALID_CRYPTO_SUITES:
+            raise RuntimeError(
+                f"Invalid AEROFLOW_CRYPTO_SUITE '{self.crypto_suite}': must be one of {VALID_CRYPTO_SUITES}."
+            )
+        if (
+            isinstance(self.compute_workers, bool)
+            or not isinstance(self.compute_workers, int)
+            or not (1 <= self.compute_workers <= 64)
+        ):
+            raise RuntimeError(
+                f"Invalid AEROFLOW_COMPUTE_WORKERS '{self.compute_workers}': must be an integer between 1 and 64."
+            )
         users = self.effective_users
         if (self.oidc_issuer or self.oidc_jwks_json) and not self.oidc_audience:
             raise RuntimeError(
@@ -249,6 +281,19 @@ def load_settings() -> AppSettings:
     if not session_secret and is_dev_like:
         session_secret = secrets.token_hex(24)
 
+    crypto_suite = (os.environ.get("AEROFLOW_CRYPTO_SUITE", "DUAL") or "DUAL").strip().upper()
+    if crypto_suite not in VALID_CRYPTO_SUITES:
+        raise RuntimeError(
+            f"Invalid AEROFLOW_CRYPTO_SUITE '{crypto_suite}': must be one of {VALID_CRYPTO_SUITES}."
+        )
+    raw_compute_workers = (os.environ.get("AEROFLOW_COMPUTE_WORKERS", "8") or "8").strip()
+    try:
+        compute_workers = max(1, min(64, int(raw_compute_workers)))
+    except ValueError as exc:
+        raise RuntimeError(
+            f"Invalid AEROFLOW_COMPUTE_WORKERS '{raw_compute_workers}': must be an integer between 1 and 64."
+        ) from exc
+
     return AppSettings(
         env=env,
         host=host,
@@ -265,6 +310,8 @@ def load_settings() -> AppSettings:
         users_file=users_file,
         rfc3161_tsa_url=os.environ.get("AEROFLOW_RFC3161_TSA_URL", "").strip(),
         hsm_provider=os.environ.get("AEROFLOW_HSM_PROVIDER", "LOCAL_SOFTWARE_VAULT").strip().upper(),
+        crypto_suite=crypto_suite,
+        compute_workers=compute_workers,
         wafs_grib2_path=os.environ.get("AEROFLOW_WAFS_GRIB2_PATH", "").strip(),
         data_dir=os.environ.get("AEROFLOW_DATA_DIR", str(PROJECT_ROOT / "var")).strip(),
         database_url=os.environ.get("AEROFLOW_DATABASE_URL", "").strip(),

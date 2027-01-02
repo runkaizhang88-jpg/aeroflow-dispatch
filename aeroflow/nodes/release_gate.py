@@ -233,6 +233,14 @@ class ReleaseGateNode(DispatchNode):
                 "title": "非结构化/复合时段 NOTAM 需人工核实阻断",
                 "detail": f"拒绝基于自由文本猜测放行（零漏判原则）：{reasons}。请切换 AIXM 5.1 或由主任签派员核对原报后签批豁免。",
             })
+        altn_n = (notam or {}).get("by_airport", {}).get(task["altn"]["icao"], {})
+        if altn_n.get("alternate_unavailable"):
+            ntm_issues_emitted = True
+            checks.append({
+                "code": "NTM-ALTN", "clause": "CCAR-121.621 / CAAC NOTAM", "status": "FAIL",
+                "title": "主备降场 NOTAM 声明不接受备降",
+                "detail": f"备降场 {task['altn']['icao']} 存在有效航行通告声明暂停/不接受备降，禁止作为法定备降场放行。",
+            })
         if not ntm_issues_emitted:
             if dep_n.get("partial_runway_closed") or dest_n.get("partial_runway_closed"):
                 closed_list = list(dep_n.get("closed_runways") or []) + list(dest_n.get("closed_runways") or [])
@@ -831,6 +839,25 @@ class ReleaseGateNode(DispatchNode):
                         "title": "巡航高度超过 1.3g 气动抖振升限",
                         "detail": f"计划 FL{eff_fl} > 当前重量/温度下 1.3g 抖振升限 FL{max_13g}（最佳 FL{opt_fl_disp}）。",
                     })
+
+        # 21. OXY-ESC: CCAR-121.329 / AC-121-FS-2015-21R1 High-Plateau Cabin Depressurization Oxygen Escape Gate
+        oxy_esc = route.get("high_plateau_oxygen_escape")
+        if isinstance(oxy_esc, dict) and oxy_esc.get("is_high_plateau_ops"):
+            req_o2 = oxy_esc.get("required_oxygen_min", 0.0)
+            avail_o2 = oxy_esc.get("available_oxygen_min", 0.0)
+            margin_o2 = oxy_esc.get("margin_min", 0.0)
+            if oxy_esc.get("compliant"):
+                checks.append({
+                    "code": "OXY-ESC", "clause": "CCAR-121.329 / AC-121-FS-2015-21R1", "status": "PASS",
+                    "title": "高高原释压急救供氧逃逸合规",
+                    "detail": f"机型具备高高原资质，机载供氧 {avail_o2}m >= 释压逃逸需氧 {req_o2}m（裕度 {margin_o2:+.1f}m）。",
+                })
+            else:
+                checks.append({
+                    "code": "OXY-ESC", "clause": "CCAR-121.329 / AC-121-FS-2015-21R1", "status": "FAIL",
+                    "title": "高高原释压供氧或机型资质拦截",
+                    "detail": str(oxy_esc.get("reason") or f"高高原供氧不足: 需氧 {req_o2}m > 机载 {avail_o2}m，禁止放行。"),
+                })
 
         fails = sum(1 for c in checks if c["status"] == "FAIL")
         warns = sum(1 for c in checks if c["status"] == "WARN")

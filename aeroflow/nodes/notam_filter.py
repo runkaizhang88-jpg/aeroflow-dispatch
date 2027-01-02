@@ -225,6 +225,7 @@ class NOTAMFilterNode(DispatchNode):
                         "all_runways_closed": False,
                         "closed_runways": [],
                         "ils_unserviceable": False,
+                        "alternate_unavailable": False,
                         "lda_override_m": None,
                         "tora_override_m": None,
                         "lda_by_runway": {},
@@ -247,6 +248,8 @@ class NOTAMFilterNode(DispatchNode):
                             entry["closed_runways"].append(rwy_id)
                 if p["ils_unserviceable"]:
                     entry["ils_unserviceable"] = True
+                if p.get("alternate_unavailable"):
+                    entry["alternate_unavailable"] = True
                 target_rwys = p.get("runway_ends") or []
                 if p.get("lda_override_m") is not None:
                     prev_lda = entry["lda_override_m"]

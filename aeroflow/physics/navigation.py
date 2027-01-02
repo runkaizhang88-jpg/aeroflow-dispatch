@@ -864,6 +864,10 @@ def compute_etp_and_driftdown(
             break
 
     base_oei_ceil = float(lim.get("oei_ceiling_ft", 22000.0))
+    mtow_ref = max(float(lim.get("mtow_kg", 79000.0)), 1.0)
+    est_mass_for_ceil = float(est_tow_kg) if (est_tow_kg is not None and est_tow_kg > 0) else (mtow_ref * 0.82)
+    mass_ratio_etp = est_mass_for_ceil / mtow_ref
+    weight_relief_ft = min(6500.0, max(0.0, (0.85 - mass_ratio_etp) * 22000.0))
     isa_penalty_ft = max(0.0, isa_dev_c) * 220.0
     mel_burn = float(aircraft.get("effective", {}).get("cruise_burn_multiplier", 1.0))
     drag_penalty_ft = max(0.0, (mel_burn - 1.0) * 18000.0)
@@ -871,7 +875,7 @@ def compute_etp_and_driftdown(
     net_gradient_margin_ft = 800.0
     oei_driftdown_ceil_ft = max(
         11000,
-        round(base_oei_ceil - isa_penalty_ft - drag_penalty_ft - icing_penalty_ft - net_gradient_margin_ft),
+        round(base_oei_ceil + weight_relief_ft - isa_penalty_ft - drag_penalty_ft - icing_penalty_ft - net_gradient_margin_ft),
     )
     required_clearance_ft = max_mora_ft + 2000
     driftdown_terrain_ok = oei_driftdown_ceil_ft >= required_clearance_ft
@@ -945,7 +949,7 @@ def compute_etp_and_driftdown(
     # CCAR-121.329/333 Offline 5 NM DEM Corridor Depressurization Oxygen Envelope
     from aeroflow.physics.dem import solve_depressurization_oxygen_envelope
 
-    pax_o2_endurance_min = int(lim.get("pax_oxygen_min", 22))
+    pax_o2_endurance_min = int(lim.get("pax_oxygen_min", lim.get("cabin_oxygen_supply_min", 22)))
     dem_o2 = solve_depressurization_oxygen_envelope(
         waypoints=fixes,
         cruise_fl=int(lim.get("opt_cruise_fl", 350)),
@@ -953,9 +957,10 @@ def compute_etp_and_driftdown(
         tas_descent_kt=max(290.0, oei_tas),
     )
     # Preserve conservative MORA floor fallback if synthetic fixes declare high MORA outside DEM tiles
+    # (Critical-Point escape flies at most half the continuous high-terrain span forward or turnback)
     high_terrain_fixes = [f for f in fixes if int(f.get("mora_ft", 8000)) > 14000]
     mora_nm = sum(float(f.get("leg_nm", 0.0)) for f in high_terrain_fixes)
-    mora_exp_min = round((mora_nm / max(300.0, oei_tas)) * 60.0) if high_terrain_fixes else 0
+    mora_exp_min = round(((mora_nm * 0.5) / max(300.0, oei_tas)) * 60.0) if high_terrain_fixes else 0
     est_oxygen_exposure_min = round(max(float(dem_o2["time_above_10000ft_min"]), float(mora_exp_min)), 1)
     oxygen_escape_ok = est_oxygen_exposure_min <= pax_o2_endurance_min
 

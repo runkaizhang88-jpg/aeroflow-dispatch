@@ -1,0 +1,104 @@
+{
+  "code": "C909-700",
+  "name": "COMAC C909 / ARJ21-700 (CF34-10A)",
+  "wake_category": "M",
+  "seats": 90,
+  "limits": {
+    "oew_kg": 24955,
+    "mzfw_kg": 37000,
+    "mtow_kg": 43500,
+    "mrw_kg": 43700,
+    "mlw_kg": 40500,
+    "max_fuel_kg": 10386,
+    "max_cruise_fl": 390,
+    "opt_cruise_fl": 330,
+    "min_runway_m": 1800,
+    "max_crosswind_dry_kt": 30,
+    "max_crosswind_wet_kt": 23,
+    "max_tailwind_kt": 10,
+    "oei_ceiling_ft": 18500,
+    "oei_tas_kt": 325,
+    "rvsm_certified": true,
+    "pbn_specs": ["RNAV5", "RNAV1", "RNP1", "RNP_APCH", "RNP_AR"],
+    "etops_certified_min": 0,
+    "cargo_fire_suppression_min": 60,
+    "high_plateau_certified": true,
+    "cabin_oxygen_supply_min": 45
+  },
+  "performance": {
+    "mach_lrc": 0.760,
+    "mach_high_speed": 0.785,
+    "cruise_fuel_burn_kg_hr": 1620,
+    "ref_cruise_mass_kg": 36000,
+    "burn_sensitivity_per_1000kg": 0.028,
+    "fl_burn_penalty_per_1000ft": 0.016,
+    "climb_fuel_kg": 820,
+    "climb_dist_nm": 98,
+    "climb_time_min": 19,
+    "descent_fuel_kg": 210,
+    "descent_dist_nm": 85,
+    "descent_time_min": 17,
+    "holding_fuel_kg_hr": 1420,
+    "taxi_fuel_kg": 120,
+    "ref_toda_sl_m": 1950,
+    "ref_lda_sl_m": 1520,
+    "climb_grad_2seg_ref_pct": 3.3,
+    "ci_range": [0, 99],
+    "flap_profiles": {
+      "FLAP_1": {"cl_max": 1.86, "dcd": 0.0095, "v2_over_vs": 1.20, "to_len_mult": 1.08, "v_speed_delta_kt": 6.0},
+      "FLAP_2": {"cl_max": 2.18, "dcd": 0.0175, "v2_over_vs": 1.18, "to_len_mult": 1.00, "v_speed_delta_kt": 0.0},
+      "FLAP_3": {"cl_max": 2.48, "dcd": 0.0315, "v2_over_vs": 1.16, "to_len_mult": 0.91, "v_speed_delta_kt": -6.0}
+    }
+  },
+  "weight_balance": {
+    "has_trim_tank": false,
+    "doi": 58.0,
+    "ref_arm_m": 18.25,
+    "lemac_m": 17.45,
+    "mac_m": 3.18,
+    "k_constant": 500.0,
+    "c_constant": 50.0,
+    "pax_weight_kg": 75.0,
+    "pax_class_weights_kg": {"adult": 75.0, "child": 35.0, "infant": 10.0, "crew": 85.0},
+    "stations": {
+      "fwd_cabin_arm_m": 12.2,
+      "mid_cabin_arm_m": 16.5,
+      "aft_cabin_arm_m": 20.8,
+      "fwd_cargo_arm_m": 13.5,
+      "aft_cargo_arm_m": 22.0,
+      "wing_fuel_arm_m": 18.30,
+      "center_fuel_arm_m": 18.05,
+      "wing_tank_cap_kg": 7800
+    },
+    "envelope_polygon": [
+      { "mac": 11.0, "weight_kg": 24000 },
+      { "mac": 11.0, "weight_kg": 34500 },
+      { "mac": 14.0, "weight_kg": 43500 },
+      { "mac": 35.0, "weight_kg": 43500 },
+      { "mac": 37.0, "weight_kg": 40500 },
+      { "mac": 37.0, "weight_kg": 24000 }
+    ],
+    "zfw_envelope": [
+      { "mac": 11.5, "weight_kg": 24000 },
+      { "mac": 11.5, "weight_kg": 33500 },
+      { "mac": 13.0, "weight_kg": 37000 },
+      { "mac": 36.5, "weight_kg": 37000 },
+      { "mac": 37.0, "weight_kg": 24000 }
+    ],
+    "tow_envelope": [
+      { "mac": 11.0, "weight_kg": 24000 },
+      { "mac": 11.0, "weight_kg": 34500 },
+      { "mac": 14.0, "weight_kg": 43500 },
+      { "mac": 35.0, "weight_kg": 43500 },
+      { "mac": 37.0, "weight_kg": 40500 },
+      { "mac": 37.0, "weight_kg": 24000 }
+    ],
+    "lw_envelope": [
+      { "mac": 11.0, "weight_kg": 24000 },
+      { "mac": 11.0, "weight_kg": 34500 },
+      { "mac": 13.5, "weight_kg": 40500 },
+      { "mac": 37.0, "weight_kg": 40500 },
+      { "mac": 37.0, "weight_kg": 24000 }
+    ]
+  }
+}

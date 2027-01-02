@@ -149,6 +149,12 @@ export function renderOfpModalContent(ofp: OFPReleaseUI): void {
   const cc = ofp.coupled_convergence;
   const ccText = cc ? `${cc.iterations} IT · ${cc.branches_evaluated ?? 1}B · Δ${cc.delta_tow_kg}kg` : "";
   const dpFix = ofp.redispatch_dp?.optimal_dp_fix;
+  const cnAir = ofp.china_airspace;
+  const cnFirs = cnAir?.firs_crossed?.length ? cnAir.firs_crossed.join("→") : "";
+  const oxyEsc = ofp.high_plateau_oxygen_escape || cnAir?.high_plateau_oxygen_escape;
+  const oxyText = oxyEsc?.is_high_plateau_ops
+    ? `${oxyEsc.compliant ? "PASS" : "FAIL"} (${oxyEsc.required_oxygen_min}/${oxyEsc.available_oxygen_min}m)`
+    : "";
 
   dom.ofpModalBody.innerHTML = `
     <div class="meta-ribbon">
@@ -156,6 +162,8 @@ export function renderOfpModalContent(ofp: OFPReleaseUI): void {
       <span>ROUTE (4D A*): <strong>${esc(ofp.airway_spec || "DCT")}</strong></span>
       <span>MODEL: <strong>${esc(ofp.perf_model_source || "BADA4_TEM")}</strong></span>
       <span>AIRSPACE: <strong>${esc(ofp.airspace_system || "RVSM")}</strong></span>
+      ${cnFirs ? `<span>CAAC FIR: <strong>${esc(cnFirs)}</strong></span>` : ""}
+      ${oxyText ? `<span>OXY-ESC: <strong>${esc(oxyText)}</strong></span>` : ""}
       <span>FEE: <strong>$${Number(ofp.overflight_fee_usd || 0).toFixed(0)}</strong></span>
       ${ofp.block_fuel_volume_l ? `<span>FUEL VOL: <strong>${ofp.block_fuel_volume_l}L @${ofp.fuel_density_kg_l ?? 0.804}</strong></span>` : ""}
       ${dpFix ? `<span>DP OPT: <strong>${esc(dpFix)}</strong></span>` : ""}

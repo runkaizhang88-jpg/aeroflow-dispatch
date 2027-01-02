@@ -51,9 +51,26 @@ _ITEM_B_RE = re.compile(r"\bB\)\s*(\d{10})\b")
 _ITEM_C_RE = re.compile(r"\bC\)\s*(\d{10}|PERM)\b")
 _ITEM_D_RE = re.compile(r"\bD\)\s*(.+?)(?=\s+E\))")
 _ITEM_E_RE = re.compile(r"\bE\)\s*(.+?)(?=\s+[FG]\)|$)")
+_ITEM_E_ZH_RE = re.compile(r"E[)）]\s*(.+?)(?=\s+[FG][)）]|$)")
 _LDA_RE = re.compile(r"\bLDA\s*(?:REDUCED\s+TO\s+)?(\d{3,5})\s*(FT|FEET|M|METERS)?\b")
 _TORA_RE = re.compile(r"\bTORA\s*(?:REDUCED\s+TO\s+)?(\d{3,5})\s*(FT|FEET|M|METERS)?\b")
 _RWY_DESIG_RE = re.compile(r"\b(?:RWY|RUNWAY)\s+(\d{2}[LCR]?(?:/\d{2}[LCR]?)?)\b")
+_ZH_RWY_AFTER_RE = re.compile(r"(?:跑道|RWY|RUNWAY)\s*(?:编号)?\s*(\d{2}[LCR]?(?:/\d{2}[LCR]?)?)(?![A-Z0-9])")
+_ZH_RWY_BEFORE_RE = re.compile(r"(?<![A-Z0-9])(\d{2}[LCR]?(?:/\d{2}[LCR]?)?)\s*号?\s*跑道")
+_ZH_LDA_RE = re.compile(r"可用着陆距离[^0-9\n]{0,12}(\d{3,5})\s*(英尺|FT|FEET|米|M)?(?![A-Z])")
+_ZH_TORA_RE = re.compile(r"可用起飞滑跑距离[^0-9\n]{0,12}(\d{3,5})\s*(英尺|FT|FEET|米|M)?(?![A-Z])")
+_ZH_ILS_US_RE = re.compile(
+    r"(?:盲降|仪表着陆系统|下滑道|航向道|ILS(?:\s*CAT\s*[I123]+)?)\s*(?:设备)?[^，。,;；\n]{0,14}"
+    r"(?:不可用|故障|关闭|停用|不工作|暂停使用|中断|U/S|UNSERVICEABLE|OUT\s+OF\s+SERVICE)"
+)
+_ZH_NON_RWY_CLOSE_RE = re.compile(
+    r"(?:盲降|仪表着陆系统|下滑道|航向道|ILS(?:\s*CAT\s*[I123]+)?|LOC|GP|滑行道|TWY|机坪|助航灯光)[^，。,;；\n]{0,16}(?:关闭|停用|故障|不可用|禁用)"
+)
+_ZH_RWY_CLOSE_RE = re.compile(
+    r"(?:(?:跑道|RWY|RUNWAY)[^，。,;；\n]{0,24}(?:关闭|停用|禁用)"
+    r"|(?<![A-Z0-9])\d{2}[LCR]?(?:/\d{2}[LCR]?)?\s*号?\s*跑道[^，。,;；\n]{0,16}(?:关闭|停用|禁用))"
+)
+_ZH_ALL_RWY_CLOSE_RE = re.compile(r"(?:全部跑道|所有跑道|全跑道|本场|机场)[^，。,;；\n]{0,12}(?:关闭|停用)")
 _DAILY_SCHED_RE = re.compile(r"\b(?:DAILY|DLY|BTN)?\s*(\d{2})(\d{2})\s*[-–]\s*(\d{2})(\d{2})(?:\s*UTC)?\b")
 _EXEMPT_RE = re.compile(r"\b(?:EXC|EXCEPT|NOT\s+APPL\s+TO)\s+([A-Z0-9/\- ]{3,20})")
 _RFFS_CAT_RE = re.compile(r"\b(?:RFFS|RFF|FIRE\s+(?:CAT|CATEGORY))\s*(?:DOWNGRADED\s+TO\s+|REDUCED\s+TO\s+|CAT\s+)?(\d{1,2})\b")
@@ -73,6 +90,66 @@ _AMBIGUOUS_TRIGGERS = (
     "SEE CHART",
 )
 
+_ZH_AMBIGUOUS_TRIGGERS = (
+    "听从管制",
+    "视情",
+    "需提前申请",
+    "提前申请许可",
+    "详见AIP",
+    "详见航行资料",
+    "另行通知",
+    "以塔台通知为准",
+    "以管制通知为准",
+    "单双日",
+    "具体见",
+    "待定",
+)
+
+_ZH_AIRSPACE_KEYWORDS = (
+    "临时限制区",
+    "军航活动",
+    "禁航区",
+    "临时禁航区",
+    "危险区",
+    "临时危险区",
+    "军事演习",
+    "军事活动",
+    "实弹射击",
+    "航路关闭",
+    "空域限制",
+)
+
+_ZH_ALTN_UNAVBL_KEYWORDS = (
+    "不接受备降",
+    "暂停接受备降",
+    "禁止备降",
+    "停止接受备降",
+    "不可作为备降",
+    "不接受备降航班",
+)
+
+_EN_ALTN_UNAVBL_KEYWORDS = (
+    "NOT AVBL AS ALTN",
+    "NOT AVAILABLE AS ALTERNATE",
+    "AD NOT AVBL FOR ALTN",
+    "UNAVBL AS ALTN",
+    "NO ALTN",
+)
+
+_ZH_UNSTRUCTURED_RESTRICTION_KEYWORDS = (
+    "限制",
+    "禁止",
+    "暂停",
+    "不可用",
+    "不开放",
+    "受限",
+    "施工影响",
+    "流量控制",
+    "特殊要求",
+    "影响运行",
+    "谨慎",
+)
+
 
 def _expand_runway_tokens(raw_list: List[str]) -> List[str]:
     """Split bidirectional runway strings like '18L/36R' into ['18L', '36R'] so single-end checks never miss closures!"""
@@ -88,7 +165,7 @@ def _expand_runway_tokens(raw_list: List[str]) -> List[str]:
 def _distance_to_meters(val_str: str, unit_str: Optional[str]) -> int:
     val = int(val_str)
     u = (unit_str or "M").strip().upper()
-    if u in ("FT", "FEET"):
+    if u in ("FT", "FEET", "英尺"):
         return round(val * 0.3048)
     return val
 
@@ -201,6 +278,7 @@ def parse_notam_items(
                         "closed_runways": _expand_runway_tokens([rwy_id]) if (prohibited and rwy_id) else [],
                         "ils_unserviceable": False,
                         "airspace_restricted": False,
+                        "alternate_unavailable": False,
                         "lda_override_m": None,
                         "tora_override_m": None,
                         "runway_ends": _expand_runway_tokens([rwy_id]) if rwy_id else [],
@@ -231,7 +309,7 @@ def parse_single_notam(
     window_end_utc: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     """
-    Deterministic multi-format NOTAM / AIXM 5.1 / SNOWTAM RCR parser (v9.0).
+    Deterministic multi-format NOTAM / AIXM 5.1 / SNOWTAM RCR / Bilingual CAAC NOTAM parser (v10.0).
     """
     ref_dt = reference_utc or datetime.now(timezone.utc)
     win_start = window_start_utc or ref_dt
@@ -277,6 +355,7 @@ def parse_single_notam(
                 "closed_runways": _expand_runway_tokens([rwy_id]) if (prohibited and rwy_id) else [],
                 "ils_unserviceable": False,
                 "airspace_restricted": False,
+                "alternate_unavailable": False,
                 "lda_override_m": None,
                 "tora_override_m": None,
                 "runway_ends": _expand_runway_tokens([rwy_id]) if rwy_id else [],
@@ -303,7 +382,7 @@ def parse_single_notam(
     if a_m:
         icao = a_m.group(1)
     else:
-        m_plain = re.search(r"\b([A-Z]{4})\b", up)
+        m_plain = re.search(r"\b([A-Z]{4})\b", up) or re.search(r"(?<![A-Z])([A-Z]{4})(?=[\u4e00-\u9fff])", up)
         icao = m_plain.group(1) if m_plain else "GENL"
 
     b_m = _ITEM_B_RE.search(up)
@@ -315,7 +394,7 @@ def parse_single_notam(
     is_expired = bool(valid_to and win_start > valid_to)
     is_future = bool(valid_from and win_end < valid_from)
 
-    e_m = _ITEM_E_RE.search(up)
+    e_m = _ITEM_E_RE.search(up) or _ITEM_E_ZH_RE.search(up)
     e_text = e_m.group(1).strip() if e_m else up
     d_text = d_m.group(1).strip() if d_m else ""
 
@@ -347,6 +426,7 @@ def parse_single_notam(
             "closed_runways": [],
             "ils_unserviceable": False,
             "airspace_restricted": False,
+            "alternate_unavailable": False,
             "lda_override_m": None,
             "tora_override_m": None,
             "runway_ends": [],
@@ -407,6 +487,10 @@ def parse_single_notam(
         if trig in e_text or (trig in d_text and not (item_d_eval and item_d_eval.get("deterministic"))):
             requires_manual = True
             ambiguity_reasons.append(f"Unstructured conditional clause '{trig}' requires dispatcher manual verification")
+    for trig in _ZH_AMBIGUOUS_TRIGGERS:
+        if trig in e_text or (trig in d_text and not (item_d_eval and item_d_eval.get("deterministic"))):
+            requires_manual = True
+            ambiguity_reasons.append(f"Unstructured Chinese conditional clause '{trig}' requires dispatcher manual verification")
 
     if not d_text and not requires_manual and len(e_time_spans) == 1 and ("DAILY" in e_text or "DLY" in e_text or "BTN" in e_text):
         sh, sm, eh, em = [int(x) for x in e_time_spans[0]]
@@ -439,10 +523,13 @@ def parse_single_notam(
     closed_runways: List[str] = []
     ils_us = bool(meta.get("ils_unserviceable", False))
     airspace_res = bool(meta.get("airspace_restricted", False))
+    alternate_unavailable = False
     severity = str(meta.get("severity", "LOW"))
     tag = str(meta.get("tag", "INFO"))
 
-    raw_rwys = _RWY_DESIG_RE.findall(e_text)
+    raw_rwys = list(_RWY_DESIG_RE.findall(e_text))
+    raw_rwys.extend(_ZH_RWY_AFTER_RE.findall(e_text))
+    raw_rwys.extend(_ZH_RWY_BEFORE_RE.findall(e_text))
     rwy_ends = _expand_runway_tokens(raw_rwys)
 
     if ("RWY" in e_text or "RUNWAY" in e_text) and ("CLSD" in e_text or "CLOSED" in e_text):
@@ -471,21 +558,74 @@ def parse_single_notam(
     elif "WIP" in e_text and ("RWY" in e_text or "TWY" in e_text):
         severity = "MEDIUM" if severity == "LOW" else severity
         tag = "RWY/TWY WIP"
-    elif qcode is None and not (rwy_closed or ils_us or airspace_res) and any(
-        k in e_text for k in ("RESTRICT", "PROHIBIT", "NOT AVBL", "LIMIT", "UNUSABLE", "SUSPEND", "CONGEST")
-    ):
-        requires_manual = True
-        ambiguity_reasons.append("Unstructured operational restriction without valid ICAO Q-code or AIXM 5.1 schema")
+
+    # Bilingual Chinese/English CAAC Item E clause analysis
+    has_zh_text = any("\u4e00" <= ch <= "\u9fff" for ch in e_text)
+    if has_zh_text:
+        clauses = [c.strip() for c in re.split(r"[，。,;；\n]+", e_text) if c.strip()]
+        zh_closed_rwys: List[str] = []
+        for clause in clauses:
+            if _ZH_ILS_US_RE.search(clause):
+                ils_us = True
+                if severity != "CRITICAL":
+                    severity = "HIGH"
+                if not rwy_closed:
+                    tag = "ILS U/S"
+            cleaned_clause = _ZH_NON_RWY_CLOSE_RE.sub(" ", clause)
+            if _ZH_ALL_RWY_CLOSE_RE.search(cleaned_clause):
+                rwy_closed = True
+                all_rwy_closed = True
+                severity = "CRITICAL"
+                tag = "RWY CLSD"
+            elif _ZH_RWY_CLOSE_RE.search(cleaned_clause):
+                rwy_closed = True
+                severity = "CRITICAL"
+                tag = "RWY CLSD"
+                cl_rwys = (
+                    list(_RWY_DESIG_RE.findall(cleaned_clause))
+                    + list(_ZH_RWY_AFTER_RE.findall(cleaned_clause))
+                    + list(_ZH_RWY_BEFORE_RE.findall(cleaned_clause))
+                )
+                expanded_cl = _expand_runway_tokens(cl_rwys)
+                if expanded_cl:
+                    for r in expanded_cl:
+                        if r not in zh_closed_rwys:
+                            zh_closed_rwys.append(r)
+                elif not rwy_ends:
+                    all_rwy_closed = True
+        if zh_closed_rwys:
+            for r in zh_closed_rwys:
+                if r not in closed_runways:
+                    closed_runways.append(r)
+        elif rwy_closed and not closed_runways and not all_rwy_closed:
+            if rwy_ends:
+                closed_runways = list(rwy_ends)
+            else:
+                all_rwy_closed = True
+
+        if any(k in e_text for k in _ZH_AIRSPACE_KEYWORDS):
+            airspace_res = True
+            if severity != "CRITICAL":
+                severity = "HIGH"
+            if not rwy_closed:
+                tag = "MIL / R-AREA"
+
+    if any(k in e_text for k in _ZH_ALTN_UNAVBL_KEYWORDS) or any(k in e_text for k in _EN_ALTN_UNAVBL_KEYWORDS):
+        alternate_unavailable = True
+        if severity == "LOW":
+            severity = "HIGH"
+        if tag == "INFO":
+            tag = "NO ALTN"
 
     lda_override: Optional[int] = None
     tora_override: Optional[int] = None
-    m_lda = _LDA_RE.search(e_text)
+    m_lda = _LDA_RE.search(e_text) or _ZH_LDA_RE.search(e_text)
     if m_lda:
         lda_override = _distance_to_meters(m_lda.group(1), m_lda.group(2))
         if severity == "LOW":
             severity = "MEDIUM"
             tag = f"LDA {lda_override}M"
-    m_tora = _TORA_RE.search(e_text)
+    m_tora = _TORA_RE.search(e_text) or _ZH_TORA_RE.search(e_text)
     if m_tora:
         tora_override = _distance_to_meters(m_tora.group(1), m_tora.group(2))
         if severity == "LOW":
@@ -500,12 +640,34 @@ def parse_single_notam(
             severity = "HIGH"
             tag = f"RFFS CAT {rffs_cat}"
 
+    # Fail-closed ambiguity checks for unstructured English or Chinese operational restrictions
+    has_structured_effect = bool(
+        rwy_closed
+        or ils_us
+        or airspace_res
+        or alternate_unavailable
+        or lda_override is not None
+        or tora_override is not None
+        or rffs_cat is not None
+    )
+    if qcode is None and not has_structured_effect and any(
+        k in e_text for k in ("RESTRICT", "PROHIBIT", "NOT AVBL", "LIMIT", "UNUSABLE", "SUSPEND", "CONGEST")
+    ):
+        requires_manual = True
+        ambiguity_reasons.append("Unstructured operational restriction without valid ICAO Q-code or AIXM 5.1 schema")
+    elif has_zh_text and (qcode is None or qcode in ("QMRXX", "QFAXX")) and not has_structured_effect and any(
+        k in e_text for k in _ZH_UNSTRUCTURED_RESTRICTION_KEYWORDS
+    ):
+        requires_manual = True
+        ambiguity_reasons.append("Unstructured Chinese operational restriction without clear structured parameters requires manual verification")
+
     if (schedule_inactive or exempted_aircraft) and not requires_manual:
         rwy_closed = False
         all_rwy_closed = False
         closed_runways = []
         ils_us = False
         airspace_res = False
+        alternate_unavailable = False
         lda_override = None
         tora_override = None
         severity = "EXEMPT" if exempted_aircraft else "OUT_OF_WINDOW"
@@ -543,6 +705,7 @@ def parse_single_notam(
         "closed_runways": closed_runways,
         "ils_unserviceable": ils_us,
         "airspace_restricted": airspace_res,
+        "alternate_unavailable": alternate_unavailable,
         "lda_override_m": lda_override,
         "tora_override_m": tora_override,
         "runway_ends": rwy_ends,

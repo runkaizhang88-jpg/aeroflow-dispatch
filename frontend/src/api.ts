@@ -333,3 +333,177 @@ export async function computeBlastRadiusApi(payload: {
   });
 }
 
+/* ---------------- v10.0 China National Unified OCC & Regulator APIs ---------------- */
+
+async function apiRequestWith404Fallback<T>(paths: string[], opts: RequestInit = {}): Promise<T> {
+  let lastErr: Error | null = null;
+  for (let i = 0; i < paths.length; i += 1) {
+    const path = paths[i];
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      ...((opts.headers as Record<string, string>) || {}),
+    };
+    if (state.apiKey) {
+      headers["Authorization"] = `Bearer ${state.apiKey}`;
+    }
+    const resp = await fetch(path, { ...opts, headers });
+    const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+    if (resp.status === 401) {
+      state.apiKey = "";
+      sessionStorage.removeItem("aeroflow_api_key");
+      showAuthModal(String(data.detail || "API Key / RBAC 令牌验证失败，请重新输入。"), false);
+      throw new Error(String(data.detail || "Unauthorized (401)"));
+    }
+    if (resp.status === 404 && i < paths.length - 1) {
+      lastErr = new Error(String(data.detail || `HTTP 404 (${path})`));
+      continue;
+    }
+    if (!resp.ok) {
+      throw new Error(String(data.detail || `HTTP ${resp.status}`));
+    }
+    return data as T;
+  }
+  throw lastErr || new Error("Endpoint unavailable (404)");
+}
+
+export async function fetchChinaFirsApi(): Promise<import("./types").ChinaFirsResponse> {
+  return apiRequest("/api/china/firs");
+}
+
+export async function fetchOccFleetTimelineV10Api(limit = 80): Promise<{
+  ok?: boolean;
+  airline_id?: string;
+  flights: import("./types").FleetTimelineFlight[];
+}> {
+  const q = encodeURIComponent(String(limit));
+  return apiRequestWith404Fallback([
+    `/api/occ/fleet/timeline?limit=${q}`,
+  ]);
+}
+
+export async function fetchComputePoolStatusApi(): Promise<import("./types").ComputePoolStatus> {
+  return apiRequest("/api/compute/pool/status");
+}
+
+export async function recomputeBlastRadiusApi(payload: {
+  airport_icao?: string;
+  runway_ident?: string;
+  aircraft_reg?: string;
+  force_recompute?: boolean;
+  timeout_sec?: number;
+}): Promise<import("./types").BlastRadiusRecomputeResponse> {
+  return apiRequest("/api/occ/blast-radius/recompute", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchOccSeatsApi(): Promise<{
+  ok?: boolean;
+  seats?: import("./types").DispatcherSeatRecord[];
+}> {
+  return apiRequest("/api/occ/seats");
+}
+
+export async function fetchBusEventsApi(params?: {
+  limit?: number;
+  protocol?: string;
+  flight_no?: string;
+}): Promise<{
+  ok?: boolean;
+  events: import("./types").ProtocolEventRecord[];
+}> {
+  const qs = new URLSearchParams();
+  qs.set("limit", String(params?.limit ?? 60));
+  if (params?.protocol) qs.set("protocol", params.protocol);
+  if (params?.flight_no) qs.set("flight_no", params.flight_no);
+  return apiRequest(`/api/bus/events?${qs.toString()}`);
+}
+
+export async function ingestBusDcsApi(payload: {
+  raw_text: string;
+  raw_message?: string;
+  message?: string;
+  release_id?: string;
+}): Promise<Record<string, unknown>> {
+  return apiRequestWith404Fallback(
+    ["/api/bus/dcs/ingest", "/api/bus/travelsky/ingest"],
+    {
+      method: "POST",
+      body: JSON.stringify({
+        raw_text: payload.raw_text,
+        raw_message: payload.raw_message || payload.raw_text,
+        message: payload.message || payload.raw_text,
+        ...(payload.release_id ? { release_id: payload.release_id } : {}),
+      }),
+    }
+  );
+}
+
+export async function ingestBusAtmbApi(payload: {
+  raw_text: string;
+  raw_message?: string;
+  message?: string;
+  release_id?: string;
+}): Promise<Record<string, unknown>> {
+  return apiRequestWith404Fallback(
+    ["/api/bus/atmb/ingest", "/api/bus/ntfm/ingest"],
+    {
+      method: "POST",
+      body: JSON.stringify({
+        raw_text: payload.raw_text,
+        raw_message: payload.raw_message || payload.raw_text,
+        message: payload.message || payload.raw_text,
+        ...(payload.release_id ? { release_id: payload.release_id } : {}),
+      }),
+    }
+  );
+}
+
+export async function ingestBusFlightWatchApi(payload: {
+  raw_text: string;
+  raw_message?: string;
+  message?: string;
+  release_id?: string;
+}): Promise<Record<string, unknown>> {
+  return apiRequestWith404Fallback(
+    [
+      "/api/bus/flight-watch/ingest",
+      "/api/bus/telemetry/ingest",
+      "/api/bus/beidou/ingest",
+      "/api/bus/acars/ingest",
+    ],
+    {
+      method: "POST",
+      body: JSON.stringify({
+        raw_text: payload.raw_text,
+        raw_message: payload.raw_message || payload.raw_text,
+        message: payload.message || payload.raw_text,
+        ...(payload.release_id ? { release_id: payload.release_id } : {}),
+      }),
+    }
+  );
+}
+
+export async function fetchRegulatorOverviewApi(): Promise<import("./types").RegulatorOverviewResponse> {
+  return apiRequest("/api/regulator/overview");
+}
+
+export async function fetchRegulatorTenantsApi(): Promise<{
+  ok?: boolean;
+  tenants: import("./types").AirlineTenantRecord[];
+}> {
+  return apiRequest("/api/regulator/tenants");
+}
+
+export async function fetchMlps3ComplianceApi(): Promise<import("./types").Mlps3ComplianceResponse> {
+  return apiRequest("/api/system/compliance/mlps3");
+}
+
+export async function verifyRegulatorReleaseAuditApi(
+  releaseId: string
+): Promise<import("./types").RegulatorAuditVerifyResponse> {
+  return apiRequest(`/api/regulator/releases/${encodeURIComponent(releaseId)}/audit-verify`);
+}
+
+

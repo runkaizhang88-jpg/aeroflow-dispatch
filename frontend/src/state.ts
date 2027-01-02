@@ -12,6 +12,7 @@ import type {
   SocketMeta,
   WorkflowDefinition,
   WorkflowSummaryItem,
+  WorkspaceMode,
 } from "./types";
 
 export interface DraggingNodeState {
@@ -51,6 +52,7 @@ export interface AppState {
   health: HealthResponse | null;
   principal: PrincipalInfo | null;
   apiKey: string;
+  workspaceMode: WorkspaceMode;
   selectedNodeId: string | null;
   inspectorTab: "params" | "telemetry" | "spec";
   inspectorOpen: boolean;
@@ -80,6 +82,7 @@ export const state: AppState = {
   health: null,
   principal: null,
   apiKey: (typeof sessionStorage !== "undefined" ? sessionStorage.getItem("aeroflow_api_key") : "") || "",
+  workspaceMode: "studio",
   selectedNodeId: null,
   inspectorTab: "params",
   inspectorOpen: true,
@@ -104,6 +107,12 @@ function reqEl<T extends HTMLElement | SVGElement>(id: string): T {
 export interface DomRegistry {
   brandVer: HTMLElement;
   workflowSelect: HTMLSelectElement;
+  modeBtnStudio: HTMLButtonElement;
+  modeBtnOcc: HTMLButtonElement;
+  modeBtnRegulator: HTMLButtonElement;
+  studioWorkspace: HTMLElement;
+  nationalOccView: HTMLElement;
+  regulatorView: HTMLElement;
   btnRun: HTMLButtonElement;
   btnForceRun: HTMLButtonElement;
   btnRefreshLive: HTMLButtonElement;
@@ -176,6 +185,12 @@ export function getDom(): DomRegistry {
     _dom = {
       brandVer: reqEl<HTMLElement>("brand-ver"),
       workflowSelect: reqEl<HTMLSelectElement>("workflow-select"),
+      modeBtnStudio: reqEl<HTMLButtonElement>("mode-btn-studio"),
+      modeBtnOcc: reqEl<HTMLButtonElement>("mode-btn-occ"),
+      modeBtnRegulator: reqEl<HTMLButtonElement>("mode-btn-regulator"),
+      studioWorkspace: reqEl<HTMLElement>("studio-workspace"),
+      nationalOccView: reqEl<HTMLElement>("national-occ-view"),
+      regulatorView: reqEl<HTMLElement>("regulator-view"),
       btnRun: reqEl<HTMLButtonElement>("btn-run"),
       btnForceRun: reqEl<HTMLButtonElement>("btn-force-run"),
       btnRefreshLive: reqEl<HTMLButtonElement>("btn-refresh-live"),

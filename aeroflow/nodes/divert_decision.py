@@ -390,7 +390,7 @@ class DivertDecisionNode(DispatchNode):
             "recommended": recommended,
             "feasible_count": len(feasible_list),
             "total_evaluated": len(evaluated),
-            "alternates": evaluated[:6],
+            "alternates": evaluated[:10],
         }
 
         return {

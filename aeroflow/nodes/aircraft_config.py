@@ -10,6 +10,21 @@ from aeroflow.data_store import list_aircraft_codes, load_aircraft
 from aeroflow.engine.types import DispatchNode
 
 
+def _build_aircraft_params() -> List[Dict[str, Any]]:
+    opts: List[Dict[str, str]] = []
+    for code in list_aircraft_codes():
+        ac = load_aircraft(code)
+        opts.append({"value": code, "label": f"{code} · {ac['name']}"})
+    return [
+        {"name": "aircraft_code", "label": "机型选择", "type": "select", "default": "B737-800", "options": opts},
+        {"name": "registration", "label": "机号 (Tail Reg)", "type": "string", "default": "B-5421"},
+        {"name": "dow_delta_kg", "label": "单机称重偏移 (DOW Δ)", "type": "number", "default": 0, "min": -1500, "max": 1500, "step": 20, "unit": "kg"},
+        {"name": "doi_delta", "label": "单机基准指数偏移 (DOI Δ)", "type": "number", "default": 0.0, "min": -3.0, "max": 3.0, "step": 0.1},
+        {"name": "performance_factor_pct", "label": "机龄耗油性能因子 (PF)", "type": "number", "default": 0.0, "min": -3.0, "max": 8.0, "step": 0.5, "unit": "%"},
+        {"name": "rvsm_capable", "label": "RVSM 运行资质", "type": "boolean", "default": True},
+    ]
+
+
 class AircraftConfigNode(DispatchNode):
     NODE_TYPE = "AircraftConfig"
     TITLE = "航空器构型"
@@ -22,20 +37,10 @@ class AircraftConfigNode(DispatchNode):
         "兼容下游叠挂任意数量的 MEL / CDL 构型修正节点。",
     ]
     OUTPUTS = [{"name": "aircraft", "type": "AIRCRAFT", "label": "航空器构型"}]
+    PARAMS = _build_aircraft_params()
 
     def get_params(self) -> List[Dict[str, Any]]:
-        opts = []
-        for code in list_aircraft_codes():
-            ac = load_aircraft(code)
-            opts.append({"value": code, "label": f"{code} · {ac['name']}"})
-        return [
-            {"name": "aircraft_code", "label": "机型选择", "type": "select", "default": "B737-800", "options": opts},
-            {"name": "registration", "label": "机号 (Tail Reg)", "type": "string", "default": "B-5421"},
-            {"name": "dow_delta_kg", "label": "单机称重偏移 (DOW Δ)", "type": "number", "default": 0, "min": -1500, "max": 1500, "step": 20, "unit": "kg"},
-            {"name": "doi_delta", "label": "单机基准指数偏移 (DOI Δ)", "type": "number", "default": 0.0, "min": -3.0, "max": 3.0, "step": 0.1},
-            {"name": "performance_factor_pct", "label": "机龄耗油性能因子 (PF)", "type": "number", "default": 0.0, "min": -3.0, "max": 8.0, "step": 0.5, "unit": "%"},
-            {"name": "rvsm_capable", "label": "RVSM 运行资质", "type": "boolean", "default": True},
-        ]
+        return _build_aircraft_params()
 
     def cache_key_extras(self, params: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any]:
         code = str(params.get("aircraft_code", "B737-800"))
@@ -91,6 +96,8 @@ class AircraftConfigNode(DispatchNode):
         else:
             etops_cert = 180 if float(lim["mtow_kg"]) > 150000 else (0 if "C919" in code.upper() else 120)
         pbn_list = list(lim.get("pbn_specs", ["RNAV5", "RNAV1", "RNP1", "RNP4"]))
+        high_plateau_certified = bool(lim.get("high_plateau_certified", False))
+        cabin_oxygen_supply_min = int(lim.get("cabin_oxygen_supply_min", 15))
         ac["effective"] = {
             "oew_kg": eff_oew,
             "doi": eff_doi,
@@ -117,6 +124,8 @@ class AircraftConfigNode(DispatchNode):
             "etops_certified_min": etops_cert,
             "etops_max_min": etops_cert,
             "cargo_fire_suppression_min": int(lim.get("cargo_fire_suppression_min", max(60, etops_cert + 15) if etops_cert else 60)),
+            "high_plateau_certified": high_plateau_certified,
+            "cabin_oxygen_supply_min": cabin_oxygen_supply_min,
         }
         ac["active_mels"] = []
         ac["unknown_mels"] = []

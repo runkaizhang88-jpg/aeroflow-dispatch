@@ -20,6 +20,12 @@ from aeroflow.physics.airspace import (
     true_to_magnetic_deg,
 )
 from aeroflow.physics.atmosphere import isa_temperature_c, mach_to_tas_kt, oat_c
+from aeroflow.physics.china_airspace import (
+    classify_point_fir,
+    detect_metric_imperial_transitions,
+    evaluate_high_plateau_oxygen_escape,
+    resolve_china_metric_rvsm,
+)
 from aeroflow.physics.geodesy import NM_TO_KM, haversine_nm, initial_bearing_deg
 from aeroflow.physics.navigation import (
     build_ats_route,
@@ -388,6 +394,32 @@ class RouteNavlogNode(DispatchNode):
         est_toc_mass_kg = max(float(eff["oew_kg"]), est_tow_kg - float(perf.get("climb_fuel_kg", 1500.0)))
         buffet_info = compute_1_3g_buffet_ceiling(ac, est_toc_mass_kg, cruise_mach)
 
+        # 6c. China National Airspace (10 CAAC FIRs, Metric RVSM, Border Transitions & CCAR-121.329 High-Plateau Oxygen Escape)
+        china_firs_crossed: List[str] = []
+        for fx in fixes:
+            fir_info = classify_point_fir(float(fx["lat"]), float(fx["lon"]))
+            fcode = str(fir_info.get("fir") or "INTL")
+            if fcode not in china_firs_crossed:
+                china_firs_crossed.append(fcode)
+        in_china_fir = any(fc.startswith("Z") for fc in china_firs_crossed)
+        china_metric_rvsm = resolve_china_metric_rvsm(actual_fl, bearing, in_china_fir=in_china_fir)
+        border_transitions = detect_metric_imperial_transitions(fixes)
+        ac_limits_for_o2 = {**ac.get("limits", {}), **eff}
+        oxygen_escape = evaluate_high_plateau_oxygen_escape(
+            route_waypoints=fixes,
+            cruise_fl=actual_fl,
+            aircraft_limits=ac_limits_for_o2,
+            dep_airport=dep,
+            dest_airport=dest,
+        )
+        china_airspace_info = {
+            "firs_crossed": china_firs_crossed,
+            "in_china_fir": in_china_fir,
+            "metric_rvsm": china_metric_rvsm,
+            "metric_imperial_transitions": border_transitions,
+            "high_plateau_oxygen_escape": oxygen_escape,
+        }
+
         # 7. 28-Day AIRAC Currency Validation
         airac_info = evaluate_airac_cycle(str(nav_meta.get("airac_cycle", "2613")), ref_dt)
 
@@ -416,6 +448,8 @@ class RouteNavlogNode(DispatchNode):
             "assigned_meters": fl_assign["assigned_meters"],
             "flight_level_label": fl_assign["label"],
             "metric_to_imperial_transition": fl_assign["metric_to_imperial_transition"],
+            "china_airspace": china_airspace_info,
+            "high_plateau_oxygen_escape": oxygen_escape,
             "airac": airac_info,
             "overflight_fee_usd": ats["overflight_fee_usd"],
             "firs_crossed": ats["firs_crossed"],

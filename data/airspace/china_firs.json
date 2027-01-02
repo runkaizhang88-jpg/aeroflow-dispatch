@@ -1,0 +1,167 @@
+{
+  "_meta": {
+    "provider": "caac_aip_public_baseline",
+    "dataset_version": "CHINA-FIRS-V10-2027",
+    "fir_count": 10,
+    "adjacent_fir_count": 3,
+    "rvsm_system": "CAAC_METRIC_RVSM_8900M_12500M"
+  },
+  "metric_rvsm_levels": [
+    {"code": "S0890", "meters": 8900, "feet": 29100, "fl": 291, "direction": "EASTBOUND"},
+    {"code": "S0920", "meters": 9200, "feet": 30100, "fl": 301, "direction": "WESTBOUND"},
+    {"code": "S0950", "meters": 9500, "feet": 31100, "fl": 311, "direction": "EASTBOUND"},
+    {"code": "S0980", "meters": 9800, "feet": 32100, "fl": 321, "direction": "WESTBOUND"},
+    {"code": "S1010", "meters": 10100, "feet": 33100, "fl": 331, "direction": "EASTBOUND"},
+    {"code": "S1040", "meters": 10400, "feet": 34100, "fl": 341, "direction": "WESTBOUND"},
+    {"code": "S1070", "meters": 10700, "feet": 35100, "fl": 351, "direction": "EASTBOUND"},
+    {"code": "S1100", "meters": 11000, "feet": 36100, "fl": 361, "direction": "WESTBOUND"},
+    {"code": "S1130", "meters": 11300, "feet": 37100, "fl": 371, "direction": "EASTBOUND"},
+    {"code": "S1160", "meters": 11600, "feet": 38100, "fl": 381, "direction": "WESTBOUND"},
+    {"code": "S1190", "meters": 11900, "feet": 39100, "fl": 391, "direction": "EASTBOUND"},
+    {"code": "S1220", "meters": 12200, "feet": 40100, "fl": 401, "direction": "WESTBOUND"},
+    {"code": "S1250", "meters": 12500, "feet": 41100, "fl": 411, "direction": "EASTBOUND"}
+  ],
+  "firs": {
+    "ZBPE": {
+      "fir": "ZBPE",
+      "name": "Beijing FIR",
+      "name_zh": "北京飞行情报区",
+      "caac_bureau": "NORTH",
+      "acc_callsign": "Beijing Control",
+      "metric_rvsm": true,
+      "transition_alt_m": 3000,
+      "transition_lvl_m": 3600,
+      "bbox": {"lat_min": 35.0, "lat_max": 45.5, "lon_min": 105.0, "lon_max": 122.0},
+      "hubs": ["ZBAA", "ZBAD", "ZBTJ", "ZBYN", "ZBHH", "ZBSJ"]
+    },
+    "ZSHA": {
+      "fir": "ZSHA",
+      "name": "Shanghai FIR",
+      "name_zh": "上海飞行情报区",
+      "caac_bureau": "EAST",
+      "acc_callsign": "Shanghai Control",
+      "metric_rvsm": true,
+      "transition_alt_m": 3000,
+      "transition_lvl_m": 3600,
+      "bbox": {"lat_min": 23.5, "lat_max": 37.8, "lon_min": 114.5, "lon_max": 125.5},
+      "hubs": ["ZSPD", "ZSSS", "ZSHC", "ZSNJ", "ZSQD", "ZSAM", "ZSFZ", "ZSOF", "ZSCN", "ZSJN"]
+    },
+    "ZGZU": {
+      "fir": "ZGZU",
+      "name": "Guangzhou FIR",
+      "name_zh": "广州飞行情报区",
+      "caac_bureau": "CENTRAL_SOUTH",
+      "acc_callsign": "Guangzhou Control",
+      "metric_rvsm": true,
+      "transition_alt_m": 3000,
+      "transition_lvl_m": 3600,
+      "bbox": {"lat_min": 20.0, "lat_max": 29.8, "lon_min": 106.0, "lon_max": 117.5},
+      "hubs": ["ZGGG", "ZGSZ", "ZGHA", "ZGNN", "ZGKL", "ZGSD", "ZGDY"]
+    },
+    "ZHWH": {
+      "fir": "ZHWH",
+      "name": "Wuhan FIR",
+      "name_zh": "武汉飞行情报区",
+      "caac_bureau": "CENTRAL_SOUTH",
+      "acc_callsign": "Wuhan Control",
+      "metric_rvsm": true,
+      "transition_alt_m": 3000,
+      "transition_lvl_m": 3600,
+      "bbox": {"lat_min": 29.0, "lat_max": 36.2, "lon_min": 108.5, "lon_max": 116.5},
+      "hubs": ["ZHHH", "ZHCC", "ZHSN", "ZHYC"]
+    },
+    "ZJSA": {
+      "fir": "ZJSA",
+      "name": "Sanya FIR",
+      "name_zh": "三亚飞行情报区",
+      "caac_bureau": "CENTRAL_SOUTH",
+      "acc_callsign": "Sanya Control",
+      "metric_rvsm": true,
+      "transition_alt_m": 3000,
+      "transition_lvl_m": 3600,
+      "bbox": {"lat_min": 14.5, "lat_max": 20.5, "lon_min": 107.0, "lon_max": 115.0},
+      "hubs": ["ZJHK", "ZJSY", "ZJQH"]
+    },
+    "ZPKM": {
+      "fir": "ZPKM",
+      "name": "Kunming FIR",
+      "name_zh": "昆明飞行情报区",
+      "caac_bureau": "SOUTHWEST",
+      "acc_callsign": "Kunming Control",
+      "metric_rvsm": true,
+      "transition_alt_m": 4200,
+      "transition_lvl_m": 4800,
+      "bbox": {"lat_min": 21.0, "lat_max": 29.5, "lon_min": 97.3, "lon_max": 106.5},
+      "hubs": ["ZPPP", "ZPLJ", "ZPDQ", "ZPJH", "ZPDL", "ZPMS"]
+    },
+    "ZUUU": {
+      "fir": "ZUUU",
+      "name": "Chengdu / Southwest FIR",
+      "name_zh": "成都/西南飞行情报区（含西藏高高原）",
+      "caac_bureau": "SOUTHWEST",
+      "acc_callsign": "Chengdu Control / Lhasa Control",
+      "metric_rvsm": true,
+      "transition_alt_m": 5400,
+      "transition_lvl_m": 6000,
+      "high_plateau_corridor": true,
+      "bbox": {"lat_min": 25.0, "lat_max": 35.5, "lon_min": 78.5, "lon_max": 110.5},
+      "hubs": ["ZUUU", "ZUTF", "ZUCK", "ZUGY", "ZULS", "ZUDC", "ZUBD", "ZUAL", "ZUNZ", "ZURK", "ZUKD", "ZUJZ"]
+    },
+    "ZLHW": {
+      "fir": "ZLHW",
+      "name": "Lanzhou FIR",
+      "name_zh": "兰州飞行情报区",
+      "caac_bureau": "NORTHWEST",
+      "acc_callsign": "Lanzhou Control",
+      "metric_rvsm": true,
+      "transition_alt_m": 4200,
+      "transition_lvl_m": 4800,
+      "high_plateau_corridor": true,
+      "bbox": {"lat_min": 31.5, "lat_max": 42.5, "lon_min": 89.5, "lon_max": 111.5},
+      "hubs": ["ZLXY", "ZLLL", "ZLXN", "ZLIC", "ZLYS", "ZLGM", "ZLDH", "ZLXH", "ZLDL"]
+    },
+    "ZWUQ": {
+      "fir": "ZWUQ",
+      "name": "Urumqi FIR",
+      "name_zh": "乌鲁木齐飞行情报区",
+      "caac_bureau": "XINJIANG",
+      "acc_callsign": "Urumqi Control",
+      "metric_rvsm": true,
+      "transition_alt_m": 4200,
+      "transition_lvl_m": 4800,
+      "bbox": {"lat_min": 34.5, "lat_max": 49.2, "lon_min": 73.5, "lon_max": 96.5},
+      "hubs": ["ZWWW", "ZWSH", "ZWKL", "ZWAK", "ZWTN", "ZWYN", "ZWAT", "ZWKC"]
+    },
+    "ZYSH": {
+      "fir": "ZYSH",
+      "name": "Shenyang FIR",
+      "name_zh": "沈阳飞行情报区",
+      "caac_bureau": "NORTHEAST",
+      "acc_callsign": "Shenyang Control",
+      "metric_rvsm": true,
+      "transition_alt_m": 3000,
+      "transition_lvl_m": 3600,
+      "bbox": {"lat_min": 38.5, "lat_max": 53.6, "lon_min": 116.0, "lon_max": 135.1},
+      "hubs": ["ZYTX", "ZYTL", "ZYHB", "ZYCC", "ZYMD", "ZYYJ", "ZYJM"]
+    }
+  },
+  "adjacent_firs": {
+    "VHHK": {"fir": "VHHK", "name": "Hong Kong FIR", "metric_rvsm": false, "transition_alt_ft": 9000},
+    "VMMC": {"fir": "VMMC", "name": "Macao ATZ", "metric_rvsm": false, "transition_alt_ft": 9000},
+    "RCAA": {"fir": "RCAA", "name": "Taipei FIR", "metric_rvsm": false, "transition_alt_ft": 11000}
+  },
+  "metric_imperial_transfer_points": [
+    {"id": "AGAVO", "lat": 37.13, "lon": 124.00, "from_fir": "ZSHA", "to_fir": "RKRR", "direction": "EAST_TO_IMPERIAL"},
+    {"id": "SADLI", "lat": 31.50, "lon": 124.00, "from_fir": "ZSHA", "to_fir": "RJJJ", "direction": "EAST_TO_IMPERIAL"},
+    {"id": "TAMOT", "lat": 22.36, "lon": 113.87, "from_fir": "ZGZU", "to_fir": "VHHK", "direction": "SOUTH_TO_IMPERIAL"},
+    {"id": "BEKOL", "lat": 22.54, "lon": 114.13, "from_fir": "ZGZU", "to_fir": "VHHK", "direction": "SOUTH_TO_IMPERIAL"},
+    {"id": "SIKOU", "lat": 20.84, "lon": 111.50, "from_fir": "ZJSA", "to_fir": "VHHK", "direction": "SOUTH_TO_IMPERIAL"},
+    {"id": "IKUBA", "lat": 47.43, "lon": 134.97, "from_fir": "ZYSH", "to_fir": "UHHH", "direction": "NORTHEAST_TO_IMPERIAL"},
+    {"id": "BUMBO", "lat": 49.40, "lon": 117.75, "from_fir": "ZYSH", "to_fir": "UIAA", "direction": "NORTH_TO_IMPERIAL"},
+    {"id": "NIXAL", "lat": 43.30, "lon": 111.88, "from_fir": "ZBPE", "to_fir": "ZMUB", "direction": "NORTH_TO_IMPERIAL"},
+    {"id": "SARIN", "lat": 42.10, "lon": 80.20, "from_fir": "ZWUQ", "to_fir": "UAAA", "direction": "WEST_TO_IMPERIAL"},
+    {"id": "PURPA", "lat": 37.02, "lon": 75.43, "from_fir": "ZWUQ", "to_fir": "OPLR", "direction": "WEST_TO_IMPERIAL"},
+    {"id": "SAGAG", "lat": 21.18, "lon": 101.62, "from_fir": "ZPKM", "to_fir": "VLVT", "direction": "SOUTH_TO_IMPERIAL"},
+    {"id": "BIPOP", "lat": 24.42, "lon": 97.60, "from_fir": "ZPKM", "to_fir": "VYYF", "direction": "WEST_TO_IMPERIAL"}
+  ]
+}

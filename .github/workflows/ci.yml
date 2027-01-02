@@ -95,6 +95,17 @@ jobs:
               versions = store.schema_versions()
               assert "007_v8_child_rls_lmc_worm_airac_cms" in versions
               assert "008_v9_child_rls_backfill_and_flight_legs" in versions
+              assert "009_v10_china_occ_governance_bus_and_partitioning" in versions
+
+              # Verify GM/T SM2/SM3/SM4 national cryptography self-test
+              from aeroflow.security.gm_crypto import run_gm_self_test
+              gm = run_gm_self_test()
+              assert gm["passed"] is True, f"GM/T SM2/SM3/SM4 self-test failed: {gm}"
+
+              # Verify seeded China carrier tenants
+              tenants = store.list_airline_tenants()
+              t_ids = {t["airline_id"] for t in tenants}
+              assert {"CCA", "CES", "CSN", "CSC"}.issubset(t_ids)
 
               # Save release + dual-sign + WORM + cumulative LMC + M&E WO close/reopen + EFB + OpsSpecs + CMS + AIRAC under TENANT_A
               ofp = {
@@ -118,6 +129,23 @@ jobs:
                   release_id=rel_a["release_id"], role="CAPTAIN", signer_id="pic_a",
                   signer_name="Capt A", license_no="ATPL-A", expected_audit_hash="hash_pg_a", airline_id="TENANT_A",
               )
+              # Verify dual-crypto (Ed25519 + GM/T SM2/SM3) release signatures!
+              sig_verify = store.verify_release_signatures(rel_a["release_id"], airline_id="TENANT_A")
+              assert sig_verify["all_verified"] is True
+
+              # v10 Dispatcher seats & OCC protocol bus events under TENANT_A
+              store.upsert_dispatcher_seat(
+                  seat_id="SEAT-A1", airline_id="TENANT_A", seat_name="North Trunk Desk 1",
+                  sector_scope="ZBPE_TRUNK", dispatcher_id="disp_a", dispatcher_name="Disp A", license_no="FD-A",
+              )
+              assert len(store.list_dispatcher_seats(airline_id="TENANT_A")) == 1
+              store.record_protocol_event(
+                  airline_id="TENANT_A", protocol="ATMB_SAM_CTOT", flight_no="CCA101",
+                  release_id=rel_a["release_id"], severity="WARN", raw_message="SAM CCA101 CTOT=1945Z",
+                  parsed={"ctot_utc": "2026-12-24T19:45:00Z"},
+              )
+              assert len(store.list_protocol_events(airline_id="TENANT_A", flight_no="CCA101")) == 1
+
               # Cumulative LMC test: +300 kg in-envelope, then +300 kg -> cumulative +600 kg > 500 kg triggers amendment!
               lmc1 = store.apply_dcs_lmc(release_id=rel_a["release_id"], actor_id="dcs_a", cargo_delta_kg=300.0, lmc_threshold_kg=500.0, airline_id="TENANT_A")
               assert lmc1["amendment_triggered"] is False
@@ -157,14 +185,20 @@ jobs:
               act = store.activate_airac_cycle(cycle_id="2701", actor_id="admin_a", airline_id="TENANT_A")
               assert act["status"] == "ACTIVE"
 
+              # CAAC Regulatory inspection overview works cleanly under PG non-superuser RLS
+              reg = store.get_regulator_national_overview(inspector_id="caac_01", inspector_name="CAAC Inspector")
+              assert reg["tenant_count"] >= 6
+
               # Cross-tenant RLS isolation proof under TENANT_B (enforced at PostgreSQL engine level!)
               assert store.get_release(rel_a["release_id"], airline_id="TENANT_B") is None
               assert store.list_releases(airline_id="TENANT_B") == []
               assert store.list_fleet_timeline(airline_id="TENANT_B") == []
+              assert store.list_dispatcher_seats(airline_id="TENANT_B") == []
+              assert store.list_protocol_events(airline_id="TENANT_B") == []
               assert store.get_cms_crew_roster(airline_id="TENANT_B", flight_no="CCA101") is None
               assert store.verify_tenant_worm_ledger("TENANT_A")["length"] == 1
               assert store.verify_tenant_worm_ledger("TENANT_B")["length"] == 0
-              # Direct raw SQL check proving child & v9 tables are RLS-blocked!
+              # Direct raw SQL check proving child, v9 & v10 tables are RLS-blocked!
               conn_b = store._connect_tenant("TENANT_B")
               try:
                   with conn_b:
@@ -172,11 +206,13 @@ jobs:
                       assert conn_b.execute("SELECT COUNT(*) FROM lmc_amendments").fetchone()[0] == 0
                       assert conn_b.execute("SELECT COUNT(*) FROM worm_chain_ledger").fetchone()[0] == 0
                       assert conn_b.execute("SELECT COUNT(*) FROM flight_legs").fetchone()[0] == 0
+                      assert conn_b.execute("SELECT COUNT(*) FROM dispatcher_seats").fetchone()[0] == 0
+                      assert conn_b.execute("SELECT COUNT(*) FROM occ_protocol_events").fetchone()[0] == 0
               finally:
                   conn_b.close()
               # Shared dataset_snapshots remains readable without tenant RLS lockout
               snap = store.get_dataset_snapshot("airports")
               assert snap is not None and snap[1]["dataset_version"] == "v2"
-              print("PostgreSQL 16 FORCE RLS + Migrations 001-008 + Cumulative LMC + M&E WO + AIRAC VERIFIED!")
+              print("PostgreSQL 16 FORCE RLS + Migrations 001-009 + GM/T SM2/SM3 + China Governance & Bus VERIFIED!")
           PY
 

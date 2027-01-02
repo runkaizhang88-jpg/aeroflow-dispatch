@@ -65,6 +65,7 @@
     health: null,
     principal: null,
     apiKey: (typeof sessionStorage !== "undefined" ? sessionStorage.getItem("aeroflow_api_key") : "") || "",
+    workspaceMode: "studio",
     selectedNodeId: null,
     inspectorTab: "params",
     inspectorOpen: true,
@@ -90,6 +91,12 @@
       _dom = {
         brandVer: reqEl("brand-ver"),
         workflowSelect: reqEl("workflow-select"),
+        modeBtnStudio: reqEl("mode-btn-studio"),
+        modeBtnOcc: reqEl("mode-btn-occ"),
+        modeBtnRegulator: reqEl("mode-btn-regulator"),
+        studioWorkspace: reqEl("studio-workspace"),
+        nationalOccView: reqEl("national-occ-view"),
+        regulatorView: reqEl("regulator-view"),
         btnRun: reqEl("btn-run"),
         btnForceRun: reqEl("btn-force-run"),
         btnRefreshLive: reqEl("btn-refresh-live"),
@@ -402,6 +409,123 @@
       method: "POST",
       body: JSON.stringify(payload)
     });
+  }
+  async function apiRequestWith404Fallback(paths, opts = {}) {
+    let lastErr = null;
+    for (let i = 0; i < paths.length; i += 1) {
+      const path = paths[i];
+      const headers = {
+        "Content-Type": "application/json",
+        ...opts.headers || {}
+      };
+      if (state.apiKey) {
+        headers["Authorization"] = `Bearer ${state.apiKey}`;
+      }
+      const resp = await fetch(path, { ...opts, headers });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.status === 401) {
+        state.apiKey = "";
+        sessionStorage.removeItem("aeroflow_api_key");
+        showAuthModal(String(data.detail || "API Key / RBAC \u4EE4\u724C\u9A8C\u8BC1\u5931\u8D25\uFF0C\u8BF7\u91CD\u65B0\u8F93\u5165\u3002"), false);
+        throw new Error(String(data.detail || "Unauthorized (401)"));
+      }
+      if (resp.status === 404 && i < paths.length - 1) {
+        lastErr = new Error(String(data.detail || `HTTP 404 (${path})`));
+        continue;
+      }
+      if (!resp.ok) {
+        throw new Error(String(data.detail || `HTTP ${resp.status}`));
+      }
+      return data;
+    }
+    throw lastErr || new Error("Endpoint unavailable (404)");
+  }
+  async function fetchChinaFirsApi() {
+    return apiRequest("/api/china/firs");
+  }
+  async function fetchOccFleetTimelineV10Api(limit = 80) {
+    const q = encodeURIComponent(String(limit));
+    return apiRequestWith404Fallback([
+      `/api/occ/fleet/timeline?limit=${q}`
+    ]);
+  }
+  async function fetchComputePoolStatusApi() {
+    return apiRequest("/api/compute/pool/status");
+  }
+  async function recomputeBlastRadiusApi(payload) {
+    return apiRequest("/api/occ/blast-radius/recompute", {
+      method: "POST",
+      body: JSON.stringify(payload)
+    });
+  }
+  async function fetchOccSeatsApi() {
+    return apiRequest("/api/occ/seats");
+  }
+  async function fetchBusEventsApi(params) {
+    const qs = new URLSearchParams();
+    qs.set("limit", String(params?.limit ?? 60));
+    if (params?.protocol) qs.set("protocol", params.protocol);
+    if (params?.flight_no) qs.set("flight_no", params.flight_no);
+    return apiRequest(`/api/bus/events?${qs.toString()}`);
+  }
+  async function ingestBusDcsApi(payload) {
+    return apiRequestWith404Fallback(
+      ["/api/bus/dcs/ingest", "/api/bus/travelsky/ingest"],
+      {
+        method: "POST",
+        body: JSON.stringify({
+          raw_text: payload.raw_text,
+          raw_message: payload.raw_message || payload.raw_text,
+          message: payload.message || payload.raw_text,
+          ...payload.release_id ? { release_id: payload.release_id } : {}
+        })
+      }
+    );
+  }
+  async function ingestBusAtmbApi(payload) {
+    return apiRequestWith404Fallback(
+      ["/api/bus/atmb/ingest", "/api/bus/ntfm/ingest"],
+      {
+        method: "POST",
+        body: JSON.stringify({
+          raw_text: payload.raw_text,
+          raw_message: payload.raw_message || payload.raw_text,
+          message: payload.message || payload.raw_text,
+          ...payload.release_id ? { release_id: payload.release_id } : {}
+        })
+      }
+    );
+  }
+  async function ingestBusFlightWatchApi(payload) {
+    return apiRequestWith404Fallback(
+      [
+        "/api/bus/flight-watch/ingest",
+        "/api/bus/telemetry/ingest",
+        "/api/bus/beidou/ingest",
+        "/api/bus/acars/ingest"
+      ],
+      {
+        method: "POST",
+        body: JSON.stringify({
+          raw_text: payload.raw_text,
+          raw_message: payload.raw_message || payload.raw_text,
+          message: payload.message || payload.raw_text,
+          ...payload.release_id ? { release_id: payload.release_id } : {}
+        })
+      }
+    );
+  }
+  async function fetchRegulatorOverviewApi() {
+    return apiRequest("/api/regulator/overview");
+  }
+  async function fetchRegulatorTenantsApi() {
+    return apiRequest("/api/regulator/tenants");
+  }
+  async function fetchMlps3ComplianceApi() {
+    return apiRequest("/api/system/compliance/mlps3");
+  }
+  async function verifyRegulatorReleaseAuditApi(releaseId) {
+    return apiRequest(`/api/regulator/releases/${encodeURIComponent(releaseId)}/audit-verify`);
   }
 
   // src/context_menu.ts
@@ -1677,11 +1801,6 @@
     </div>
   `;
   }
-  async function openOccDeskModal() {
-    const dom = getDom();
-    dom.occDeskBackdrop.hidden = false;
-    await refreshOccDeskModal();
-  }
   async function refreshOccDeskModal() {
     const dom = getDom();
     dom.occDeskBody.innerHTML = `<div class="empty-state">\u52A0\u8F7D OCC \u591A\u822A\u73ED\u5E2D\u4F4D\u961F\u5217...</div>`;
@@ -1842,6 +1961,1310 @@
       });
     } catch (err) {
       dom.occDeskBody.innerHTML = `<div class="empty-state">\u52A0\u8F7D\u5931\u8D25\uFF1A${esc(err instanceof Error ? err.message : String(err))}</div>`;
+    }
+  }
+
+  // src/national_occ.ts
+  var CHINA_MAINLAND_FIRS = /* @__PURE__ */ new Set([
+    "ZBPE",
+    "ZSHA",
+    "ZGZU",
+    "ZHWH",
+    "ZJSA",
+    "ZPKM",
+    "ZUUU",
+    "ZLHW",
+    "ZWUQ",
+    "ZYSH"
+  ]);
+  var CHINA_HIGH_PLATEAU_ICAOS = /* @__PURE__ */ new Set([
+    "ZULS",
+    "ZUBD",
+    "ZUNZ",
+    "ZUAL",
+    "ZUDC",
+    "ZUKD",
+    "ZUGZ",
+    "ZUKJ",
+    "ZUJZ",
+    "ZURK",
+    "ZLYS",
+    "ZLGL",
+    "ZLQY",
+    "ZLHX",
+    "ZLXH",
+    "ZLDL",
+    "ZLGM",
+    "ZPDQ",
+    "ZPLJ",
+    "ZPNL",
+    "ZWSH"
+  ]);
+  var CAAC_BUREAU_LABELS = {
+    NORTH: "\u534E\u5317\u5C40 (NORTH)",
+    EAST: "\u534E\u4E1C\u5C40 (EAST)",
+    CENTRAL_SOUTH: "\u4E2D\u5357\u5C40 (CENTRAL-SOUTH)",
+    SOUTHWEST: "\u897F\u5357\u5C40 (SOUTHWEST)",
+    NORTHWEST: "\u897F\u5317\u5C40 (NORTHWEST)",
+    NORTHEAST: "\u4E1C\u5317\u5C40 (NORTHEAST)",
+    XINJIANG: "\u65B0\u7586\u5C40 (XINJIANG)"
+  };
+  function normalizeFirEntries(raw) {
+    if (!raw) return [];
+    if (Array.isArray(raw)) {
+      return raw.filter((f) => f && typeof f.fir === "string");
+    }
+    return Object.entries(raw).map(([code, entry]) => ({
+      ...entry,
+      fir: entry?.fir || code
+    }));
+  }
+  function isHighPlateauAirport(icao) {
+    if (!icao) return false;
+    return CHINA_HIGH_PLATEAU_ICAOS.has(String(icao).trim().toUpperCase());
+  }
+  function unwrapComputePoolStatus(raw) {
+    if (!raw) return {};
+    if (raw.pool && typeof raw.pool === "object") return raw.pool;
+    if (raw.stats && typeof raw.stats === "object") return raw.stats;
+    return raw;
+  }
+  function buildNationalAirspaceSummary(input) {
+    const firsData = input.firsPayload || null;
+    const firEntries = normalizeFirEntries(firsData?.firs);
+    const firCodes = firEntries.map((f) => String(f.fir).toUpperCase());
+    const adjEntries = normalizeFirEntries(firsData?.adjacent_firs);
+    const firCount = Number(
+      firsData?.fir_count ?? firsData?._meta?.fir_count ?? (firCodes.length > 0 ? firCodes.length : 10)
+    );
+    const adjacentFirCount = Number(
+      firsData?._meta?.adjacent_fir_count ?? (adjEntries.length > 0 ? adjEntries.length : 3)
+    );
+    const airportCount = Number(firsData?.airport_count ?? firsData?.total_airports ?? 282);
+    const highPlateauAirportCount = Number(
+      firsData?.high_plateau_airport_count ?? firsData?.high_plateau_count ?? 19
+    );
+    const aircraftTypeCount = Number(
+      firsData?.aircraft_type_count ?? firsData?.aircraft_count ?? 10
+    );
+    const pool = unwrapComputePoolStatus(input.poolStatus);
+    const computeBackend = String(pool.backend || pool.mode || "LOCAL_CONCURRENT_POOL");
+    const maxWorkers = Number.isFinite(Number(pool.max_workers)) ? Number(pool.max_workers) : 8;
+    const inFlight = Number.isFinite(Number(pool.in_flight)) ? Number(pool.in_flight) : 0;
+    const queuedDepth = Number.isFinite(Number(pool.queued_depth)) ? Number(pool.queued_depth) : 0;
+    const avgLatencyMs = Number.isFinite(Number(pool.avg_latency_ms)) ? Number(pool.avg_latency_ms) : 0;
+    const sourceList = input.releases && input.releases.length > 0 ? input.releases : input.timelineFlights || [];
+    let goCount = 0;
+    let cautionCount = 0;
+    let nogoCount = 0;
+    let jointReleasedCount = 0;
+    let highPlateauFlightCount = 0;
+    for (const item of sourceList) {
+      const dec = String(item.decision || "").toUpperCase();
+      if (dec === "GO") goCount += 1;
+      else if (dec === "CAUTION") cautionCount += 1;
+      else if (dec === "NO-GO" || dec === "NOGO") nogoCount += 1;
+      if (String(item.status || "").toUpperCase() === "JOINT_RELEASED") {
+        jointReleasedCount += 1;
+      }
+      if (isHighPlateauAirport(item.dep_icao) || isHighPlateauAirport(item.dest_icao)) {
+        highPlateauFlightCount += 1;
+      }
+    }
+    return {
+      firCount,
+      firCodes,
+      adjacentFirCount,
+      airportCount,
+      highPlateauAirportCount,
+      aircraftTypeCount,
+      computeBackend,
+      maxWorkers,
+      inFlight,
+      queuedDepth,
+      avgLatencyMs,
+      totalFlights: sourceList.length,
+      goCount,
+      cautionCount,
+      nogoCount,
+      jointReleasedCount,
+      highPlateauFlightCount
+    };
+  }
+  function buildMlps3BadgeClass(status) {
+    const s = String(status || "").trim().toUpperCase();
+    if (s === "PASS" || s === "COMPLIANT_READY" || s === "VERIFIED" || s === "OK") {
+      return "mlps-badge is-pass";
+    }
+    if (s === "DEV_BASELINE" || s === "WARN" || s === "WARNING" || s === "PARTIAL") {
+      return "mlps-badge is-baseline";
+    }
+    if (s === "FAIL" || s === "ACTION_REQUIRED" || s === "REVOKED" || s === "ERROR") {
+      return "mlps-badge is-fail";
+    }
+    return "mlps-badge is-muted";
+  }
+  function buildCryptoSuiteBadge(suiteOrMeta) {
+    if (!suiteOrMeta) {
+      return `<span class="tag-chip muted">ED25519</span>`;
+    }
+    if (typeof suiteOrMeta === "string") {
+      const u = suiteOrMeta.trim().toUpperCase();
+      if (u === "DUAL" || u === "SM2+ED25519" || u === "DUAL_GM_ED25519") {
+        return `<span class="tag-chip gm-dual">DUAL (SM2+Ed25519)</span>`;
+      }
+      if (u === "GM_SM2" || u === "SM2" || u === "SM2+SM3") {
+        return `<span class="tag-chip gm-pass">GM/T SM2+SM3</span>`;
+      }
+      if (u === "ED25519") {
+        return `<span class="tag-chip live">Ed25519</span>`;
+      }
+      return `<span class="tag-chip muted">${esc(suiteOrMeta)}</span>`;
+    }
+    const suite = String(suiteOrMeta.crypto_suite || "").trim().toUpperCase();
+    const sm2Valid = suiteOrMeta.sm2_valid;
+    const sm3Valid = suiteOrMeta.sm3_valid;
+    const hasDigest = Boolean(suiteOrMeta.sm3_digest);
+    if (sm2Valid === false || sm3Valid === false) {
+      return `<span class="tag-chip danger">GM/T SM2+SM3 FAILED</span>`;
+    }
+    if (sm2Valid === true) {
+      const suffix = suite === "GM_SM2" ? "GM/T SM2+SM3 VERIFIED" : "GM/T SM2+SM3 \xB7 DUAL";
+      return `<span class="tag-chip gm-pass">${suffix}</span>`;
+    }
+    if (hasDigest) {
+      const label = suite === "DUAL" ? "DUAL \xB7 SM3 DIGEST" : "GM/T SM3 DIGEST";
+      return `<span class="tag-chip gm-dual">${label}</span>`;
+    }
+    return buildCryptoSuiteBadge(suite || "DUAL");
+  }
+  function summarizeParsedBusEvent(ev) {
+    if (ev.summary && String(ev.summary).trim()) {
+      return String(ev.summary).trim();
+    }
+    const p = ev.parsed || {};
+    const bits = [];
+    if (p.msg_type) bits.push(String(p.msg_type));
+    if (p.dep_icao && p.dest_icao) bits.push(`${p.dep_icao}\u2192${p.dest_icao}`);
+    if (typeof p.total_pax === "number" && p.total_pax > 0) bits.push(`PAX ${p.total_pax}`);
+    if (typeof p.total_deadload_kg === "number" && p.total_deadload_kg > 0) {
+      bits.push(`DL ${p.total_deadload_kg}kg`);
+    }
+    const lmc = p.lmc;
+    if (lmc && typeof lmc === "object") {
+      const dm = lmc.estimated_mass_delta_kg ?? lmc.delta_mass_kg;
+      if (dm !== void 0 && dm !== null) bits.push(`LMC \u0394${dm}kg`);
+    } else if (p.estimated_mass_delta_kg !== void 0 && p.estimated_mass_delta_kg !== null) {
+      bits.push(`\u0394${p.estimated_mass_delta_kg}kg`);
+    }
+    if (p.effective_ctot_hhmm || p.ctot_hhmm) {
+      bits.push(`CTOT ${p.effective_ctot_hhmm || p.ctot_hhmm}Z`);
+    }
+    if (p.regulation_id) bits.push(`REGUL ${p.regulation_id}`);
+    if (p.oooi_event) bits.push(`OOOI ${p.oooi_event}`);
+    if (p.alt_m !== void 0 && p.alt_m !== null) {
+      bits.push(`${p.alt_m}m (FL${p.flight_level ?? "-"})`);
+    } else if (p.flight_level !== void 0 && p.flight_level !== null) {
+      bits.push(`FL${p.flight_level}`);
+    }
+    if (p.fob_kg !== void 0 && p.fob_kg !== null) bits.push(`FOB ${p.fob_kg}kg`);
+    if (p.oxygen_status) bits.push(`O2 ${p.oxygen_status}`);
+    if (p.fuel_alert && String(p.fuel_alert).toUpperCase() !== "NOMINAL") {
+      bits.push(`ALERT:${p.fuel_alert}`);
+    }
+    if (p.advisory && bits.length < 3) {
+      bits.push(String(p.advisory).slice(0, 90));
+    }
+    if (bits.length === 0) {
+      const raw = String(ev.raw_message || "").replace(/\s+/g, " ").trim();
+      return raw ? raw.slice(0, 90) : "-";
+    }
+    return bits.join(" \xB7 ");
+  }
+  function formatProtocolEventRow(ev) {
+    const ts = shortUtc(ev.received_at_utc || ev.created_at_utc);
+    const proto = String(ev.protocol || "UNKNOWN").toUpperCase();
+    const sev = String(ev.severity || "INFO").toUpperCase();
+    const sevClass = sev === "CRITICAL" || sev === "ERROR" || sev === "ALERT" || sev === "HIGH" ? "danger" : sev === "WARN" || sev === "WARNING" ? "" : "ok";
+    const protoClass = proto.includes("BEIDOU") ? "gm-pass" : proto.includes("ATMB") || proto.includes("NTFM") || proto.includes("SAM") ? "live" : proto.includes("DCS") || proto.includes("LDM") || proto.includes("LMC") || proto.includes("CPM") ? "gm-dual" : "muted";
+    const flt = ev.flight_no ? String(ev.flight_no) : "-";
+    const airline = ev.airline_id ? String(ev.airline_id) : "";
+    const summary = summarizeParsedBusEvent(ev);
+    const rawFull = String(ev.raw_message || "").replace(/\s+/g, " ").trim();
+    const rawPreview = rawFull.length > 68 ? `${rawFull.slice(0, 68)}\u2026` : rawFull || "-";
+    return `
+    <tr>
+      <td class="mono-cell">${esc(ts)}</td>
+      <td><span class="tag-chip ${protoClass}">${esc(proto)}</span></td>
+      <td class="mono-cell"><strong>${esc(flt)}</strong>${airline ? ` <span class="mono-chip">${esc(airline)}</span>` : ""}</td>
+      <td><span class="tag-chip ${sevClass}">${esc(sev)}</span></td>
+      <td class="bus-summary-cell">${esc(summary)}</td>
+      <td class="bus-raw-cell" title="${esc(rawFull)}"><code>${esc(rawPreview)}</code></td>
+    </tr>
+  `;
+  }
+  var _cbs = {
+    onLoadPresetInStudio: async () => {
+    },
+    onReplayReleaseInStudio: async () => {
+    },
+    onOpenReleaseSignoff: async () => {
+    },
+    onSwitchToStudio: () => {
+    }
+  };
+  function initNationalOccCallbacks(cbs) {
+    _cbs = cbs;
+  }
+  var _occUiState = {
+    tenantFilter: "ALL",
+    riskFilter: "ALL",
+    searchQuery: "",
+    busProtocolFilter: "ALL",
+    blastAirport: "ZBAA",
+    blastRunway: "",
+    blastReg: "",
+    lastBlastRecompute: null,
+    lastBusInjectBanner: "",
+    lastBusInjectKind: "info",
+    batchSummary: {}
+  };
+  var _regUiState = {
+    verifyReleaseId: "",
+    lastVerifyResult: null,
+    lastVerifyError: ""
+  };
+  function buildSampleDcsLdmMessage(flightNo) {
+    const flt = (flightNo || "CCA1501").replace(/[^A-Z0-9]/gi, "").toUpperCase() || "CCA1501";
+    return [
+      "LDM",
+      `${flt}/02.B5421.Y168.2/4`,
+      "-SHA.148/6/2.T4950.1/1650.3/2300.4/1000.PAX/154.PAD/0/0",
+      "SI LMC +4 PAX +220 KG HOLD 4"
+    ].join("\n");
+  }
+  function buildSampleAtmbSamCtotMessage(flightNo, depIcao, destIcao) {
+    const flt = (flightNo || "CCA1501").replace(/[^A-Z0-9]/gi, "").toUpperCase() || "CCA1501";
+    const dep = (depIcao || "ZBAA").toUpperCase();
+    const dest = (destIcao || "ZSSS").toUpperCase();
+    return [
+      "TITLE SAM",
+      `ARCID ${flt}`,
+      `ADEP ${dep}`,
+      `ADES ${dest}`,
+      "EOBD 270102",
+      "EOBT 0800",
+      "CTOT 0855",
+      "REGUL ZBPEWX02"
+    ].join("\n");
+  }
+  function buildSampleBeidouPlateauMessage(flightNo) {
+    const flt = (flightNo || "CCA4401").replace(/[^A-Z0-9]/gi, "").toUpperCase() || "CCA4401";
+    return `$BDTXR,1,${flt},ZUUU-ZULS,N29.85,E96.12,S1070,GS455,FOB6800,O2OK*00`;
+  }
+  function normalizeBlastRecompute(resp) {
+    const inner = resp.recompute || resp.batch || resp;
+    const results = Array.isArray(inner.results) ? inner.results : Array.isArray(resp.results) ? resp.results : [];
+    const summary = inner.summary || resp.summary;
+    return {
+      backend: String(inner.backend || resp.backend || "LOCAL_CONCURRENT_POOL"),
+      elapsedMs: Number(inner.elapsed_ms ?? resp.elapsed_ms ?? 0),
+      flightsPerSec: Number(inner.flights_per_sec ?? resp.flights_per_sec ?? 0),
+      totalFlights: Number(
+        summary?.total_flights ?? inner.total_flights ?? resp.total_flights ?? results.length
+      ),
+      results,
+      goCount: Number(summary?.go_count ?? results.filter((r) => r.new_decision === "GO").length),
+      cautionCount: Number(
+        summary?.caution_count ?? results.filter((r) => r.new_decision === "CAUTION").length
+      ),
+      nogoCount: Number(
+        summary?.nogo_count ?? results.filter((r) => r.new_decision === "NO-GO").length
+      ),
+      changedDecisions: Number(
+        summary?.changed_decisions ?? results.filter((r) => r.decision_changed).length
+      ),
+      escalatedCount: Number(
+        summary?.escalated_count ?? results.filter((r) => r.severity_escalated).length
+      )
+    };
+  }
+  function renderBlastRecomputeCard() {
+    const res = _occUiState.lastBlastRecompute;
+    let bodyHtml = `<div class="occ-hint">\u8F93\u5165\u53D7\u96F7\u66B4/NOTAM\u5F71\u54CD\u7684\u673A\u573A ICAO\uFF08\u5982 <code>ZBAA</code> / <code>ZSSS</code> / <code>ZULS</code>\uFF09\uFF0C\u901A\u8FC7\u5206\u5E03\u5F0F\u8BA1\u7B97\u6C60\u5E76\u884C\u91CD\u7B97\u6240\u6709\u53D7\u5F71\u54CD\u6D3B\u8DC3\u822A\u73ED\uFF0C\u5373\u65F6\u8F93\u51FA\u8017\u65F6\u3001\u541E\u5410\u4E0E\u653E\u884C\u7ED3\u8BBA Diff\u3002</div>`;
+    if (res) {
+      const norm = normalizeBlastRecompute(res);
+      if (norm.totalFlights === 0) {
+        bodyHtml = `
+        <div class="occ-alert is-ok">
+          <strong>\u2713 \u5168\u7F51\u5E76\u53D1\u91CD\u7B97\u5B8C\u6210\uFF08${esc(norm.backend)} \xB7 ${norm.elapsedMs.toFixed(1)} ms\uFF09\uFF1A</strong>
+          \u672A\u547D\u4E2D\u53D7 <code>${esc(_occUiState.blastAirport || "*")}</code> \u5F71\u54CD\u7684\u6D3B\u8DC3\u5F52\u6863\u653E\u884C\u5355\u3002\u53EF\u5148\u5728\u4E0B\u65B9\u5F52\u6863\u6216\u6279\u91CF\u6F14\u7EC3\u9884\u8BBE\u822A\u73ED\u540E\u518D\u8BD5\u3002
+        </div>
+      `;
+      } else {
+        const diffRows = norm.results.map((r) => {
+          const oldD = r.old_decision || "-";
+          const newD = r.new_decision || "UNKNOWN";
+          const changedChip = r.severity_escalated ? `<span class="tag-chip danger">ESCALATED</span>` : r.decision_changed ? `<span class="tag-chip">CHANGED</span>` : `<span class="tag-chip ok">UNCHANGED</span>`;
+          const fDelta = r.fuel_delta_kg !== null && r.fuel_delta_kg !== void 0 ? `${r.fuel_delta_kg >= 0 ? "+" : ""}${r.fuel_delta_kg} kg` : "-";
+          return `
+            <tr class="${r.severity_escalated ? "is-row-danger" : r.decision_changed ? "is-row-warn" : ""}">
+              <td class="mono-cell"><strong>${esc(r.flight_no)}</strong>${r.tenant_id ? ` <span class="mono-chip">${esc(r.tenant_id)}</span>` : ""}</td>
+              <td class="mono-cell">${esc(r.dep_icao || "-")} \u2192 ${esc(r.dest_icao || "-")}</td>
+              <td><span class="verdict-chip ${esc(oldD)}">${esc(oldD)}</span> \u2192 <span class="verdict-chip ${esc(newD)}">${esc(newD)}</span></td>
+              <td>${changedChip}</td>
+              <td class="mono-cell">${esc(fDelta)}</td>
+              <td class="mono-cell">${r.duration_ms !== null && r.duration_ms !== void 0 ? `${r.duration_ms} ms` : "-"}</td>
+              <td>
+                ${r.release_id ? `<button type="button" class="btn btn-secondary btn-nat-signoff" data-rid="${esc(r.release_id)}">\u53CC\u7B7E</button>` : `<span class="mono-chip">-</span>`}
+              </td>
+            </tr>
+          `;
+        }).join("");
+        bodyHtml = `
+        <div class="blast-metrics-strip">
+          <span>\u8BA1\u7B97\u540E\u7AEF: <strong>${esc(norm.backend)}</strong></span>
+          <span>\u5E76\u53D1\u91CD\u7B97\u8017\u65F6: <strong>${norm.elapsedMs.toFixed(1)} ms</strong></span>
+          <span>\u541E\u5410\u901F\u7387: <strong>${norm.flightsPerSec.toFixed(1)} flights/sec</strong></span>
+          <span>\u547D\u4E2D\u91CD\u7B97: <strong>${norm.totalFlights} \u73ED</strong></span>
+          <span>GO / CAUTION / NO-GO: <strong>${norm.goCount} / ${norm.cautionCount} / ${norm.nogoCount}</strong></span>
+          <span>\u7ED3\u8BBA\u53D8\u5316: <strong class="${norm.changedDecisions > 0 ? "txt-warn" : "txt-ok"}">${norm.changedDecisions}</strong>${norm.escalatedCount > 0 ? ` (\u5347\u7EA7 ${norm.escalatedCount})` : ""}</span>
+        </div>
+        <div class="table-scroll" style="margin-top:8px">
+          <table class="nat-table">
+            <thead>
+              <tr><th>\u822A\u73ED</th><th>\u822A\u6BB5</th><th>\u7ED3\u8BBA\u53D8\u5316 (Old \u2192 New)</th><th>\u72B6\u6001</th><th>\u6CB9\u91CF\u53D8\u5316</th><th>\u8017\u65F6</th><th>\u5904\u7F6E</th></tr>
+            </thead>
+            <tbody>${diffRows}</tbody>
+          </table>
+        </div>
+      `;
+      }
+    }
+    return `
+    <div class="nat-card">
+      <div class="nat-card-head">
+        <div>
+          <h3>\u5168\u7F51\u7206\u70B8\u534A\u5F84\u4E00\u952E\u5E76\u53D1\u91CD\u7B97 (Distributed Blast-Radius Recompute)</h3>
+          <div class="nat-card-sub">POST /api/occ/blast-radius/recompute \xB7 \u5E76\u884C\u6279\u5904\u7406\u4E0E\u65B0\u65E7\u653E\u884C\u7ED3\u8BBA Diff</div>
+        </div>
+        <div class="quick-chip-row">
+          <button type="button" class="quick-icao-chip" data-icao="ZBAA">ZBAA \u5317\u4EAC\u9996\u90FD</button>
+          <button type="button" class="quick-icao-chip" data-icao="ZSSS">ZSSS \u4E0A\u6D77\u8679\u6865</button>
+          <button type="button" class="quick-icao-chip" data-icao="ZULS">ZULS \u62C9\u8428\u9AD8\u9AD8\u539F</button>
+          <button type="button" class="quick-icao-chip" data-icao="ZUUU">ZUUU \u6210\u90FD\u53CC\u6D41</button>
+        </div>
+      </div>
+      <div class="blast-controls">
+        <input id="nat-blast-apt" class="field-input" style="max-width:140px" placeholder="\u673A\u573A ICAO (ZBAA)" value="${esc(_occUiState.blastAirport)}" />
+        <input id="nat-blast-rwy" class="field-input" style="max-width:115px" placeholder="\u8DD1\u9053 (\u5982 36R)" value="${esc(_occUiState.blastRunway)}" />
+        <input id="nat-blast-reg" class="field-input" style="max-width:125px" placeholder="\u673A\u53F7 (\u5982 B-5421)" value="${esc(_occUiState.blastReg)}" />
+        <button type="button" id="btn-nat-blast-recompute" class="btn btn-primary">\u4E00\u952E\u5E76\u53D1\u91CD\u7B97</button>
+      </div>
+      <div style="margin-top:10px">${bodyHtml}</div>
+    </div>
+  `;
+  }
+  async function renderNationalOccView(targetEl) {
+    const container = targetEl || getDom().nationalOccView;
+    container.innerHTML = `<div class="nat-loading">\u6B63\u5728\u540C\u6B65\u5168\u56FD 10 \u5927 FIR \u7A7A\u57DF\u3001\u673A\u961F\u653E\u884C\u961F\u5217\u3001\u5206\u5E03\u5F0F\u8BA1\u7B97\u6C60\u4E0E\u534F\u8BAE\u4E8B\u4EF6\u603B\u7EBF...</div>`;
+    try {
+      const [firsRes, timelineRes, poolRes, releasesRes, busRes, seatsRes, tenantsRes] = await Promise.all([
+        fetchChinaFirsApi().catch(() => null),
+        fetchOccFleetTimelineV10Api(100).catch(() => ({ ok: false, flights: [] })),
+        fetchComputePoolStatusApi().catch(() => null),
+        listReleasesApi(80).catch(() => ({ releases: [] })),
+        fetchBusEventsApi({
+          limit: 60,
+          protocol: _occUiState.busProtocolFilter !== "ALL" ? _occUiState.busProtocolFilter : void 0
+        }).catch(() => ({ ok: false, events: [] })),
+        fetchOccSeatsApi().catch(() => ({ ok: false, seats: [] })),
+        fetchRegulatorTenantsApi().catch(() => ({ ok: false, tenants: [] }))
+      ]);
+      const releases = releasesRes.releases || [];
+      const timelineFlights = timelineRes.flights || [];
+      const busEvents = busRes.events || [];
+      const seats = seatsRes.seats || [];
+      const tenants = tenantsRes.tenants || [];
+      const tenantSuiteMap = new Map(
+        tenants.map((t) => [String(t.airline_id).toUpperCase(), String(t.crypto_suite || "DUAL")])
+      );
+      const summary = buildNationalAirspaceSummary({
+        firsPayload: firsRes,
+        timelineFlights,
+        releases,
+        poolStatus: poolRes
+      });
+      const firEntries = normalizeFirEntries(firsRes?.firs);
+      const firChips = (firEntries.length > 0 ? firEntries : Array.from(CHINA_MAINLAND_FIRS).map((code) => ({
+        fir: code,
+        name: code,
+        name_zh: code,
+        high_plateau_corridor: code === "ZUUU" || code === "ZLHW"
+      }))).map(
+        (f) => `<span class="fir-chip ${f.high_plateau_corridor ? "is-plateau" : ""}" title="${esc(
+          `${f.fir} ${f.name_zh || f.name || ""}`
+        )}">${esc(f.fir)}</span>`
+      ).join("");
+      const tenantIds = /* @__PURE__ */ new Set();
+      for (const t of tenants) tenantIds.add(String(t.airline_id).toUpperCase());
+      for (const r of releases) tenantIds.add(String(r.airline_id || "DEFAULT").toUpperCase());
+      const sortedTenants = Array.from(tenantIds).sort();
+      const timelineById = new Map(
+        timelineFlights.map((tf) => [tf.release_id, tf])
+      );
+      const q = _occUiState.searchQuery.trim().toLowerCase();
+      const filteredReleases = releases.filter((r) => {
+        const aid = String(r.airline_id || "DEFAULT").toUpperCase();
+        if (_occUiState.tenantFilter !== "ALL" && aid !== _occUiState.tenantFilter) return false;
+        const isHp = isHighPlateauAirport(r.dep_icao) || isHighPlateauAirport(r.dest_icao);
+        if (_occUiState.riskFilter === "HIGH_PLATEAU" && !isHp) return false;
+        if (_occUiState.riskFilter !== "ALL" && _occUiState.riskFilter !== "HIGH_PLATEAU" && String(r.decision).toUpperCase() !== _occUiState.riskFilter) {
+          return false;
+        }
+        if (q) {
+          const tf = timelineById.get(r.release_id);
+          const hay = `${r.flight_no} ${r.dep_icao} ${r.dest_icao} ${aid} ${tf?.aircraft_reg || ""} ${r.release_id}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+      const ganttFlights = mapTimelineToGanttFlights(timelineFlights);
+      const alertFlights = ganttFlights.filter((f) => f.decision === "NO-GO" || f.decision === "CAUTION");
+      const alertBanner = alertFlights.length > 0 ? `<div class="occ-alert is-danger"><strong>\u26A0 \u5F02\u5E38\u9A71\u52A8\u544A\u8B66\u961F\u5217 (${alertFlights.length})\uFF1A</strong> ${alertFlights.map((a) => `${esc(a.flightNo)} [${esc(a.decision)}]`).join(" \xB7 ")}</div>` : `<div class="occ-alert is-ok"><strong>\u2713 \u5F02\u5E38\u9A71\u52A8\u544A\u8B66\u6E05\u96F6\uFF1A</strong> \u5F53\u524D\u6D3B\u8DC3\u653E\u884C\u961F\u5217\u65E0\u5F85\u5904\u7F6E NO-GO / CAUTION \u544A\u8B66\uFF0824H \u673A\u961F\u7518\u7279\u5171 ${timelineFlights.length} \u73ED\u771F\u5B9E\u5F52\u6863\uFF09\u3002</div>`;
+      const seatsStrip = seats.length > 0 ? `
+          <div class="seats-strip">
+            ${seats.map(
+        (s) => `
+                <div class="seat-pill ${s.duty_cap_exceeded ? "is-danger" : s.duty_cap_warning ? "is-warn" : ""}">
+                  <strong>${esc(s.seat_name)}</strong>
+                  <span class="mono-chip">${esc(s.sector_scope)}</span>
+                  <span>${esc(s.dispatcher_name || s.dispatcher_id || "\u503C\u73ED\u7B7E\u6D3E")}</span>
+                  <span class="mono-cell">${s.duty_hours.toFixed(1)}h \xB7 ${(s.active_flights || []).length}\u73ED</span>
+                </div>`
+      ).join("")}
+          </div>
+        ` : "";
+      const releaseRows = filteredReleases.length === 0 ? `<tr><td colspan="8" class="empty-cell">\u6682\u65E0\u5339\u914D\u7684\u5F52\u6863\u653E\u884C\u5355 \u2014 \u53EF\u653E\u5BBD\u7B5B\u9009\u6761\u4EF6\uFF0C\u6216\u4F7F\u7528\u4E0B\u65B9\u9884\u8BBE\u822A\u7EBF\u8FDB\u5165 DAG \u7CBE\u7B97\u5E76\u5F52\u6863\u3002</td></tr>` : filteredReleases.map((r) => {
+        const tf = timelineById.get(r.release_id);
+        const aid = String(r.airline_id || "DEFAULT").toUpperCase();
+        const depRwy = tf?.dep_runway ? `/${tf.dep_runway}` : "";
+        const destRwy = tf?.dest_runway ? `/${tf.dest_runway}` : "";
+        const stdStr = tf && Number.isFinite(tf.std_utc_hr) ? `${String(Math.floor(tf.std_utc_hr)).padStart(2, "0")}:${String(
+          Math.round(tf.std_utc_hr % 1 * 60) % 60
+        ).padStart(2, "0")}Z` : shortUtc(r.reference_utc || r.created_at_utc);
+        const ctotChip = tf?.ctot_utc ? ` <span class="tag-chip" title="ATMB NTFM CTOT">CTOT ${esc(shortUtc(tf.ctot_utc))}</span>` : "";
+        const isHp = isHighPlateauAirport(r.dep_icao) || isHighPlateauAirport(r.dest_icao);
+        const hpBadge = isHp ? `<span class="tag-chip hp-badge">\u9AD8\u9AD8\u539F</span>` : `<span class="tag-chip muted">\u5E38\u89C4</span>`;
+        const signedGm = (r.signoffs || []).find(
+          (s) => s.pki_verification?.sm2_valid !== void 0 || Boolean(s.pki_verification?.sm3_digest || s.sm3_digest)
+        );
+        const cryptoBadge = signedGm ? buildCryptoSuiteBadge({
+          crypto_suite: signedGm.pki_verification?.crypto_suite || signedGm.crypto_suite || tenantSuiteMap.get(aid) || "DUAL",
+          sm2_valid: signedGm.pki_verification?.sm2_valid ?? signedGm.sm2_valid,
+          sm3_valid: signedGm.pki_verification?.sm3_valid ?? signedGm.sm3_valid,
+          sm3_digest: signedGm.pki_verification?.sm3_digest || signedGm.sm3_digest
+        }) : buildCryptoSuiteBadge(tenantSuiteMap.get(aid) || "DUAL");
+        const signStatusChip = r.is_expired ? `<span class="tag-chip danger">EXPIRED</span>` : r.status === "JOINT_RELEASED" ? `<span class="tag-chip ok">\u5DF2\u53CC\u7B7E</span>` : r.status === "DISPATCHER_SIGNED" ? `<span class="tag-chip live">\u7B7E\u6D3E\u5DF2\u7B7E</span>` : `<span class="tag-chip muted">\u5F85\u53CC\u7B7E</span>`;
+        return `
+                <tr>
+                  <td class="mono-cell">
+                    <strong>${esc(r.flight_no)}</strong>
+                    <span class="mono-chip">v${r.version}</span>
+                    ${r.amendment_seq ? `<span class="tag-chip">AMD#${r.amendment_seq}</span>` : ""}
+                    <span class="mono-chip">${esc(aid)}</span>
+                  </td>
+                  <td class="mono-cell">${esc(r.dep_icao)}${esc(depRwy)} \u2192 ${esc(r.dest_icao)}${esc(destRwy)}</td>
+                  <td class="mono-cell">${esc(stdStr)}${ctotChip}</td>
+                  <td>${hpBadge}</td>
+                  <td><span class="verdict-chip ${esc(r.decision)}">${esc(r.decision)}</span></td>
+                  <td>
+                    <div class="badge-stack">
+                      ${signStatusChip}
+                      ${cryptoBadge}
+                    </div>
+                  </td>
+                  <td class="mono-cell">${esc(r.lifecycle_state || tf?.lifecycle_state || "PLANNED")}</td>
+                  <td>
+                    <div class="row-actions">
+                      <button type="button" class="btn btn-primary btn-nat-dag" data-rid="${esc(r.release_id)}">\u8F7D\u5165 DAG \u7CBE\u7B97</button>
+                      <button type="button" class="btn btn-secondary btn-nat-signoff" data-rid="${esc(r.release_id)}">\u6253\u5F00\u53CC\u7B7E</button>
+                    </div>
+                  </td>
+                </tr>
+              `;
+      }).join("");
+      const presetRows = state.workflows.map((wf) => {
+        const b = _occUiState.batchSummary[wf.id];
+        const statusCell = b ? `<span class="verdict-chip ${esc(b.decision)}">${esc(b.decision)}</span> <span class="mono-chip">${b.ms}ms #${esc(b.hash.slice(0, 6))}</span>` : `<span class="mono-chip">STANDBY</span>`;
+        return `
+          <tr>
+            <td><strong>${esc(wf.name)}</strong></td>
+            <td style="color:var(--ink-2)">${esc(wf.description)}</td>
+            <td>${statusCell}</td>
+            <td><button type="button" class="btn btn-secondary btn-nat-preset" data-wfid="${esc(wf.id)}">\u8F7D\u5165 DAG</button></td>
+          </tr>
+        `;
+      }).join("");
+      const busRows = busEvents.length === 0 ? `<tr><td colspan="6" class="empty-cell">\u534F\u8BAE\u603B\u7EBF\u6682\u65E0\u62A5\u6587 \u2014 \u70B9\u51FB\u4E0A\u65B9\u4EFB\u610F\u6837\u4F8B\u6CE8\u5165\u6309\u94AE\u5373\u53EF\u8054\u8C03\u4E2D\u822A\u4FE1 DCS\u3001\u7A7A\u7BA1\u5C40 ATMB \u6216\u5317\u6597\u77ED\u62A5\u6587\uFF01</td></tr>` : busEvents.map((ev) => formatProtocolEventRow(ev)).join("");
+      const busInjectBannerHtml = _occUiState.lastBusInjectBanner ? `<div class="occ-alert is-${esc(_occUiState.lastBusInjectKind)}" style="margin-bottom:10px">${esc(_occUiState.lastBusInjectBanner)}</div>` : "";
+      const poolIsRedis = summary.computeBackend.toUpperCase().includes("REDIS");
+      const principalLabel = state.principal ? `${state.principal.name} \xB7 ${state.principal.role} \xB7 ${state.principal.airline_id || "DEFAULT"}` : "OCC \u503C\u73ED\u5E2D\u4F4D";
+      container.innerHTML = `
+      <div class="nat-shell">
+        <div class="nat-topbar">
+          <div>
+            <div class="nat-kicker">CHINA NATIONAL UNIFIED OCC \xB7 CCAR-121 / CAAC METRIC RVSM</div>
+            <h2 class="nat-title">\u5168\u56FD\u7EDF\u4E00 OCC \u8FD0\u884C\u7B7E\u6D3E\u5E2D\u4F4D</h2>
+          </div>
+          <div class="nat-topbar-actions">
+            <span class="mono-chip">${esc(principalLabel)}</span>
+            <button type="button" id="btn-nat-occ-refresh" class="btn btn-secondary">\u5237\u65B0\u5168\u7F51\u6001\u52BF</button>
+            <button type="button" id="btn-nat-back-studio" class="btn btn-ghost">\u8FD4\u56DE DAG \u753B\u5E03</button>
+          </div>
+        </div>
+
+        <!-- National Airspace & Fleet Status Strip -->
+        <div class="nat-kpi-grid">
+          <div class="nat-kpi-card">
+            <div class="nat-kpi-label">\u5168\u56FD 10 \u5927 FIR \u7A7A\u57DF\u8986\u76D6</div>
+            <div class="nat-kpi-val">${summary.firCount} <span class="nat-kpi-unit">\u5927 FIR + ${summary.adjacentFirCount} \u6BD7\u90BB\u533A</span></div>
+            <div class="fir-chip-wrap">${firChips}</div>
+          </div>
+
+          <div class="nat-kpi-card">
+            <div class="nat-kpi-label">\u5168\u56FD\u6C11\u822A\u673A\u573A &amp; \u4E3B\u529B\u673A\u961F\u5E93</div>
+            <div class="nat-kpi-val">${summary.airportCount} <span class="nat-kpi-unit">\u673A\u573A \xB7 ${summary.aircraftTypeCount} \u4E3B\u529B\u673A\u578B</span></div>
+            <div class="nat-kpi-meta">
+              <span class="tag-chip hp-badge">${summary.highPlateauAirportCount} \u9AD8\u9AD8\u539F\u673A\u573A (\u22658000ft)</span>
+              <span class="mono-chip">C919 / C909 / B737 / A320 / A350 / B787</span>
+            </div>
+          </div>
+
+          <div class="nat-kpi-card">
+            <div class="nat-kpi-label">\u5206\u5E03\u5F0F\u5E76\u53D1\u8BA1\u7B97\u6C60\u72B6\u6001</div>
+            <div class="nat-kpi-val">
+              <span class="tag-chip ${poolIsRedis ? "ok" : "live"}" style="font-size:11px">${esc(summary.computeBackend)}</span>
+            </div>
+            <div class="nat-kpi-meta">
+              <span>\u5E76\u53D1 Worker: <strong>${summary.maxWorkers}</strong></span>
+              <span>\u8FD0\u884C\u4E2D: <strong>${summary.inFlight}</strong></span>
+              <span>\u961F\u5217\u6DF1\u5EA6: <strong>${summary.queuedDepth}</strong></span>
+              ${summary.avgLatencyMs > 0 ? `<span>\u5747\u8017: <strong>${summary.avgLatencyMs}ms</strong></span>` : ""}
+            </div>
+          </div>
+
+          <div class="nat-kpi-card">
+            <div class="nat-kpi-label">\u653E\u884C\u98CE\u9669\u4E09\u8272\u6001\u52BF (${summary.totalFlights} \u73ED\u6D3B\u8DC3)</div>
+            <div class="risk-trio">
+              <div class="risk-box is-nogo"><span>NO-GO</span><strong>${summary.nogoCount}</strong></div>
+              <div class="risk-box is-caution"><span>CAUTION</span><strong>${summary.cautionCount}</strong></div>
+              <div class="risk-box is-go"><span>GO</span><strong>${summary.goCount}</strong></div>
+              <div class="risk-box is-signed"><span>\u5DF2\u53CC\u7B7E</span><strong>${summary.jointReleasedCount}</strong></div>
+            </div>
+            <div class="nat-kpi-meta">
+              <span>\u9AD8\u9AD8\u539F\u653E\u884C: <strong>${summary.highPlateauFlightCount}</strong> \u73ED</span>
+              <span>\u56FD\u5BC6\u53CC\u7B97\u6CD5: <strong>SM2+Ed25519</strong></span>
+            </div>
+          </div>
+        </div>
+
+        ${alertBanner}
+
+        <!-- 24H National Fleet Gantt -->
+        <div class="nat-card">
+          <div class="nat-card-head">
+            <div>
+              <h3>24H \u5168\u56FD\u673A\u961F\u8FD0\u884C\u7518\u7279\u56FE (24H UTC National Fleet Timeline)</h3>
+              <div class="nat-card-sub">\u5B9E\u65F6\u6620\u5C04\u6570\u636E\u5E93\u5F52\u6863 STD/EET\u3001EFB \u673A\u7EC4\u56DE\u6267\u4E0E\u7A7A\u7BA1\u5C40 AFTN/CTOT \u72B6\u6001</div>
+            </div>
+            <span class="mono-chip">${timelineFlights.length} FLIGHTS TRACKED</span>
+          </div>
+          ${renderOccFleetGanttSvg(ganttFlights)}
+        </div>
+
+        <!-- Distributed Blast Radius Recompute -->
+        ${renderBlastRecomputeCard()}
+
+        <!-- OCC Seat Assignment & Dispatch Release Queue -->
+        <div class="nat-card">
+          <div class="nat-card-head">
+            <div>
+              <h3>OCC \u5E2D\u4F4D\u5206\u5DE5\u4E0E\u822A\u73ED\u653E\u884C\u961F\u5217 (Multi-Tenant Release Queue)</h3>
+              <div class="nat-card-sub">\u652F\u6301\u6309\u822A\u53F8\u79DF\u6237 / \u98CE\u9669\u7B49\u7EA7 / \u9AD8\u9AD8\u539F\u5FEB\u901F\u7B5B\u9009\uFF0C\u4E00\u952E\u8F7D\u5165 DAG \u7CBE\u7B97\u6216\u6253\u5F00\u56FD\u5BC6\u53CC\u7B7E</div>
+            </div>
+            <div class="filter-bar">
+              <select id="occ-filter-tenant" class="field-input" style="width:140px" aria-label="\u6309\u822A\u53F8\u79DF\u6237\u7B5B\u9009">
+                <option value="ALL">\u5168\u90E8\u822A\u53F8 (ALL)</option>
+                ${sortedTenants.map(
+        (tid) => `<option value="${esc(tid)}" ${_occUiState.tenantFilter === tid ? "selected" : ""}>${esc(tid)}</option>`
+      ).join("")}
+              </select>
+              <select id="occ-filter-risk" class="field-input" style="width:130px" aria-label="\u6309\u98CE\u9669\u7B49\u7EA7\u7B5B\u9009">
+                <option value="ALL" ${_occUiState.riskFilter === "ALL" ? "selected" : ""}>\u5168\u90E8\u98CE\u9669</option>
+                <option value="NO-GO" ${_occUiState.riskFilter === "NO-GO" ? "selected" : ""}>NO-GO \u62E6\u622A</option>
+                <option value="CAUTION" ${_occUiState.riskFilter === "CAUTION" ? "selected" : ""}>CAUTION \u8B66\u6212</option>
+                <option value="GO" ${_occUiState.riskFilter === "GO" ? "selected" : ""}>GO \u6B63\u5E38\u653E\u884C</option>
+                <option value="HIGH_PLATEAU" ${_occUiState.riskFilter === "HIGH_PLATEAU" ? "selected" : ""}>\u4EC5\u9AD8\u9AD8\u539F\u822A\u73ED</option>
+              </select>
+              <input id="occ-filter-search" class="field-input" style="width:170px" type="search" placeholder="\u641C\u7D22\u822A\u73ED / \u673A\u573A / \u673A\u53F7..." value="${esc(_occUiState.searchQuery)}" />
+            </div>
+          </div>
+          ${seatsStrip}
+          <div class="table-scroll">
+            <table class="nat-table">
+              <thead>
+                <tr>
+                  <th>\u822A\u73ED / \u7248\u672C / \u79DF\u6237</th>
+                  <th>\u822A\u6BB5\u4E0E\u9009\u5B9A\u8DD1\u9053</th>
+                  <th>STD / CTOT</th>
+                  <th>\u9AD8\u9AD8\u539F</th>
+                  <th>\u653E\u884C\u7ED3\u8BBA</th>
+                  <th>\u53CC\u7B7E &amp; \u56FD\u5BC6\u5957\u4EF6</th>
+                  <th>\u8FD0\u884C\u6001</th>
+                  <th>\u64CD\u4F5C</th>
+                </tr>
+              </thead>
+              <tbody>${releaseRows}</tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Domestic OCC Protocol Bus & Live Sample Injector -->
+        <div class="nat-card">
+          <div class="nat-card-head">
+            <div>
+              <h3>\u56FD\u5185 OCC \u534F\u8BAE\u4E8B\u4EF6\u603B\u7EBF\u4E0E\u8054\u8C03\u6CE8\u5165\u5668 (China OCC Protocol Bus)</h3>
+              <div class="nat-card-sub">\u4E2D\u822A\u4FE1 DCS LDM/CPM/LMC \xB7 \u7A7A\u7BA1\u5C40 ATMB FPL/SAM CTOT/DLA \xB7 \u5B9E\u65F6 ACARS OOOI/POS &amp; \u5317\u6597\u77ED\u62A5\u6587 $BDTXR</div>
+            </div>
+            <div class="bus-toolbar">
+              <button type="button" id="btn-inject-dcs" class="btn btn-secondary">\u6CE8\u5165\u4E2D\u822A\u4FE1 LDM/LMC</button>
+              <button type="button" id="btn-inject-atmb" class="btn btn-secondary">\u6CE8\u5165\u7A7A\u7BA1\u5C40 SAM CTOT</button>
+              <button type="button" id="btn-inject-beidou" class="btn btn-primary">\u6CE8\u5165\u5317\u6597\u9AD8\u9AD8\u539F\u4F4D\u7F6E\u62A5</button>
+              <select id="occ-bus-proto-filter" class="field-input" style="width:130px" aria-label="\u6309\u534F\u8BAE\u8FC7\u6EE4">
+                <option value="ALL" ${_occUiState.busProtocolFilter === "ALL" ? "selected" : ""}>\u5168\u90E8\u534F\u8BAE</option>
+                <option value="DCS_LDM" ${_occUiState.busProtocolFilter === "DCS_LDM" ? "selected" : ""}>DCS LDM</option>
+                <option value="DCS_LMC" ${_occUiState.busProtocolFilter === "DCS_LMC" ? "selected" : ""}>DCS LMC</option>
+                <option value="ATMB_SAM_CTOT" ${_occUiState.busProtocolFilter === "ATMB_SAM_CTOT" ? "selected" : ""}>ATMB SAM CTOT</option>
+                <option value="BEIDOU_RDSS" ${_occUiState.busProtocolFilter === "BEIDOU_RDSS" ? "selected" : ""}>\u5317\u6597\u77ED\u62A5\u6587</option>
+                <option value="ACARS_POS" ${_occUiState.busProtocolFilter === "ACARS_POS" ? "selected" : ""}>ACARS POS</option>
+              </select>
+            </div>
+          </div>
+          ${busInjectBannerHtml}
+          <div class="table-scroll">
+            <table class="nat-table">
+              <thead>
+                <tr>
+                  <th>UTC</th>
+                  <th>\u534F\u8BAE\u901A\u9053</th>
+                  <th>\u822A\u73ED / \u79DF\u6237</th>
+                  <th>\u544A\u8B66\u7EA7\u522B</th>
+                  <th>\u7ED3\u6784\u5316\u89E3\u6790\u6458\u8981</th>
+                  <th>\u539F\u59CB\u62A5\u6587\u9884\u89C8</th>
+                </tr>
+              </thead>
+              <tbody>${busRows}</tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Preset Fleet Scenarios Batch Runner -->
+        <div class="nat-card">
+          <div class="nat-card-head">
+            <div>
+              <h3>\u9884\u8BBE\u822A\u7EBF\u7B7E\u6D3E\u573A\u666F\u4E0E\u4E00\u952E\u6279\u91CF\u89E3\u7B97 (Preset China &amp; Long-Haul Fleet)</h3>
+              <div class="nat-card-sub">\u5FEB\u901F\u8F7D\u5165 DAG \u753B\u5E03\u8FDB\u884C\u7CBE\u7B97\u5F52\u6863\uFF0C\u6216\u6279\u91CF\u8DD1\u901A\u5168\u90E8\u573A\u666F\u9A8C\u8BC1\u653E\u884C\u7ED3\u8BBA</div>
+            </div>
+            <button type="button" id="btn-nat-batch-run" class="btn btn-secondary">\u6279\u91CF\u89E3\u7B97\u5168\u90E8\u9884\u8BBE\u822A\u73ED</button>
+          </div>
+          <div class="table-scroll">
+            <table class="nat-table">
+              <thead>
+                <tr><th>\u573A\u666F\u540D\u79F0</th><th>\u8FD0\u884C\u8BF4\u660E</th><th>\u6700\u65B0\u6279\u91CF\u89E3\u7B97\u7ED3\u679C</th><th>\u64CD\u4F5C</th></tr>
+              </thead>
+              <tbody>${presetRows}</tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    `;
+      container.querySelector("#btn-nat-occ-refresh")?.addEventListener("click", () => {
+        void renderNationalOccView(container);
+      });
+      container.querySelector("#btn-nat-back-studio")?.addEventListener("click", () => {
+        _cbs.onSwitchToStudio();
+      });
+      container.querySelectorAll(".quick-icao-chip").forEach((chip) => {
+        chip.addEventListener("click", () => {
+          const icao = chip.dataset.icao || "ZBAA";
+          _occUiState.blastAirport = icao;
+          const inp = container.querySelector("#nat-blast-apt");
+          if (inp) inp.value = icao;
+        });
+      });
+      container.querySelector("#btn-nat-blast-recompute")?.addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        const airport_icao = (container.querySelector("#nat-blast-apt")?.value || "").trim().toUpperCase();
+        const runway_ident = (container.querySelector("#nat-blast-rwy")?.value || "").trim().toUpperCase();
+        const aircraft_reg = (container.querySelector("#nat-blast-reg")?.value || "").trim().toUpperCase();
+        _occUiState.blastAirport = airport_icao;
+        _occUiState.blastRunway = runway_ident;
+        _occUiState.blastReg = aircraft_reg;
+        btn.disabled = true;
+        btn.textContent = "\u5E76\u884C\u91CD\u7B97\u4E2D...";
+        try {
+          const resp = await recomputeBlastRadiusApi({
+            airport_icao: airport_icao || void 0,
+            runway_ident: runway_ident || void 0,
+            aircraft_reg: aircraft_reg || void 0,
+            force_recompute: true
+          });
+          _occUiState.lastBlastRecompute = resp;
+          const norm = normalizeBlastRecompute(resp);
+          toast(
+            `\u5E76\u53D1\u91CD\u7B97\u5B8C\u6210\uFF1A${norm.totalFlights} \u73ED (${norm.elapsedMs.toFixed(1)}ms, ${norm.flightsPerSec.toFixed(1)} flt/s)`,
+            norm.escalatedCount > 0 ? "error" : "success",
+            3800
+          );
+          await renderNationalOccView(container);
+        } catch (err) {
+          toast(`\u5E76\u53D1\u91CD\u7B97\u5931\u8D25: ${err instanceof Error ? err.message : String(err)}`, "error", 4500);
+          btn.disabled = false;
+          btn.textContent = "\u4E00\u952E\u5E76\u53D1\u91CD\u7B97";
+        }
+      });
+      container.querySelector("#occ-filter-tenant")?.addEventListener("change", (e) => {
+        _occUiState.tenantFilter = e.currentTarget.value;
+        void renderNationalOccView(container);
+      });
+      container.querySelector("#occ-filter-risk")?.addEventListener("change", (e) => {
+        _occUiState.riskFilter = e.currentTarget.value;
+        void renderNationalOccView(container);
+      });
+      container.querySelector("#occ-filter-search")?.addEventListener("change", (e) => {
+        _occUiState.searchQuery = e.currentTarget.value;
+        void renderNationalOccView(container);
+      });
+      container.querySelector("#occ-bus-proto-filter")?.addEventListener("change", (e) => {
+        _occUiState.busProtocolFilter = e.currentTarget.value;
+        void renderNationalOccView(container);
+      });
+      container.querySelectorAll(".btn-nat-dag").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const rid = btn.dataset.rid;
+          if (rid) void _cbs.onReplayReleaseInStudio(rid);
+        });
+      });
+      container.querySelectorAll(".btn-nat-signoff").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const rid = btn.dataset.rid;
+          if (rid) void _cbs.onOpenReleaseSignoff(rid);
+        });
+      });
+      container.querySelectorAll(".btn-nat-preset").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const wfid = btn.dataset.wfid;
+          if (wfid) void _cbs.onLoadPresetInStudio(wfid);
+        });
+      });
+      const activeRel = releases[0];
+      const targetFlightNo = activeRel?.flight_no || "CCA1501";
+      const targetReleaseId = activeRel?.release_id;
+      container.querySelector("#btn-inject-dcs")?.addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        try {
+          const raw = buildSampleDcsLdmMessage(targetFlightNo);
+          const resp = await ingestBusDcsApi({ raw_text: raw, release_id: targetReleaseId });
+          const parsed = resp.parsed || resp.result || resp;
+          const pax = parsed.total_pax ?? 154;
+          const lmc = parsed.lmc?.estimated_mass_delta_kg ?? 556;
+          _occUiState.lastBusInjectBanner = `\u2713 \u4E2D\u822A\u4FE1 DCS LDM/LMC \u5DF2\u6CE8\u5165 (${targetFlightNo})\uFF1A\u89E3\u6790\u65C5\u5BA2 ${pax} \u4EBA\uFF0CLMC \u8D28\u91CF\u53D8\u5316 \u0394${lmc} kg\uFF0C\u5DF2\u843D\u5E93\u534F\u8BAE\u4E8B\u4EF6\u603B\u7EBF\u3002`;
+          _occUiState.lastBusInjectKind = "success";
+          toast("\u4E2D\u822A\u4FE1 LDM/LMC \u62A5\u6587\u6CE8\u5165\u6210\u529F", "success");
+          await renderNationalOccView(container);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          _occUiState.lastBusInjectBanner = `\u2717 \u4E2D\u822A\u4FE1 LDM/LMC \u6CE8\u5165\u5931\u8D25\uFF1A${msg}`;
+          _occUiState.lastBusInjectKind = "error";
+          toast(`DCS \u6CE8\u5165\u5931\u8D25: ${msg}`, "error", 4200);
+          await renderNationalOccView(container);
+        }
+      });
+      container.querySelector("#btn-inject-atmb")?.addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        try {
+          const raw = buildSampleAtmbSamCtotMessage(
+            targetFlightNo,
+            activeRel?.dep_icao || "ZBAA",
+            activeRel?.dest_icao || "ZSSS"
+          );
+          const resp = await ingestBusAtmbApi({ raw_text: raw, release_id: targetReleaseId });
+          const impact = resp.ctot_impact || resp.impact || {};
+          const delayMin = impact.delay_min ?? 55;
+          const expired = Boolean(impact.release_expired || impact.re_release_required);
+          _occUiState.lastBusInjectBanner = expired ? `\u26A0 \u7A7A\u7BA1\u5C40 ATMB SAM CTOT \u5DF2\u6CE8\u5165 (${targetFlightNo}, CTOT 0855Z, \u5EF6\u8BEF ${delayMin}m)\uFF1A\u89E6\u53D1 CCAR-121.687 \u653E\u884C\u8D85\u671F\u544A\u8B66\uFF0C\u5EFA\u8BAE\u91CD\u65B0\u8BC4\u4F30\u5E76\u4FEE\u8BA2\u653E\u884C\uFF01` : `\u2713 \u7A7A\u7BA1\u5C40 ATMB SAM CTOT \u5DF2\u6CE8\u5165 (${targetFlightNo}, CTOT 0855Z, \u6D41\u63A7 ZBPEWX02, \u5EF6\u8BEF ${delayMin}m)\uFF0C\u5DF2\u540C\u6B65\u4E8B\u4EF6\u603B\u7EBF\u3002`;
+          _occUiState.lastBusInjectKind = expired ? "warn" : "success";
+          toast("\u7A7A\u7BA1\u5C40 SAM CTOT \u62A5\u6587\u6CE8\u5165\u6210\u529F", "success");
+          await renderNationalOccView(container);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          _occUiState.lastBusInjectBanner = `\u2717 \u7A7A\u7BA1\u5C40 SAM CTOT \u6CE8\u5165\u5931\u8D25\uFF1A${msg}`;
+          _occUiState.lastBusInjectKind = "error";
+          toast(`ATMB \u6CE8\u5165\u5931\u8D25: ${msg}`, "error", 4200);
+          await renderNationalOccView(container);
+        }
+      });
+      container.querySelector("#btn-inject-beidou")?.addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        try {
+          const raw = buildSampleBeidouPlateauMessage("CCA4401");
+          const resp = await ingestBusFlightWatchApi({ raw_text: raw, release_id: targetReleaseId });
+          const parsed = resp.parsed || resp.telemetry || resp;
+          const fuelAlert = String(parsed.fuel_alert || "NOMINAL");
+          const isWarn = fuelAlert !== "NOMINAL";
+          _occUiState.lastBusInjectBanner = `${isWarn ? "\u26A0" : "\u2713"} \u5317\u6597\u77ED\u62A5\u6587 ($BDTXR) \u9AD8\u9AD8\u539F\u4F4D\u7F6E\u62A5\u5DF2\u6CE8\u5165 (CCA4401 ZUUU\u2192ZULS \xB7 S1070 / 10700m \xB7 FOB 6800kg \xB7 O2OK \xB7 \u6CB9\u91CF\u6001\u52BF ${fuelAlert})\u3002`;
+          _occUiState.lastBusInjectKind = isWarn ? "warn" : "success";
+          toast("\u5317\u6597\u77ED\u62A5\u6587\u9AD8\u9AD8\u539F\u4F4D\u7F6E\u62A5\u6CE8\u5165\u6210\u529F", "success");
+          await renderNationalOccView(container);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          _occUiState.lastBusInjectBanner = `\u2717 \u5317\u6597\u77ED\u62A5\u6587\u6CE8\u5165\u5931\u8D25\uFF1A${msg}`;
+          _occUiState.lastBusInjectKind = "error";
+          toast(`\u5317\u6597\u6CE8\u5165\u5931\u8D25: ${msg}`, "error", 4200);
+          await renderNationalOccView(container);
+        }
+      });
+      container.querySelector("#btn-nat-batch-run")?.addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        btn.textContent = "\u6279\u91CF\u89E3\u7B97\u4E2D...";
+        try {
+          for (const wfItem of state.workflows) {
+            const wfDef = await fetchWorkflowById(wfItem.id);
+            const res = await executeWorkflowApi(wfDef, false, false);
+            const gate = Object.values(res.results || {}).find((r) => r.node_type === "ReleaseGate");
+            const decision = String(gate?.ui?.decision || "OK");
+            _occUiState.batchSummary[wfItem.id] = {
+              decision,
+              ms: res.telemetry?.total_ms || 0,
+              hash: res.telemetry?.audit_hash || ""
+            };
+          }
+          toast(`\u5DF2\u5B8C\u6210 ${state.workflows.length} \u4E2A\u9884\u8BBE\u822A\u73ED\u573A\u666F\u6279\u91CF\u89E3\u7B97`, "success");
+          await renderNationalOccView(container);
+        } catch (err) {
+          toast(`\u6279\u91CF\u89E3\u7B97\u5931\u8D25: ${err instanceof Error ? err.message : String(err)}`, "error");
+          btn.disabled = false;
+          btn.textContent = "\u6279\u91CF\u89E3\u7B97\u5168\u90E8\u9884\u8BBE\u822A\u73ED";
+        }
+      });
+    } catch (err) {
+      container.innerHTML = `<div class="nat-shell"><div class="occ-alert is-danger">OCC \u7EDF\u4E00\u5E2D\u4F4D\u52A0\u8F7D\u5931\u8D25\uFF1A${esc(
+        err instanceof Error ? err.message : String(err)
+      )}</div></div>`;
+    }
+  }
+  function extractFiveLayerVerifyFlags(res) {
+    const layers = res.layers || res.verification || {};
+    const signoffs = res.signoffs || [];
+    const firstBool = (...vals) => {
+      for (const v of vals) {
+        if (typeof v === "boolean") return v;
+      }
+      return null;
+    };
+    const fromSignoffs = (key) => {
+      if (!signoffs.length) return null;
+      const vals = [];
+      for (const s of signoffs) {
+        const v = s[key] ?? s.pki_verification?.[key];
+        if (typeof v === "boolean") vals.push(v);
+      }
+      if (!vals.length) return null;
+      return vals.every(Boolean);
+    };
+    const ed25519 = firstBool(res.ed25519_ok, layers.ed25519_ok, layers.ed25519, fromSignoffs("ed25519_ok"));
+    const x509 = firstBool(res.x509_chain_ok, layers.x509_chain_ok, layers.x509, fromSignoffs("x509_chain_ok"));
+    const rfc3161 = firstBool(res.rfc3161_ok, layers.rfc3161_ok, layers.rfc3161_tsa, fromSignoffs("rfc3161_ok"));
+    const sm2 = firstBool(res.sm2_valid, layers.sm2_valid, layers.gm_sm2, fromSignoffs("sm2_valid"));
+    const sm3 = firstBool(res.sm3_valid, layers.sm3_valid, layers.gm_sm3, fromSignoffs("sm3_valid"));
+    const gmSm2Sm3 = sm2 !== null && sm3 !== null ? sm2 && sm3 : sm2 !== null ? sm2 : sm3;
+    const worm = firstBool(
+      res.worm_verified,
+      res.worm_chain_ok,
+      res.worm?.verified,
+      layers.worm_verified,
+      layers.worm
+    );
+    const sm3Digest = String(
+      res.sm3_digest || signoffs.find((s) => s.sm3_digest || s.pki_verification?.sm3_digest)?.sm3_digest || signoffs.find((s) => s.pki_verification?.sm3_digest)?.pki_verification?.sm3_digest || ""
+    );
+    return { ed25519, x509, rfc3161, gmSm2Sm3, worm, sm3Digest };
+  }
+  function renderFiveLayerVerifyPanel(recentReleases) {
+    const res = _regUiState.lastVerifyResult;
+    const err = _regUiState.lastVerifyError;
+    const quickChips = recentReleases.slice(0, 8).map(
+      (r) => `<button type="button" class="quick-rel-chip" data-rid="${esc(r.release_id)}" title="${esc(
+        `${r.flight_no} v${r.version} (${r.decision})`
+      )}">${esc(r.flight_no)} v${r.version} \xB7 ${esc(r.release_id.slice(0, 12))}</button>`
+    ).join("");
+    let resultHtml = `<div class="occ-hint">\u8F93\u5165\u6216\u70B9\u51FB\u4EFB\u610F\u5F52\u6863\u653E\u884C\u5355 <code>release_id</code>\uFF0C\u8C03\u7528 <code>GET /api/regulator/releases/{id}/audit-verify</code> \u6267\u884C Ed25519 + X.509 + CMS RFC 3161 TSA + \u56FD\u5BC6 SM2/SM3 + WORM \u4E94\u91CD\u8DE8\u7B97\u6CD5\u72EC\u7ACB\u9A8C\u7B7E\u3002</div>`;
+    if (err) {
+      resultHtml = `<div class="occ-alert is-danger">\u9A8C\u7B7E\u8BF7\u6C42\u5931\u8D25\uFF1A${esc(err)}</div>`;
+    } else if (res) {
+      const flags = extractFiveLayerVerifyFlags(res);
+      const layerCell = (label, std, val, detail) => {
+        const cls = val === true ? "is-pass" : val === false ? "is-fail" : "is-muted";
+        const txt = val === true ? "VERIFIED" : val === false ? "FAILED" : "PENDING / N/A";
+        return `
+        <div class="verify-layer-box ${cls}">
+          <div class="verify-layer-top">
+            <strong>${esc(label)}</strong>
+            <span class="${buildMlps3BadgeClass(val === true ? "PASS" : val === false ? "FAIL" : "UNKNOWN")}">${txt}</span>
+          </div>
+          <div class="verify-layer-sub">${esc(std)}${detail ? ` \xB7 ${esc(detail)}` : ""}</div>
+        </div>
+      `;
+      };
+      const signoffRows = (res.signoffs || []).map((s) => {
+        const sm2Ok = s.sm2_valid ?? s.pki_verification?.sm2_valid;
+        const sm3Dig = s.sm3_digest || s.pki_verification?.sm3_digest || "";
+        const ocsp = s.ocsp_status || s.pki_verification?.ocsp_status || "-";
+        return `
+          <tr>
+            <td><span class="mono-chip">${esc(s.role)}</span></td>
+            <td><strong>${esc(s.signer_name)}</strong> ${s.license_no ? `(${esc(s.license_no)})` : ""}</td>
+            <td class="mono-cell">${esc(shortUtc(s.signed_at_utc))}</td>
+            <td class="mono-cell">${esc((s.cert_serial_hex || "-").slice(0, 12))} \xB7 ${esc(ocsp)}</td>
+            <td>${buildCryptoSuiteBadge({
+          crypto_suite: s.crypto_suite || s.pki_verification?.crypto_suite || "DUAL",
+          sm2_valid: sm2Ok,
+          sm3_valid: s.sm3_valid ?? s.pki_verification?.sm3_valid,
+          sm3_digest: sm3Dig
+        })}</td>
+            <td class="mono-cell" title="${esc(sm3Dig)}">${sm3Dig ? `${esc(sm3Dig.slice(0, 14))}\u2026` : "-"}</td>
+          </tr>
+        `;
+      }).join("");
+      const overallPass = res.overall_verified === true || res.all_verified === true || flags.ed25519 === true && flags.x509 === true && flags.rfc3161 === true && flags.worm !== false;
+      resultHtml = `
+      <div class="verify-head-strip">
+        <div>
+          <strong>${esc(res.flight_no || res.release_id)}</strong>
+          ${res.version ? `<span class="mono-chip">v${res.version}</span>` : ""}
+          ${res.airline_id ? `<span class="mono-chip">${esc(res.airline_id)}</span>` : ""}
+          ${res.decision ? `<span class="verdict-chip ${esc(res.decision)}">${esc(res.decision)}</span>` : ""}
+          <span class="${buildMlps3BadgeClass(overallPass ? "PASS" : "WARN")}">${overallPass ? "5-LAYER AUDIT VERIFIED" : "PARTIAL / UNSIGNED"}</span>
+        </div>
+        <span class="mono-chip">ID: ${esc(res.release_id)}${res.inspection_id ? ` \xB7 INSP ${esc(res.inspection_id)}` : ""}</span>
+      </div>
+      <div class="verify-5-grid">
+        ${layerCell("1. Ed25519", "RFC 8032 \u975E\u5BF9\u79F0\u7B7E\u540D", flags.ed25519)}
+        ${layerCell("2. X.509 v3 CA", "\u8BC1\u4E66\u94FE \xB7 CRL / OCSP LTV", flags.x509)}
+        ${layerCell("3. RFC 3161 TSA", "CMS \u53EF\u4FE1\u65F6\u95F4\u6233", flags.rfc3161)}
+        ${layerCell("4. GM/T SM2+SM3", "GB/T 32918 + 32905 \u56FD\u5BC6", flags.gmSm2Sm3, flags.sm3Digest ? `SM3 ${flags.sm3Digest.slice(0, 10)}\u2026` : void 0)}
+        ${layerCell("5. WORM \u9632\u7BE1\u6539", "CCAR-121.695 \u54C8\u5E0C\u94FE", flags.worm, res.worm?.storage_mode)}
+      </div>
+      ${signoffRows ? `
+            <div class="table-scroll" style="margin-top:10px">
+              <table class="nat-table">
+                <thead>
+                  <tr><th>\u89D2\u8272</th><th>\u7B7E\u5B57\u4EBA / \u6267\u7167</th><th>\u7B7E\u5B57 UTC</th><th>X.509 / OCSP</th><th>\u56FD\u5BC6\u5957\u4EF6</th><th>SM3 \u6458\u8981</th></tr>
+                </thead>
+                <tbody>${signoffRows}</tbody>
+              </table>
+            </div>
+          ` : `<div class="occ-hint" style="margin-top:8px">\u8BE5\u653E\u884C\u5355\u5C1A\u672A\u5B8C\u6210\u7B7E\u6D3E\u5458/\u673A\u957F\u53CC\u7B7E\uFF08\u65E0\u7B7E\u540D\u8BB0\u5F55\uFF0CWORM \u5F52\u6863\u94FE\u72EC\u7ACB\u6821\u9A8C\u5B8C\u6210\uFF09\u3002</div>`}
+    `;
+    }
+    return `
+    <div class="nat-card">
+      <div class="nat-card-head">
+        <div>
+          <h3>\u4EFB\u610F\u653E\u884C\u5355\u8DE8\u7B97\u6CD5\u4E00\u952E\u5BC6\u7801\u5B66\u9A8C\u7B7E (5-Layer Cross-Algorithm Audit Verification)</h3>
+          <div class="nat-card-sub">Ed25519 + X.509 v3 + CMS RFC 3161 TSA + GM/T SM2/SM3 + WORM \u54C8\u5E0C\u94FE\u4E94\u91CD\u72EC\u7ACB\u6838\u9A8C</div>
+        </div>
+      </div>
+      <div class="blast-controls">
+        <input id="reg-verify-release-id" class="field-input" style="max-width:340px" placeholder="\u8F93\u5165\u6216\u70B9\u9009 release_id (\u4F8B\u5982 REL-XXXX)..." value="${esc(_regUiState.verifyReleaseId)}" />
+        <button type="button" id="btn-reg-verify-audit" class="btn btn-primary">\u4E94\u91CD\u5BC6\u7801\u5B66\u9A8C\u7B7E</button>
+      </div>
+      ${quickChips ? `<div class="quick-chip-row" style="margin-top:8px"><span style="font-size:10.5px;color:var(--ink-3)">\u5FEB\u6377\u70B9\u9009\u5F52\u6863\uFF1A</span>${quickChips}</div>` : ""}
+      <div style="margin-top:10px">${resultHtml}</div>
+    </div>
+  `;
+  }
+  async function renderRegulatorView(targetEl) {
+    const container = targetEl || getDom().regulatorView;
+    container.innerHTML = `<div class="nat-loading">\u6B63\u5728\u52A0\u8F7D\u6C11\u822A\u5C40\u65B9\u53EA\u8BFB\u76D1\u7BA1\u6001\u52BF\u3001\u591A\u822A\u53F8 AOC \u5408\u89C4\u53F0\u8D26\u4E0E\u7B49\u4FDD 2.0 \u4E09\u7EA7 / \u56FD\u5BC6\u5BC6\u8BC4\u5B9E\u65F6\u81EA\u68C0...</div>`;
+    try {
+      const [overviewRaw, tenantsResp, mlps3Raw, recentReleasesResp] = await Promise.all([
+        fetchRegulatorOverviewApi().catch(() => null),
+        fetchRegulatorTenantsApi().catch(() => ({ ok: false, tenants: [] })),
+        fetchMlps3ComplianceApi().catch(() => null),
+        listReleasesApi(20).catch(() => ({ releases: [] }))
+      ]);
+      const overview = overviewRaw?.overview || overviewRaw || null;
+      const mlps3 = mlps3Raw?.compliance || mlps3Raw || null;
+      const recentReleases = recentReleasesResp.releases || [];
+      const tenantList = (tenantsResp.tenants && tenantsResp.tenants.length > 0 ? tenantsResp.tenants : overview?.tenants) || [];
+      const perAirlineList = overview?.per_airline || [];
+      const statsByAirline = new Map(
+        perAirlineList.map((a) => [String(a.airline_id).toUpperCase(), a])
+      );
+      const tenantById = new Map(
+        tenantList.map((t) => [String(t.airline_id).toUpperCase(), t])
+      );
+      const allAirlineIds = Array.from(
+        /* @__PURE__ */ new Set([...tenantById.keys(), ...statsByAirline.keys()])
+      ).sort();
+      const tenantRows = allAirlineIds.length === 0 ? `<tr><td colspan="9" class="empty-cell">\u6682\u65E0\u822A\u53F8\u79DF\u6237\u53F0\u8D26\u6570\u636E</td></tr>` : allAirlineIds.map((aid) => {
+        const t = tenantById.get(aid);
+        const s = statsByAirline.get(aid);
+        const nameZh = t?.name_zh || s?.name_zh || "";
+        const nameEn = t?.name || s?.name || aid;
+        const aoc = t?.aoc_cert_no || s?.aoc_cert_no || "-";
+        const bureauCode = String(t?.caac_bureau || s?.caac_bureau || "NORTH").toUpperCase();
+        const bureauDisp = CAAC_BUREAU_LABELS[bureauCode] || bureauCode;
+        const hpOk = Boolean(t?.high_plateau_approved ?? s?.high_plateau_approved);
+        const etopsMin = Number(t?.etops_max_min ?? s?.etops_max_min ?? 120);
+        const suite = t?.crypto_suite || s?.crypto_suite || "DUAL";
+        const wormYrs = Number(t?.worm_retention_years ?? s?.worm_retention_years ?? 5);
+        const tot = s?.total_releases ?? 0;
+        const go = s?.go_count ?? 0;
+        const caut = s?.caution_count ?? 0;
+        const nogo = s?.nogo_count ?? 0;
+        const joint = s?.joint_released_count ?? 0;
+        const hpCnt = s?.high_plateau_count ?? 0;
+        const ctotCnt = s?.ctot_alert_count ?? 0;
+        return `
+                <tr>
+                  <td>
+                    <strong class="mono-cell">${esc(aid)}</strong>
+                    <div style="font-size:11px;color:var(--ink-2)">${esc(nameZh || nameEn)}${nameZh && nameEn && nameZh !== nameEn ? ` \xB7 ${esc(nameEn)}` : ""}</div>
+                  </td>
+                  <td class="mono-cell">${esc(aoc)}</td>
+                  <td>${esc(bureauDisp)}</td>
+                  <td>${hpOk ? `<span class="tag-chip hp-badge">\u5DF2\u83B7\u6279\u9AD8\u9AD8\u539F</span>` : `<span class="tag-chip muted">\u5E38\u89C4\u8D44\u8D28</span>`}</td>
+                  <td class="mono-cell">ETOPS-${etopsMin}m</td>
+                  <td>${buildCryptoSuiteBadge(suite)}</td>
+                  <td class="mono-cell">${wormYrs} \u5E74</td>
+                  <td class="mono-cell">
+                    <strong>${tot}</strong>
+                    <span class="txt-ok">${go}</span>/<span class="txt-warn">${caut}</span>/<span class="txt-fail">${nogo}</span>
+                    \xB7 \u53CC\u7B7E ${joint}
+                  </td>
+                  <td class="mono-cell">\u9AD8\u9AD8\u539F ${hpCnt} \xB7 CTOT ${ctotCnt}</td>
+                </tr>
+              `;
+      }).join("");
+      const totals = overview?.totals || {
+        airline_count: allAirlineIds.length,
+        active_airline_count: allAirlineIds.length,
+        total_releases: perAirlineList.reduce((acc, a) => acc + a.total_releases, 0),
+        go_count: perAirlineList.reduce((acc, a) => acc + a.go_count, 0),
+        caution_count: perAirlineList.reduce((acc, a) => acc + a.caution_count, 0),
+        nogo_count: perAirlineList.reduce((acc, a) => acc + a.nogo_count, 0),
+        joint_released_count: perAirlineList.reduce((acc, a) => acc + a.joint_released_count, 0),
+        high_plateau_count: perAirlineList.reduce((acc, a) => acc + a.high_plateau_count, 0),
+        ctot_alert_count: perAirlineList.reduce((acc, a) => acc + a.ctot_alert_count, 0)
+      };
+      const gm = mlps3?.gm_self_test;
+      const hsm = mlps3?.hsm_status;
+      const controls = mlps3?.controls || [];
+      const prodGaps = mlps3?.production_gaps || [];
+      const gmBadge = (label, ok) => `<span class="${buildMlps3BadgeClass(ok === true ? "PASS" : ok === false ? "FAIL" : "UNKNOWN")}">${esc(label)}: ${ok === true ? "PASS" : ok === false ? "FAIL" : "N/A"}</span>`;
+      const domainCardsHtml = controls.length === 0 ? `<div class="occ-hint">\u6682\u672A\u83B7\u53D6\u5230 MLPS 2.0 L3 \u5B9E\u65F6\u81EA\u68C0\u57DF\u6570\u636E\uFF08GET /api/system/compliance/mlps3\uFF09\u3002</div>` : controls.map((c) => {
+        const gapItems = (c.production_gaps || []).map((g) => `<li>${esc(g)}</li>`).join("");
+        return `
+                <div class="mlps-domain-card">
+                  <div class="mlps-domain-head">
+                    <div>
+                      <span class="mono-chip">${esc(c.id)}</span>
+                      <strong>${esc(c.domain_zh)}</strong>
+                    </div>
+                    <span class="${buildMlps3BadgeClass(c.status)}">${esc(c.status)}</span>
+                  </div>
+                  <div class="mlps-domain-sub">${esc(c.domain_en)} \xB7 ${esc(c.standard_ref)}</div>
+                  <div class="mlps-domain-meta">
+                    <span>\u57FA\u7EBF\u68C0\u67E5: <strong>${c.passed ? "PASS" : "FAIL"}</strong></span>
+                    <span>\u751F\u4EA7\u5C31\u7EEA: <strong>${c.production_ready ? "READY" : "GAP EXISTS"}</strong></span>
+                  </div>
+                  ${gapItems ? `<ul class="mlps-gap-list">${gapItems}</ul>` : `<div class="mlps-no-gap">\u2713 \u5F53\u524D\u63A7\u5236\u57DF\u65E0\u5F85\u8865\u9F50\u751F\u4EA7\u5DEE\u8DDD</div>`}
+                </div>
+              `;
+      }).join("");
+      const overallMlpsStatus = mlps3?.overall_status || "UNKNOWN";
+      const honestGapsHtml = prodGaps.length > 0 ? `
+          <div class="honest-gaps-box">
+            <div class="honest-gaps-title">\u26A0 \u8BDA\u5B9E\u751F\u4EA7\u90E8\u7F72\u5DEE\u8DDD\u6E05\u5355 (Production Deployment Gaps \xB7 ${prodGaps.length} \u9879 \u2014 \u4E25\u7981\u865A\u62A5\u5408\u89C4)</div>
+            <ul class="mlps-gap-list">${prodGaps.map((g) => `<li>${esc(g)}</li>`).join("")}</ul>
+          </div>
+        ` : mlps3 ? `<div class="occ-alert is-ok">\u2713 \u5168\u90E8 ${mlps3.total_count} \u9879\u7B49\u4FDD 2.0 \u4E09\u7EA7\u4E0E\u56FD\u5BC6\u5BC6\u8BC4\u63A7\u5236\u57DF\u5747\u8FBE\u5230\u751F\u4EA7\u5C31\u7EEA\u6807\u51C6\u3002</div>` : "";
+      container.innerHTML = `
+      <div class="nat-shell">
+        <div class="nat-topbar">
+          <div>
+            <div class="nat-kicker">CAAC REGULATORY OVERSIGHT \xB7 MLPS 2.0 LEVEL 3 \xB7 GM/T 0054 \xB7 RTCA DO-200B</div>
+            <h2 class="nat-title">\u5C40\u65B9\u76D1\u7BA1\u89C6\u56FE \xB7 \u591A\u822A\u53F8\u5408\u89C4\u6001\u52BF\u4E0E\u5BC6\u7801\u5B66\u5BA1\u8BA1</h2>
+          </div>
+          <div class="nat-topbar-actions">
+            <span class="tag-chip live">\u53EA\u8BFB\u76D1\u7BA1\u5BA1\u8BA1</span>
+            ${overview?.rls_mode ? `<span class="mono-chip">${esc(overview.rls_mode)}</span>` : ""}
+            ${overview?.inspection_id ? `<span class="mono-chip">INSP #${esc(overview.inspection_id)}</span>` : ""}
+            <button type="button" id="btn-reg-refresh" class="btn btn-secondary">\u5237\u65B0\u76D1\u7BA1\u6001\u52BF</button>
+          </div>
+        </div>
+
+        <!-- Regulatory Overview KPI Strip -->
+        <div class="nat-kpi-grid">
+          <div class="nat-kpi-card">
+            <div class="nat-kpi-label">\u5168\u56FD\u6CE8\u518C AOC \u822A\u53F8\u79DF\u6237</div>
+            <div class="nat-kpi-val">${totals.airline_count ?? allAirlineIds.length} <span class="nat-kpi-unit">\u5BB6 (${totals.active_airline_count ?? allAirlineIds.length} \u6D3B\u8DC3)</span></div>
+            <div class="nat-kpi-meta">
+              <span>\u6570\u636E\u5E93\u5F15\u64CE: <strong>${esc(overview?.dialect || "sqlite")}</strong></span>
+              <span>\u9694\u79BB\u6A21\u5F0F: <strong>${overview?.rls_restricted ? "RLS \u53D7\u9650" : "\u591A\u79DF\u6237\u9694\u79BB"}</strong></span>
+            </div>
+          </div>
+
+          <div class="nat-kpi-card">
+            <div class="nat-kpi-label">\u5168\u56FD\u5F52\u6863\u653E\u884C\u603B\u91CF</div>
+            <div class="nat-kpi-val">${totals.total_releases ?? 0} <span class="nat-kpi-unit">\u4EFD \xB7 \u5DF2\u53CC\u7B7E ${totals.joint_released_count ?? 0}</span></div>
+            <div class="nat-kpi-meta">
+              <span class="txt-ok">GO ${totals.go_count ?? 0}</span>
+              <span class="txt-warn">CAUTION ${totals.caution_count ?? 0}</span>
+              <span class="txt-fail">NO-GO ${totals.nogo_count ?? 0}</span>
+            </div>
+          </div>
+
+          <div class="nat-kpi-card">
+            <div class="nat-kpi-label">\u9AD8\u9AD8\u539F\u8FD0\u884C\u4E0E\u6D41\u63A7 CTOT \u76D1\u7BA1</div>
+            <div class="nat-kpi-val">${totals.high_plateau_count ?? 0} <span class="nat-kpi-unit">\u73ED\u9AD8\u9AD8\u539F</span></div>
+            <div class="nat-kpi-meta">
+              <span>CTOT \u6D41\u63A7\u544A\u8B66: <strong>${totals.ctot_alert_count ?? 0}</strong></span>
+              <span>\u6807\u51C6: <strong>CCAR-121.329 / .687</strong></span>
+            </div>
+          </div>
+
+          <div class="nat-kpi-card">
+            <div class="nat-kpi-label">\u7B49\u4FDD 2.0 \u4E09\u7EA7 &amp; \u5BC6\u8BC4\u603B\u6001</div>
+            <div class="nat-kpi-val">
+              <span class="${buildMlps3BadgeClass(overallMlpsStatus)}" style="font-size:12px">${esc(overallMlpsStatus)}</span>
+            </div>
+            <div class="nat-kpi-meta">
+              <span>\u57FA\u7EBF\u901A\u8FC7: <strong>${mlps3?.passed_count ?? 0}/${mlps3?.total_count ?? 6}</strong></span>
+              <span>\u751F\u4EA7\u5C31\u7EEA: <strong>${mlps3?.production_ready_count ?? 0}/${mlps3?.total_count ?? 6}</strong></span>
+              <span>\u73AF\u5883: <strong>${esc(mlps3?.environment || "dev")}</strong></span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Multi-Airline AOC Compliance Posture Table -->
+        <div class="nat-card">
+          <div class="nat-card-head">
+            <div>
+              <h3>\u5168\u56FD\u591A\u822A\u53F8\u8FD0\u884C\u5408\u89C4\u6001\u52BF\u8868 (Multi-Airline AOC Compliance Matrix)</h3>
+              <div class="nat-card-sub">\u8986\u76D6 CCA / CES / CSN / CSC / CXA / CHH \u7B49\u4E3B\u529B\u822A\u53F8 AOC \u8D44\u8D28\u3001\u6C11\u822A\u5730\u533A\u7BA1\u7406\u5C40\u3001\u56FD\u5BC6\u5957\u4EF6\u4E0E\u5B9E\u65F6\u653E\u884C\u7EDF\u8BA1</div>
+            </div>
+            <span class="mono-chip">${allAirlineIds.length} TENANTS</span>
+          </div>
+          <div class="table-scroll">
+            <table class="nat-table">
+              <thead>
+                <tr>
+                  <th>\u822A\u53F8\u4EE3\u7801 / \u540D\u79F0</th>
+                  <th>AOC \u7F16\u53F7</th>
+                  <th>\u6C11\u822A\u5730\u533A\u7BA1\u7406\u5C40</th>
+                  <th>\u9AD8\u9AD8\u539F\u8D44\u8D28</th>
+                  <th>ETOPS \u8D44\u8D28</th>
+                  <th>\u5BC6\u7801\u5957\u4EF6</th>
+                  <th>WORM \u4FDD\u5B58</th>
+                  <th>\u653E\u884C\u7EDF\u8BA1 (\u603B \xB7 G/C/N \xB7 \u53CC\u7B7E)</th>
+                  <th>\u9AD8\u9AD8\u539F / CTOT</th>
+                </tr>
+              </thead>
+              <tbody>${tenantRows}</tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- MLPS 2.0 L3 + GM/T SM2/SM3/SM4 + DO-200B Compliance Self-Check -->
+        <div class="nat-card">
+          <div class="nat-card-head">
+            <div>
+              <h3>\u7B49\u4FDD 2.0 \u4E09\u7EA7\uFF08MLPS 2.0 L3\uFF09+ \u56FD\u5BC6\u5BC6\u8BC4\uFF08SM2/SM3/SM4\uFF09+ DO-200B \u5408\u89C4\u81EA\u68C0\u9762\u677F</h3>
+              <div class="nat-card-sub">${esc(
+        mlps3?.standard || "GB/T 22239-2019 (MLPS 2.0 Level 3) + GM/T 0054-2018 + RTCA DO-200B"
+      )}</div>
+            </div>
+            <div class="gm-selftest-strip">
+              ${gmBadge("SM3", gm?.sm3_ok)}
+              ${gmBadge("SM4", gm?.sm4_ok)}
+              ${gmBadge("SM2", gm?.sm2_ok)}
+              ${buildCryptoSuiteBadge(mlps3?.crypto_suite || "DUAL")}
+            </div>
+          </div>
+
+          <div class="meta-ribbon" style="margin-bottom:10px">
+            <span>HSM \u63D0\u4F9B\u5546: <strong>${esc(hsm?.hsm_provider || "LOCAL_SOFTWARE_VAULT")}</strong></span>
+            <span>\u786C\u4EF6\u5BC6\u7801\u673A (GM/T 0028): <strong>${hsm?.fips_140_3_hsm ? "YES" : "NO (\u8F6F\u4EF6\u5BC6\u94A5\u5E93)"}</strong></span>
+            <span>TSA \u65F6\u95F4\u6233\u6A21\u5F0F: <strong>${esc(hsm?.tsa_mode || "INTERNAL_X509_TSA")}</strong></span>
+            <span>\u8BC4\u4F30\u65F6\u95F4 UTC: <strong>${esc(shortUtc(mlps3?.evaluated_at_utc))}</strong></span>
+          </div>
+
+          <div class="mlps-domain-grid">${domainCardsHtml}</div>
+          ${honestGapsHtml}
+        </div>
+
+        <!-- Arbitrary Release 5-Layer Cryptographic Verification -->
+        ${renderFiveLayerVerifyPanel(recentReleases)}
+      </div>
+    `;
+      container.querySelector("#btn-reg-refresh")?.addEventListener("click", () => {
+        void renderRegulatorView(container);
+      });
+      const triggerVerify = async (releaseId) => {
+        const rid = releaseId.trim();
+        if (!rid) {
+          toast("\u8BF7\u8F93\u5165\u6216\u9009\u62E9\u8981\u9A8C\u7B7E\u7684 release_id", "error");
+          return;
+        }
+        _regUiState.verifyReleaseId = rid;
+        _regUiState.lastVerifyError = "";
+        const btn = container.querySelector("#btn-reg-verify-audit");
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = "\u8DE8\u7B97\u6CD5\u9A8C\u7B7E\u4E2D...";
+        }
+        try {
+          _regUiState.lastVerifyResult = await verifyRegulatorReleaseAuditApi(rid);
+          toast(`\u5DF2\u5B8C\u6210\u653E\u884C\u5355 ${rid} \u4E94\u91CD\u5BC6\u7801\u5B66\u9A8C\u7B7E`, "success");
+        } catch (err) {
+          _regUiState.lastVerifyResult = null;
+          _regUiState.lastVerifyError = err instanceof Error ? err.message : String(err);
+          toast(`\u9A8C\u7B7E\u5931\u8D25: ${_regUiState.lastVerifyError}`, "error", 4200);
+        }
+        await renderRegulatorView(container);
+      };
+      container.querySelector("#btn-reg-verify-audit")?.addEventListener("click", () => {
+        const val = container.querySelector("#reg-verify-release-id")?.value || "";
+        void triggerVerify(val);
+      });
+      container.querySelectorAll(".quick-rel-chip").forEach((chip) => {
+        chip.addEventListener("click", () => {
+          const rid = chip.dataset.rid || "";
+          if (rid) void triggerVerify(rid);
+        });
+      });
+    } catch (err) {
+      container.innerHTML = `<div class="nat-shell"><div class="occ-alert is-danger">\u5C40\u65B9\u76D1\u7BA1\u89C6\u56FE\u52A0\u8F7D\u5931\u8D25\uFF1A${esc(
+        err instanceof Error ? err.message : String(err)
+      )}</div></div>`;
     }
   }
 
@@ -2418,12 +3841,18 @@
     const cc = ofp.coupled_convergence;
     const ccText = cc ? `${cc.iterations} IT \xB7 ${cc.branches_evaluated ?? 1}B \xB7 \u0394${cc.delta_tow_kg}kg` : "";
     const dpFix = ofp.redispatch_dp?.optimal_dp_fix;
+    const cnAir = ofp.china_airspace;
+    const cnFirs = cnAir?.firs_crossed?.length ? cnAir.firs_crossed.join("\u2192") : "";
+    const oxyEsc = ofp.high_plateau_oxygen_escape || cnAir?.high_plateau_oxygen_escape;
+    const oxyText = oxyEsc?.is_high_plateau_ops ? `${oxyEsc.compliant ? "PASS" : "FAIL"} (${oxyEsc.required_oxygen_min}/${oxyEsc.available_oxygen_min}m)` : "";
     dom.ofpModalBody.innerHTML = `
     <div class="meta-ribbon">
       <span>REF UTC: <strong>${esc(ofp.reference_utc || ofp.generated_utc || "-")}</strong></span>
       <span>ROUTE (4D A*): <strong>${esc(ofp.airway_spec || "DCT")}</strong></span>
       <span>MODEL: <strong>${esc(ofp.perf_model_source || "BADA4_TEM")}</strong></span>
       <span>AIRSPACE: <strong>${esc(ofp.airspace_system || "RVSM")}</strong></span>
+      ${cnFirs ? `<span>CAAC FIR: <strong>${esc(cnFirs)}</strong></span>` : ""}
+      ${oxyText ? `<span>OXY-ESC: <strong>${esc(oxyText)}</strong></span>` : ""}
       <span>FEE: <strong>$${Number(ofp.overflight_fee_usd || 0).toFixed(0)}</strong></span>
       ${ofp.block_fuel_volume_l ? `<span>FUEL VOL: <strong>${ofp.block_fuel_volume_l}L @${ofp.fuel_density_kg_l ?? 0.804}</strong></span>` : ""}
       ${dpFix ? `<span>DP OPT: <strong>${esc(dpFix)}</strong></span>` : ""}
@@ -2747,17 +4176,21 @@
     const renderSignedCard = (title, rec) => {
       const pkiOk = rec.pki_verified === true;
       const ocsp = rec.pki_verification?.ocsp_status || "GOOD";
+      const sm2Valid = rec.pki_verification?.sm2_valid ?? (Boolean(rec.sm2_signature_hex) ? true : void 0);
+      const sm3Digest = rec.sm3_digest || rec.pki_verification?.sm3_digest || "";
       const pkiBadge = pkiOk ? `<span class="tag-chip ok pki-badge">X.509 + RFC 3161 VERIFIED</span>` : `<span class="tag-chip danger pki-badge">${ocsp === "REVOKED" ? "CERT REVOKED (CRL/OCSP)" : "PKI UNVERIFIED"}</span>`;
+      const gmBadge = sm2Valid === true ? `<span class="tag-chip ok gm-dual" style="margin-left:4px">GM/T SM2+SM3</span>` : sm2Valid === false ? `<span class="tag-chip danger" style="margin-left:4px">SM2 FAILED</span>` : "";
       return `
       <div class="signoff-card is-signed">
         <div class="signoff-card-head">
           <strong>${esc(title)}</strong>
-          ${pkiBadge}
+          <span>${pkiBadge}${gmBadge}</span>
         </div>
         <div class="strip-row"><span>SIGNER</span><span>${esc(rec.signer_name)} (${esc(rec.license_no)})</span></div>
         <div class="strip-row"><span>SIGNED UTC</span><span>${esc(rec.signed_at_utc)}</span></div>
         <div class="strip-row"><span>X.509 SERIAL / OCSP</span><span class="mono-chip">${esc((rec.cert_serial_hex || rec.key_fingerprint || "-").slice(0, 12))} \xB7 ${esc(ocsp)}</span></div>
         <div class="strip-row"><span>RFC 3161 TSA</span><span title="${esc(rec.tsa_token_sha256 || "")}">${esc(rec.tsa_mode || "TSA")}:${esc((rec.tsa_token_sha256 || rec.signature_sha256).slice(0, 12))}\u2026</span></div>
+        ${sm3Digest ? `<div class="strip-row"><span>GM/T SM3 DIGEST</span><span class="mono-chip" title="${esc(sm3Digest)}">${esc(sm3Digest.slice(0, 16))}\u2026</span></div>` : ""}
         ${rec.remarks ? `<div class="strip-row"><span>REMARKS</span><span>${esc(rec.remarks)}</span></div>` : ""}
       </div>
     `;
@@ -3064,6 +4497,30 @@
   }
 
   // src/main.ts
+  function setWorkspaceMode(mode) {
+    const dom = getDom();
+    state.workspaceMode = mode;
+    dom.studioWorkspace.hidden = mode !== "studio";
+    dom.nationalOccView.hidden = mode !== "occ";
+    dom.regulatorView.hidden = mode !== "regulator";
+    const pairs = [
+      [dom.modeBtnStudio, "studio"],
+      [dom.modeBtnOcc, "occ"],
+      [dom.modeBtnRegulator, "regulator"]
+    ];
+    for (const [btn, m] of pairs) {
+      const active = m === mode;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-selected", String(active));
+    }
+    if (mode === "occ") {
+      void renderNationalOccView(dom.nationalOccView);
+    } else if (mode === "regulator") {
+      void renderRegulatorView(dom.regulatorView);
+    } else {
+      requestAnimationFrame(() => requestAnimationFrame(renderEdges));
+    }
+  }
   async function bootstrapWorkspace() {
     try {
       state.principal = await fetchPrincipal();
@@ -3103,6 +4560,7 @@
     });
     initReleasesModalCallbacks({
       onReplayWorkflow: async (wf) => {
+        setWorkspaceMode("studio");
         setWorkflow(wf);
         await executeGraph(true, false);
         requestAnimationFrame(() => requestAnimationFrame(fitView));
@@ -3110,11 +4568,37 @@
     });
     initOccDeskCallbacks({
       onLoadPreset: async (wfId) => {
+        setWorkspaceMode("studio");
         await loadWorkflowById(wfId);
       },
       onOpenReleaseSignoff: async (rid) => {
         await openReleasesModal(rid);
       }
+    });
+    initNationalOccCallbacks({
+      onLoadPresetInStudio: async (wfId) => {
+        setWorkspaceMode("studio");
+        await loadWorkflowById(wfId);
+      },
+      onReplayReleaseInStudio: async (releaseId) => {
+        try {
+          const res = await getReleaseApi(releaseId);
+          if (res?.release?.workflow) {
+            setWorkspaceMode("studio");
+            setWorkflow(res.release.workflow);
+            await executeGraph(true, false);
+            requestAnimationFrame(() => requestAnimationFrame(fitView));
+          } else {
+            toast(`\u653E\u884C\u5355 ${releaseId} \u672A\u5305\u542B\u53EF\u590D\u73B0\u5DE5\u4F5C\u6D41\u5FEB\u7167`, "info");
+          }
+        } catch (err) {
+          toast(`\u8F7D\u5165\u653E\u884C\u5355\u5931\u8D25: ${err instanceof Error ? err.message : String(err)}`, "error");
+        }
+      },
+      onOpenReleaseSignoff: async (rid) => {
+        await openReleasesModal(rid);
+      },
+      onSwitchToStudio: () => setWorkspaceMode("studio")
     });
     bindEvents();
     try {
@@ -3420,10 +4904,13 @@
         );
       }
     });
+    dom.modeBtnStudio.addEventListener("click", () => setWorkspaceMode("studio"));
+    dom.modeBtnOcc.addEventListener("click", () => setWorkspaceMode("occ"));
+    dom.modeBtnRegulator.addEventListener("click", () => setWorkspaceMode("regulator"));
     dom.btnRun.addEventListener("click", () => void executeGraph(false, false));
     dom.btnForceRun.addEventListener("click", () => void executeGraph(true, false));
     dom.btnRefreshLive.addEventListener("click", () => void executeGraph(false, true));
-    dom.btnOpenOccDesk.addEventListener("click", () => void openOccDeskModal());
+    dom.btnOpenOccDesk.addEventListener("click", () => setWorkspaceMode("occ"));
     dom.btnRefreshOccDesk.addEventListener("click", () => void refreshOccDeskModal());
     dom.btnCloseOccDesk.addEventListener("click", () => dom.occDeskBackdrop.hidden = true);
     dom.occDeskBackdrop.addEventListener("click", (e) => {

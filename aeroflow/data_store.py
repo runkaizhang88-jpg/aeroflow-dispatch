@@ -171,6 +171,7 @@ def get_registry_versions() -> Dict[str, str]:
         "airports": apt_ver,
         "navdata": f"{_file_digest(DATA_DIR / 'navdata' / 'airways.json')}:{arinc_ver}:{navaid_ver}",
         "mel": _file_digest(DATA_DIR / "mel" / "mel_items.json"),
+        "china_firs": _file_digest(DATA_DIR / "airspace" / "china_firs.json"),
     }
     for code in list_aircraft_codes():
         versions[f"aircraft:{code}"] = _file_digest(DATA_DIR / "aircraft" / f"{code}.json")
@@ -242,6 +243,7 @@ def verify_runtime_data_chain(*, fail_closed: bool = True) -> Dict[str, Any]:
         "airports": DATA_DIR / "airports" / "airports.json",
         "navdata": DATA_DIR / "navdata" / "airways.json",
         "mel": DATA_DIR / "mel" / "mel_items.json",
+        "china_firs": DATA_DIR / "airspace" / "china_firs.json",
     }
     for code in list_aircraft_codes():
         file_map[f"aircraft:{code}"] = DATA_DIR / "aircraft" / f"{code}.json"

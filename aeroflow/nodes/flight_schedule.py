@@ -9,6 +9,33 @@ from aeroflow.data_store import load_airports_with_meta
 from aeroflow.engine.types import DispatchNode
 
 
+def _enrich_airport_record(apt: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Return a non-mutating copy of an airport record with plateau_class, fir, and caac_bureau metadata preserved."""
+    if apt is None:
+        return None
+    rec = dict(apt)
+    if not rec.get("plateau_class"):
+        elev_ft = float(rec.get("elev_ft") or 0.0)
+        if elev_ft >= 8000.0:
+            rec["plateau_class"] = "HIGH_PLATEAU"
+        elif elev_ft >= 4921.0:
+            rec["plateau_class"] = "GENERAL_PLATEAU"
+        else:
+            rec["plateau_class"] = "STANDARD"
+    if (not rec.get("fir") or not rec.get("caac_bureau")) and rec.get("lat") is not None and rec.get("lon") is not None:
+        try:
+            from aeroflow.physics.china_airspace import classify_point_fir
+
+            fir_info = classify_point_fir(float(rec["lat"]), float(rec["lon"]))
+            if not rec.get("fir"):
+                rec["fir"] = fir_info["fir"]
+            if not rec.get("caac_bureau"):
+                rec["caac_bureau"] = fir_info["caac_bureau"]
+        except Exception:
+            pass
+    return rec
+
+
 class FlightScheduleNode(DispatchNode):
     NODE_TYPE = "FlightSchedule"
     TITLE = "航班计划"
@@ -28,7 +55,7 @@ class FlightScheduleNode(DispatchNode):
 
     def get_params(self) -> List[Dict[str, Any]]:
         airports, _ = load_airports_with_meta()
-        opts = [{"value": k, "label": f"{k} · {v['city']}"} for k, v in airports.items()]
+        opts = [{"value": k, "label": f"{k} · {v.get('city') or v.get('name') or k}"} for k, v in airports.items()]
         opt_none = [{"value": "NONE", "label": "NONE · 未指定"}] + opts
         return [
             {"name": "flight_no", "label": "航班号 (Callsign)", "type": "string", "default": "AFL102"},
@@ -105,12 +132,16 @@ class FlightScheduleNode(DispatchNode):
         context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         airports, apt_meta = load_airports_with_meta()
-        dep_code = str(params["dep_icao"]).upper()
-        dest_code = str(params["dest_icao"]).upper()
-        altn_code = str(params["altn_icao"]).upper()
-        altn2_code = str(params.get("altn2_icao") or "NONE").upper()
-        to_altn_code = str(params.get("takeoff_altn_icao") or "NONE").upper()
-        redisp_code = str(params.get("redispatch_dest_icao") or "NONE").upper()
+        dep_code = str(params["dep_icao"]).strip().upper()
+        dest_code = str(params["dest_icao"]).strip().upper()
+        altn_code = str(params["altn_icao"]).strip().upper()
+        altn2_code = str(params.get("altn2_icao") or "NONE").strip().upper()
+        to_altn_code = str(params.get("takeoff_altn_icao") or "NONE").strip().upper()
+        redisp_code = str(params.get("redispatch_dest_icao") or "NONE").strip().upper()
+
+        for role_lbl, code in (("DEP", dep_code), ("DEST", dest_code), ("ALTN", altn_code)):
+            if code not in airports:
+                raise ValueError(f"Unknown {role_lbl} airport ICAO code: {code!r}")
 
         if dep_code == dest_code:
             raise ValueError("Departure and destination aerodromes must differ.")
@@ -138,9 +169,12 @@ class FlightScheduleNode(DispatchNode):
         std_utc = iso_utc(std_dt) if std_dt is not None else ref_utc
         dof_utc = std_utc[:10]
 
-        altn2 = airports[altn2_code] if altn2_code != "NONE" and altn2_code in airports else None
-        to_altn = airports[to_altn_code] if to_altn_code != "NONE" and to_altn_code in airports else None
-        redisp_dest = airports[redisp_code] if redisp_code != "NONE" and redisp_code in airports else None
+        dep_apt = _enrich_airport_record(airports[dep_code])
+        dest_apt = _enrich_airport_record(airports[dest_code])
+        altn_apt = _enrich_airport_record(airports[altn_code])
+        altn2 = _enrich_airport_record(airports[altn2_code]) if altn2_code != "NONE" and altn2_code in airports else None
+        to_altn = _enrich_airport_record(airports[to_altn_code]) if to_altn_code != "NONE" and to_altn_code in airports else None
+        redisp_dest = _enrich_airport_record(airports[redisp_code]) if redisp_code != "NONE" and redisp_code in airports else None
 
         raw_user = (context or {}).get("raw_user_params") or {}
         explicit_crew_keys = (
@@ -169,17 +203,17 @@ class FlightScheduleNode(DispatchNode):
             "prior_rest_hr": float(raw_user.get("crew_rest_hr") if raw_user.get("crew_rest_hr") is not None else params.get("crew_rest_hr", 12.0)),
             "augmented_pilots": crew_size,
             "rest_facility_class": rest_fac,
-            "pic_high_alt_qualified": bool(raw_user.get("pic_high_alt_qualified", False)),
-            "pic_rnp_ar_qualified": bool(raw_user.get("pic_rnp_ar_qualified", False)),
+            "pic_high_alt_qualified": bool(raw_user.get("pic_high_alt_qualified", params.get("pic_high_alt_qualified", False))),
+            "pic_rnp_ar_qualified": bool(raw_user.get("pic_rnp_ar_qualified", params.get("pic_rnp_ar_qualified", False))),
         }
 
         task = {
             "flight_no": str(params["flight_no"]).strip().upper() or "AFL000",
             "std_utc": std_utc,
             "dof_utc": dof_utc,
-            "dep": airports[dep_code],
-            "dest": airports[dest_code],
-            "altn": airports[altn_code],
+            "dep": dep_apt,
+            "dest": dest_apt,
+            "altn": altn_apt,
             "altn2": altn2,
             "takeoff_altn": to_altn,
             "redispatch_dest1": redisp_dest,

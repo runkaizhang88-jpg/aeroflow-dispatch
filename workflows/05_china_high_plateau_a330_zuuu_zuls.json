@@ -1,0 +1,186 @@
+{
+  "name": "中国高高原旗舰放行 · A330-300 释压供氧逃逸 + 公制 RVSM (ZUUU -> ZULS)",
+  "description": "中国民航高高原运行标准场景（成都双流 ZUUU → 拉萨贡嘎 ZULS 3570m）：验证 A330-343 高高原构型与 60 分钟气态供氧逃逸（OXY-ESC）、CCAR-121.329/AC-121-FS-2015-21R1、机长高高原资质、公制 RVSM 及中英双语 NOTAM 全链路放行。",
+  "reference_utc": "2026-12-24T17:30:00Z",
+  "nodes": [
+    {
+      "id": "sched",
+      "type": "FlightSchedule",
+      "position": { "x": 40, "y": 40 },
+      "params": {
+        "flight_no": "CCA4401",
+        "dep_icao": "ZUUU",
+        "dest_icao": "ZULS",
+        "altn_icao": "ZPPP",
+        "altn2_icao": "NONE",
+        "cruise_fl": 351,
+        "cost_index": 30,
+        "pbn_spec": "RNAV1",
+        "isa_dev_c": 2,
+        "wind_comp_kt": -20,
+        "route_factor": 1.08,
+        "crew_rest_hr": 14,
+        "pic_high_alt_qualified": true,
+        "pic_rnp_ar_qualified": true
+      }
+    },
+    {
+      "id": "ac",
+      "type": "AircraftConfig",
+      "position": { "x": 40, "y": 255 },
+      "params": {
+        "aircraft_code": "A330-343",
+        "registration": "B-6512",
+        "dow_delta_kg": 0
+      }
+    },
+    {
+      "id": "wx",
+      "type": "WeatherIngest",
+      "position": { "x": 40, "y": 470 },
+      "params": {
+        "data_mode": "MANUAL",
+        "max_age_min": 90,
+        "dep_metar": "METAR ZUUU 241700Z 02006KT 6000 SCT040 08/04 Q1022 NOSIG",
+        "dest_metar": "METAR ZULS 241700Z 10008KT CAVOK 02/M10 Q1026 NOSIG",
+        "dest_taf": "TAF ZULS 241500Z 2418/2518 10008KT CAVOK",
+        "altn_metar": "METAR ZPPP 241700Z 21008KT CAVOK 11/03 Q1020 NOSIG",
+        "altn_taf": "TAF ZPPP 241500Z 2418/2518 21008KT CAVOK",
+        "altn2_metar": ""
+      }
+    },
+    {
+      "id": "ntm",
+      "type": "NOTAMFilter",
+      "position": { "x": 40, "y": 820 },
+      "params": {
+        "feed_status": "VERIFIED",
+        "raw_notams": "A4401/26 ZULS 跑道 10L/28R 助航灯光及盲降设备正常开放 B) 2612010000 C) PERM"
+      }
+    },
+    {
+      "id": "mel",
+      "type": "MELDeviation",
+      "position": { "x": 370, "y": 260 },
+      "params": {
+        "enabled": false,
+        "mel_id": "MEL-21-51-01",
+        "extra_burn_pct": 0
+      }
+    },
+    {
+      "id": "altn",
+      "type": "AlternatePolicy",
+      "position": { "x": 370, "y": 560 },
+      "params": {
+        "company_always_altn": true,
+        "force_two_alternates": false,
+        "high_minima_pic": false
+      }
+    },
+    {
+      "id": "manifest",
+      "type": "PayloadManifest",
+      "position": { "x": 700, "y": 440 },
+      "params": {
+        "pax_fwd": 46,
+        "pax_mid": 56,
+        "pax_aft": 46,
+        "cargo_fwd_kg": 800,
+        "cargo_aft_kg": 700,
+        "baggage_adjust_kg": 0
+      }
+    },
+    {
+      "id": "route",
+      "type": "RouteNavlog",
+      "position": { "x": 700, "y": 40 },
+      "params": {
+        "airway_spec": "B213"
+      }
+    },
+    {
+      "id": "rwy",
+      "type": "RunwayPerf",
+      "position": { "x": 1100, "y": 40 },
+      "params": {
+        "dep_surface": "AUTO",
+        "dest_surface": "AUTO",
+        "flap_setting": "AUTO"
+      }
+    },
+    {
+      "id": "fuel",
+      "type": "FuelPolicy",
+      "position": { "x": 1100, "y": 380 },
+      "params": {
+        "contingency_rule": "INTL_5PCT",
+        "extra_fuel_kg": 1200,
+        "taxi_extra_min": 5
+      }
+    },
+    {
+      "id": "wb",
+      "type": "WeightBalance",
+      "position": { "x": 1500, "y": 40 },
+      "params": {}
+    },
+    {
+      "id": "gate",
+      "type": "ReleaseGate",
+      "position": { "x": 1500, "y": 445 },
+      "params": {
+        "dispatcher_id": "OCC-SW-0401",
+        "require_live_weather": false
+      }
+    },
+    {
+      "id": "ofp",
+      "type": "OFPBuilder",
+      "position": { "x": 1900, "y": 270 },
+      "params": {
+        "pic_name": "CAPT. W. ZHAO",
+        "remarks": "HIGH-PLATEAU OPS CCAR-121.329 OXYGEN ESCAPE VERIFIED"
+      }
+    }
+  ],
+  "edges": [
+    { "id": "e1", "source": "sched", "source_port": "flight_task", "target": "wx", "target_port": "flight_task" },
+    { "id": "e2", "source": "sched", "source_port": "flight_task", "target": "ntm", "target_port": "flight_task" },
+    { "id": "e3", "source": "ac", "source_port": "aircraft", "target": "mel", "target_port": "aircraft" },
+    { "id": "e4", "source": "mel", "source_port": "aircraft", "target": "manifest", "target_port": "aircraft" },
+    { "id": "e5", "source": "sched", "source_port": "flight_task", "target": "altn", "target_port": "flight_task" },
+    { "id": "e6", "source": "wx", "source_port": "wx_data", "target": "altn", "target_port": "wx_data" },
+    { "id": "e7", "source": "ntm", "source_port": "notam_data", "target": "altn", "target_port": "notam_data" },
+    { "id": "e8", "source": "sched", "source_port": "flight_task", "target": "route", "target_port": "flight_task" },
+    { "id": "e9", "source": "mel", "source_port": "aircraft", "target": "route", "target_port": "aircraft" },
+    { "id": "e9r1", "source": "sched", "source_port": "flight_task", "target": "rwy", "target_port": "flight_task" },
+    { "id": "e9r2", "source": "mel", "source_port": "aircraft", "target": "rwy", "target_port": "aircraft" },
+    { "id": "e9r3", "source": "wx", "source_port": "wx_data", "target": "rwy", "target_port": "wx_data" },
+    { "id": "e9r4", "source": "ntm", "source_port": "notam_data", "target": "rwy", "target_port": "notam_data" },
+    { "id": "e10", "source": "mel", "source_port": "aircraft", "target": "fuel", "target_port": "aircraft" },
+    { "id": "e11", "source": "manifest", "source_port": "payload_manifest", "target": "fuel", "target_port": "payload_manifest" },
+    { "id": "e12", "source": "route", "source_port": "route_nav", "target": "fuel", "target_port": "route_nav" },
+    { "id": "e13", "source": "altn", "source_port": "altn_policy", "target": "fuel", "target_port": "altn_policy" },
+    { "id": "e14", "source": "mel", "source_port": "aircraft", "target": "wb", "target_port": "aircraft" },
+    { "id": "e15", "source": "manifest", "source_port": "payload_manifest", "target": "wb", "target_port": "payload_manifest" },
+    { "id": "e16", "source": "fuel", "source_port": "fuel_plan", "target": "wb", "target_port": "fuel_plan" },
+    { "id": "e16r", "source": "rwy", "source_port": "rwy_perf", "target": "wb", "target_port": "rwy_perf" },
+    { "id": "e17", "source": "sched", "source_port": "flight_task", "target": "gate", "target_port": "flight_task" },
+    { "id": "e18", "source": "mel", "source_port": "aircraft", "target": "gate", "target_port": "aircraft" },
+    { "id": "e19", "source": "wx", "source_port": "wx_data", "target": "gate", "target_port": "wx_data" },
+    { "id": "e20", "source": "ntm", "source_port": "notam_data", "target": "gate", "target_port": "notam_data" },
+    { "id": "e21", "source": "route", "source_port": "route_nav", "target": "gate", "target_port": "route_nav" },
+    { "id": "e22", "source": "altn", "source_port": "altn_policy", "target": "gate", "target_port": "altn_policy" },
+    { "id": "e22r", "source": "rwy", "source_port": "rwy_perf", "target": "gate", "target_port": "rwy_perf" },
+    { "id": "e23", "source": "fuel", "source_port": "fuel_plan", "target": "gate", "target_port": "fuel_plan" },
+    { "id": "e24", "source": "wb", "source_port": "loadsheet", "target": "gate", "target_port": "loadsheet" },
+    { "id": "e25", "source": "sched", "source_port": "flight_task", "target": "ofp", "target_port": "flight_task" },
+    { "id": "e26", "source": "mel", "source_port": "aircraft", "target": "ofp", "target_port": "aircraft" },
+    { "id": "e27", "source": "route", "source_port": "route_nav", "target": "ofp", "target_port": "route_nav" },
+    { "id": "e27r", "source": "rwy", "source_port": "rwy_perf", "target": "ofp", "target_port": "rwy_perf" },
+    { "id": "e28", "source": "fuel", "source_port": "fuel_plan", "target": "ofp", "target_port": "fuel_plan" },
+    { "id": "e29", "source": "wb", "source_port": "loadsheet", "target": "ofp", "target_port": "loadsheet" },
+    { "id": "e30", "source": "gate", "source_port": "compliance", "target": "ofp", "target_port": "compliance" }
+  ]
+}

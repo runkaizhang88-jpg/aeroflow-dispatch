@@ -1,0 +1,104 @@
+{
+  "code": "B737-8M",
+  "name": "Boeing 737 MAX 8 (LEAP-1B27)",
+  "wake_category": "M",
+  "seats": 178,
+  "limits": {
+    "oew_kg": 45070,
+    "mzfw_kg": 65952,
+    "mtow_kg": 82191,
+    "mrw_kg": 82418,
+    "mlw_kg": 69309,
+    "max_fuel_kg": 20890,
+    "max_cruise_fl": 410,
+    "opt_cruise_fl": 350,
+    "min_runway_m": 2250,
+    "max_crosswind_dry_kt": 33,
+    "max_crosswind_wet_kt": 25,
+    "max_tailwind_kt": 10,
+    "oei_ceiling_ft": 21000,
+    "oei_tas_kt": 355,
+    "rvsm_certified": true,
+    "pbn_specs": ["RNAV5", "RNAV1", "RNP4", "RNP1", "RNP_APCH"],
+    "etops_certified_min": 180,
+    "cargo_fire_suppression_min": 195,
+    "high_plateau_certified": false,
+    "cabin_oxygen_supply_min": 15
+  },
+  "performance": {
+    "mach_lrc": 0.785,
+    "mach_high_speed": 0.810,
+    "cruise_fuel_burn_kg_hr": 2140,
+    "ref_cruise_mass_kg": 65500,
+    "burn_sensitivity_per_1000kg": 0.020,
+    "fl_burn_penalty_per_1000ft": 0.013,
+    "climb_fuel_kg": 1100,
+    "climb_dist_nm": 110,
+    "climb_time_min": 20,
+    "descent_fuel_kg": 275,
+    "descent_dist_nm": 94,
+    "descent_time_min": 18,
+    "holding_fuel_kg_hr": 1890,
+    "taxi_fuel_kg": 165,
+    "ref_toda_sl_m": 2400,
+    "ref_lda_sl_m": 1720,
+    "climb_grad_2seg_ref_pct": 3.5,
+    "ci_range": [0, 200],
+    "flap_profiles": {
+      "FLAP_1":  {"cl_max": 1.90, "dcd": 0.0092, "v2_over_vs": 1.20, "to_len_mult": 1.08, "v_speed_delta_kt": 7.0},
+      "FLAP_5":  {"cl_max": 2.18, "dcd": 0.0170, "v2_over_vs": 1.18, "to_len_mult": 1.00, "v_speed_delta_kt": 0.0},
+      "FLAP_15": {"cl_max": 2.50, "dcd": 0.0318, "v2_over_vs": 1.16, "to_len_mult": 0.91, "v_speed_delta_kt": -6.0}
+    }
+  },
+  "weight_balance": {
+    "has_trim_tank": false,
+    "doi": 45.5,
+    "ref_arm_m": 17.05,
+    "lemac_m": 16.05,
+    "mac_m": 3.958,
+    "k_constant": 1000.0,
+    "c_constant": 50.0,
+    "pax_weight_kg": 75.0,
+    "pax_class_weights_kg": {"adult": 75.0, "child": 35.0, "infant": 10.0, "crew": 85.0},
+    "stations": {
+      "fwd_cabin_arm_m": 9.9,
+      "mid_cabin_arm_m": 16.9,
+      "aft_cabin_arm_m": 24.1,
+      "fwd_cargo_arm_m": 11.3,
+      "aft_cargo_arm_m": 22.9,
+      "wing_fuel_arm_m": 17.08,
+      "center_fuel_arm_m": 16.72,
+      "wing_tank_cap_kg": 7830
+    },
+    "envelope_polygon": [
+      { "mac": 10.0, "weight_kg": 44000 },
+      { "mac": 10.0, "weight_kg": 59000 },
+      { "mac": 14.5, "weight_kg": 82191 },
+      { "mac": 31.5, "weight_kg": 82191 },
+      { "mac": 33.5, "weight_kg": 69309 },
+      { "mac": 33.5, "weight_kg": 44000 }
+    ],
+    "zfw_envelope": [
+      { "mac": 10.5, "weight_kg": 44000 },
+      { "mac": 10.5, "weight_kg": 59000 },
+      { "mac": 12.5, "weight_kg": 65952 },
+      { "mac": 33.0, "weight_kg": 65952 },
+      { "mac": 33.5, "weight_kg": 44000 }
+    ],
+    "tow_envelope": [
+      { "mac": 10.0, "weight_kg": 44000 },
+      { "mac": 10.0, "weight_kg": 59000 },
+      { "mac": 14.5, "weight_kg": 82191 },
+      { "mac": 31.5, "weight_kg": 82191 },
+      { "mac": 33.5, "weight_kg": 69309 },
+      { "mac": 33.5, "weight_kg": 44000 }
+    ],
+    "lw_envelope": [
+      { "mac": 10.0, "weight_kg": 44000 },
+      { "mac": 10.0, "weight_kg": 59000 },
+      { "mac": 13.0, "weight_kg": 69309 },
+      { "mac": 33.5, "weight_kg": 69309 },
+      { "mac": 33.5, "weight_kg": 44000 }
+    ]
+  }
+}

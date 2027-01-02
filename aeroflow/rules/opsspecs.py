@@ -105,15 +105,27 @@ class OpsSpecsEngine:
         self._default_layers: Dict[str, Dict[str, Dict[str, Any]]] = {
             "AIRLINE": {},
             "FLEET": {
-                "B787-9": {"etops_max_approved_min": 180, "b044_redispatch_authorized": True, "cat_ii_iii_authorized": True, "lmc_max_delta_kg": 1000.0},
+                "B787-9": {"etops_max_approved_min": 180, "high_plateau_authorized": True, "b044_redispatch_authorized": True, "cat_ii_iii_authorized": True, "lmc_max_delta_kg": 1000.0},
                 "B737-800": {"etops_max_approved_min": 120, "high_plateau_authorized": True, "lmc_max_delta_kg": 500.0},
+                "B737-8M": {"etops_max_approved_min": 120, "high_plateau_authorized": False, "lmc_max_delta_kg": 500.0},
                 "A320-214": {"etops_max_approved_min": 120, "high_plateau_authorized": True, "lmc_max_delta_kg": 500.0},
+                "A320-251N": {"etops_max_approved_min": 120, "high_plateau_authorized": True, "cat_ii_iii_authorized": True, "lmc_max_delta_kg": 500.0},
+                "A321-251NX": {"etops_max_approved_min": 180, "high_plateau_authorized": False, "cat_ii_iii_authorized": True, "lmc_max_delta_kg": 600.0},
                 "C919-STD": {"etops_max_approved_min": 60, "high_plateau_authorized": False, "lmc_max_delta_kg": 500.0},
+                "C909-700": {"etops_max_approved_min": 60, "high_plateau_authorized": True, "lmc_max_delta_kg": 350.0},
+                "A330-343": {"etops_max_approved_min": 180, "high_plateau_authorized": True, "b044_redispatch_authorized": True, "cat_ii_iii_authorized": True, "lmc_max_delta_kg": 1000.0},
+                "A350-941": {"etops_max_approved_min": 300, "high_plateau_authorized": True, "b044_redispatch_authorized": True, "cat_ii_iii_authorized": True, "lmc_max_delta_kg": 1200.0},
             },
             "TAIL": {},
             "AIRPORT": {
                 "ZULS": {"high_plateau_required": True, "rnp_ar_required": True, "dest_min_vis_m": 2400},
+                "ZUDC": {"high_plateau_required": True, "rnp_ar_required": True, "dest_min_vis_m": 2400},
+                "ZUBD": {"high_plateau_required": True, "rnp_ar_required": True, "dest_min_vis_m": 2400},
+                "ZUAL": {"high_plateau_required": True, "rnp_ar_required": True, "dest_min_vis_m": 2400},
+                "ZUNZ": {"high_plateau_required": True, "rnp_ar_required": True, "dest_min_vis_m": 2400},
                 "ZBAA": {"lvto_min_rvr_m": 200, "cat_ii_iii_available": True},
+                "ZBAD": {"lvto_min_rvr_m": 150, "cat_ii_iii_available": True},
+                "ZSPD": {"lvto_min_rvr_m": 150, "cat_ii_iii_available": True},
             },
         }
         self._layers: Dict[str, Dict[str, Dict[str, Any]]] = copy.deepcopy(self._default_layers)

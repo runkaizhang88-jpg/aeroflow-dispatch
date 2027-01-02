@@ -1,0 +1,106 @@
+{
+  "code": "A330-343",
+  "name": "Airbus A330-343 (Trent 772B-60)",
+  "wake_category": "H",
+  "seats": 293,
+  "limits": {
+    "oew_kg": 125500,
+    "mzfw_kg": 175000,
+    "mtow_kg": 242000,
+    "mrw_kg": 242900,
+    "mlw_kg": 187000,
+    "max_fuel_kg": 77800,
+    "max_cruise_fl": 410,
+    "opt_cruise_fl": 370,
+    "min_runway_m": 2750,
+    "max_crosswind_dry_kt": 35,
+    "max_crosswind_wet_kt": 29,
+    "max_tailwind_kt": 15,
+    "oei_ceiling_ft": 23500,
+    "oei_tas_kt": 375,
+    "rvsm_certified": true,
+    "pbn_specs": ["RNAV5", "RNAV1", "RNP4", "RNP1", "RNP_APCH", "RNP_AR"],
+    "etops_certified_min": 180,
+    "cargo_fire_suppression_min": 205,
+    "high_plateau_certified": true,
+    "cabin_oxygen_supply_min": 60
+  },
+  "performance": {
+    "mach_lrc": 0.815,
+    "mach_high_speed": 0.840,
+    "cruise_fuel_burn_kg_hr": 5750,
+    "ref_cruise_mass_kg": 198000,
+    "burn_sensitivity_per_1000kg": 0.0090,
+    "fl_burn_penalty_per_1000ft": 0.013,
+    "climb_fuel_kg": 4100,
+    "climb_dist_nm": 158,
+    "climb_time_min": 26,
+    "descent_fuel_kg": 760,
+    "descent_dist_nm": 115,
+    "descent_time_min": 22,
+    "holding_fuel_kg_hr": 4650,
+    "taxi_fuel_kg": 440,
+    "ref_toda_sl_m": 2800,
+    "ref_lda_sl_m": 1920,
+    "climb_grad_2seg_ref_pct": 3.6,
+    "ci_range": [0, 500],
+    "flap_profiles": {
+      "CONF_1F": {"cl_max": 1.96, "dcd": 0.0095, "v2_over_vs": 1.20, "to_len_mult": 1.07, "v_speed_delta_kt": 6.0},
+      "CONF_2":  {"cl_max": 2.26, "dcd": 0.0172, "v2_over_vs": 1.18, "to_len_mult": 1.00, "v_speed_delta_kt": 0.0},
+      "CONF_3":  {"cl_max": 2.55, "dcd": 0.0305, "v2_over_vs": 1.16, "to_len_mult": 0.92, "v_speed_delta_kt": -5.0}
+    }
+  },
+  "weight_balance": {
+    "has_trim_tank": true,
+    "doi": 47.0,
+    "ref_arm_m": 31.8,
+    "lemac_m": 29.9,
+    "mac_m": 7.28,
+    "k_constant": 2500.0,
+    "c_constant": 50.0,
+    "pax_weight_kg": 78.0,
+    "pax_class_weights_kg": {"adult": 78.0, "child": 35.0, "infant": 10.0, "crew": 85.0},
+    "stations": {
+      "fwd_cabin_arm_m": 18.2,
+      "mid_cabin_arm_m": 31.6,
+      "aft_cabin_arm_m": 45.8,
+      "fwd_cargo_arm_m": 20.5,
+      "aft_cargo_arm_m": 42.2,
+      "wing_fuel_arm_m": 31.4,
+      "center_fuel_arm_m": 30.5,
+      "wing_tank_cap_kg": 33500,
+      "trim_tank_cap_kg": 4950,
+      "trim_tank_arm_m": 56.8
+    },
+    "envelope_polygon": [
+      { "mac": 14.0, "weight_kg": 120000 },
+      { "mac": 14.0, "weight_kg": 175000 },
+      { "mac": 18.0, "weight_kg": 242000 },
+      { "mac": 36.5, "weight_kg": 242000 },
+      { "mac": 39.5, "weight_kg": 187000 },
+      { "mac": 39.5, "weight_kg": 120000 }
+    ],
+    "zfw_envelope": [
+      { "mac": 14.5, "weight_kg": 120000 },
+      { "mac": 14.5, "weight_kg": 165000 },
+      { "mac": 16.5, "weight_kg": 175000 },
+      { "mac": 38.5, "weight_kg": 175000 },
+      { "mac": 39.5, "weight_kg": 120000 }
+    ],
+    "tow_envelope": [
+      { "mac": 14.0, "weight_kg": 120000 },
+      { "mac": 14.0, "weight_kg": 175000 },
+      { "mac": 18.0, "weight_kg": 242000 },
+      { "mac": 36.5, "weight_kg": 242000 },
+      { "mac": 39.5, "weight_kg": 187000 },
+      { "mac": 39.5, "weight_kg": 120000 }
+    ],
+    "lw_envelope": [
+      { "mac": 14.0, "weight_kg": 120000 },
+      { "mac": 14.0, "weight_kg": 175000 },
+      { "mac": 17.0, "weight_kg": 187000 },
+      { "mac": 39.0, "weight_kg": 187000 },
+      { "mac": 39.5, "weight_kg": 120000 }
+    ]
+  }
+}

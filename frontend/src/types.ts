@@ -5,7 +5,8 @@
 export type ReleaseDecision = "GO" | "CAUTION" | "NO-GO";
 export type CheckStatus = "PASS" | "WARN" | "FAIL";
 export type SignoffStatus = "DRAFT" | "DISPATCHER_SIGNED" | "JOINT_RELEASED";
-export type PrincipalRole = "ADMIN" | "CHIEF_DISPATCHER" | "DISPATCHER" | "CAPTAIN" | "VIEWER";
+export type PrincipalRole = "ADMIN" | "CHIEF_DISPATCHER" | "DISPATCHER" | "CAPTAIN" | "VIEWER" | "CAAC_INSPECTOR";
+export type WorkspaceMode = "studio" | "occ" | "regulator";
 
 export interface SocketMeta {
   color: string;
@@ -349,9 +350,19 @@ export interface OFPReleaseUI {
   airspace_system?: string;
   assigned_meters?: number;
   flight_level_label?: string;
+  metric_rvsm_code?: string;
+  metric_to_imperial_transition?: boolean;
+  fir_transitions?: FirBoundaryTransition[];
+  metric_imperial_transitions?: FirBoundaryTransition[];
+  transfer_points?: FirBoundaryTransition[];
+  china_airspace?: ChinaAirspaceOfpInfo | null;
+  high_plateau_oxygen_escape?: HighPlateauOxygenEscape | null;
+  oxygen_escape?: HighPlateauOxygenEscape | null;
+  high_plateau_assessment?: HighPlateauOxygenEscape | null;
   overflight_fee_usd?: number;
   atfm_delay_min?: number;
   firs_crossed?: string[];
+  china_firs_crossed?: string[];
   avoidance_applied?: boolean;
   airac?: { cycle: string; status: string; days_remaining?: number };
   cost_index: number;
@@ -393,6 +404,60 @@ export interface OFPReleaseUI {
   provenance_ledger?: ProvenanceEntry[];
 }
 
+export interface FirBoundaryTransition {
+  segment_index?: number;
+  from_waypoint?: string;
+  to_waypoint?: string;
+  from_fir?: string;
+  to_fir?: string;
+  transition_type?: string;
+  transfer_point?: string;
+  transfer_point_dist_nm?: number;
+  official_from_fir?: string;
+  official_to_fir?: string;
+  procedure?: string;
+}
+
+export interface HighPlateauOxygenEscape {
+  applicable?: boolean;
+  is_high_plateau_ops?: boolean;
+  is_high_plateau?: boolean;
+  compliant?: boolean;
+  aircraft_certified?: boolean;
+  required_oxygen_min?: number;
+  available_oxygen_min?: number;
+  margin_min?: number;
+  max_route_mora_ft?: number;
+  dep_elev_ft?: number;
+  dest_elev_ft?: number;
+  critical_point?: {
+    lat?: number;
+    lon?: number;
+    mora_ft?: number;
+    constrained_alt_ft?: number;
+    escape_nm?: number;
+    sanctuary?: string;
+    dist_from_dep_nm?: number;
+    required_oxygen_min?: number;
+  } | null;
+  regulation?: string;
+  reason?: string;
+}
+
+export interface ChinaAirspaceOfpInfo {
+  firs_crossed?: string[];
+  china_firs?: string[];
+  metric_rvsm?: boolean;
+  s_code?: string;
+  assigned_meters?: number;
+  flight_level_label?: string;
+  metric_to_imperial_transition?: boolean;
+  transitions?: FirBoundaryTransition[];
+  transfer_points?: FirBoundaryTransition[];
+  high_plateau_oxygen_escape?: HighPlateauOxygenEscape | null;
+  oxygen_escape?: HighPlateauOxygenEscape | null;
+}
+
 export interface SignoffRecord {
   signoff_id?: string;
   role: "DISPATCHER" | "CAPTAIN";
@@ -407,13 +472,30 @@ export interface SignoffRecord {
   tsa_token_sha256?: string;
   tsa_mode?: string;
   attestation_level?: string;
+  crypto_suite?: string;
+  sm3_digest?: string;
+  sm2_signature_hex?: string;
+  sm2_public_key_hex?: string;
+  sm2_algorithm?: string;
+  sm2_valid?: boolean;
+  sm3_valid?: boolean;
+  ltv_bundle_json?: string;
   pki_verified?: boolean;
   pki_verification?: {
     pki_verified: boolean;
+    ed25519_ok?: boolean;
+    cert_pubkey_match?: boolean;
     x509_chain_ok?: boolean | null;
     ocsp_status?: string;
     crl_revoked?: boolean;
     rfc3161_ok?: boolean | null;
+    ltv_bundle_verified?: boolean;
+    crypto_suite?: string;
+    sm2_valid?: boolean;
+    sm3_valid?: boolean;
+    sm2_pubkey_bound?: boolean;
+    sm2_reason?: string;
+    sm3_digest?: string;
   };
   remarks: string;
 }
@@ -569,3 +651,323 @@ export interface ProviderResilienceTelemetry {
     coalesced: number;
   };
 }
+
+/* ---------------- v10.0 China National Unified OCC & Regulatory Oversight ---------------- */
+
+export interface ChinaFirEntry {
+  fir: string;
+  name?: string;
+  name_zh?: string;
+  caac_bureau?: string;
+  acc_callsign?: string;
+  metric_rvsm?: boolean;
+  transition_alt_m?: number;
+  transition_lvl_m?: number;
+  high_plateau_corridor?: boolean;
+  hubs?: string[];
+}
+
+export interface ChinaFirsResponse {
+  ok?: boolean;
+  fir_count?: number;
+  firs?: Record<string, ChinaFirEntry> | ChinaFirEntry[];
+  adjacent_firs?: Record<string, ChinaFirEntry> | ChinaFirEntry[];
+  metric_rvsm_levels?: Array<{ code: string; meters: number; feet: number; fl: number; direction: string }>;
+  metric_imperial_transfer_points?: Array<{
+    id: string;
+    lat: number;
+    lon: number;
+    from_fir: string;
+    to_fir: string;
+    direction?: string;
+  }>;
+  airport_count?: number;
+  total_airports?: number;
+  high_plateau_airport_count?: number;
+  high_plateau_count?: number;
+  aircraft_type_count?: number;
+  aircraft_count?: number;
+  _meta?: {
+    fir_count?: number;
+    adjacent_fir_count?: number;
+    rvsm_system?: string;
+    dataset_version?: string;
+  };
+}
+
+export interface ComputePoolStatus {
+  ok?: boolean;
+  backend?: string;
+  mode?: string;
+  redis_configured?: boolean;
+  redis_connected?: boolean;
+  stream_key?: string;
+  consumer_group?: string;
+  max_workers?: number;
+  max_queue_size?: number;
+  submitted_total?: number;
+  completed_total?: number;
+  failed_total?: number;
+  timed_out_total?: number;
+  avg_latency_ms?: number;
+  in_flight?: number;
+  queued_depth?: number;
+  retained_jobs?: number;
+  pool?: ComputePoolStatus;
+  stats?: ComputePoolStatus;
+}
+
+export interface BlastRecomputeFlightDiff {
+  index?: number;
+  job_id?: string | null;
+  release_id?: string | null;
+  flight_no: string;
+  dep_icao?: string | null;
+  dest_icao?: string | null;
+  tenant_id?: string;
+  ok?: boolean;
+  status?: string;
+  old_decision?: string | null;
+  new_decision?: string | null;
+  decision_changed?: boolean;
+  severity_escalated?: boolean;
+  old_block_fuel_kg?: number | null;
+  new_block_fuel_kg?: number | null;
+  fuel_delta_kg?: number | null;
+  audit_hash?: string | null;
+  duration_ms?: number | null;
+  error?: string | null;
+}
+
+export interface BlastRecomputeSummary {
+  total_flights: number;
+  completed_count?: number;
+  failed_count?: number;
+  go_count?: number;
+  caution_count?: number;
+  nogo_count?: number;
+  changed_decisions?: number;
+  escalated_count?: number;
+  changed_flight_nos?: string[];
+}
+
+export interface BlastRadiusRecomputeResponse {
+  ok?: boolean;
+  backend?: string;
+  query?: { airport_icao?: string; runway_ident?: string; aircraft_reg?: string };
+  total_active_flights?: number;
+  impacted_count?: number;
+  total_flights?: number;
+  elapsed_ms?: number;
+  flights_per_sec?: number;
+  results?: BlastRecomputeFlightDiff[];
+  summary?: BlastRecomputeSummary;
+  recompute?: {
+    ok?: boolean;
+    backend?: string;
+    total_flights?: number;
+    elapsed_ms?: number;
+    flights_per_sec?: number;
+    results?: BlastRecomputeFlightDiff[];
+    summary?: BlastRecomputeSummary;
+  };
+  batch?: {
+    ok?: boolean;
+    backend?: string;
+    total_flights?: number;
+    elapsed_ms?: number;
+    flights_per_sec?: number;
+    results?: BlastRecomputeFlightDiff[];
+    summary?: BlastRecomputeSummary;
+  };
+}
+
+export interface DispatcherSeatRecord {
+  seat_id: string;
+  airline_id: string;
+  seat_name: string;
+  sector_scope: string;
+  dispatcher_id: string;
+  dispatcher_name: string;
+  license_no: string;
+  shift_start_utc?: string | null;
+  duty_hours: number;
+  duty_cap_warning?: boolean;
+  duty_cap_exceeded?: boolean;
+  active_flights?: string[];
+  status: string;
+  updated_at_utc?: string;
+}
+
+export interface ProtocolEventRecord {
+  event_id: string;
+  airline_id?: string;
+  protocol: string;
+  direction?: string;
+  flight_no?: string | null;
+  release_id?: string | null;
+  severity?: string;
+  raw_message?: string;
+  parsed?: Record<string, unknown> | null;
+  received_at_utc?: string;
+  created_at_utc?: string;
+  summary?: string;
+}
+
+export interface AirlineTenantRecord {
+  airline_id: string;
+  icao_code: string;
+  name: string;
+  name_zh?: string;
+  aoc_cert_no?: string;
+  caac_bureau?: string;
+  high_plateau_approved?: boolean;
+  etops_max_min?: number;
+  crypto_suite?: string;
+  worm_retention_years?: number;
+  active?: boolean;
+  created_at_utc?: string;
+  updated_at_utc?: string;
+}
+
+export interface RegulatorAirlineStats {
+  airline_id: string;
+  icao_code?: string;
+  name?: string;
+  name_zh?: string;
+  aoc_cert_no?: string;
+  caac_bureau?: string;
+  high_plateau_approved?: boolean;
+  etops_max_min?: number;
+  crypto_suite?: string;
+  worm_retention_years?: number;
+  active?: boolean;
+  total_releases: number;
+  go_count: number;
+  caution_count: number;
+  nogo_count: number;
+  joint_released_count: number;
+  high_plateau_count: number;
+  ctot_alert_count: number;
+  active_seats_count?: number;
+  protocol_events_count?: number;
+  rls_restricted?: boolean;
+}
+
+export interface RegulatorOverviewResponse {
+  ok?: boolean;
+  generated_at_utc?: string;
+  read_only?: boolean;
+  inspector_id?: string;
+  inspector_name?: string;
+  inspection_id?: string;
+  dialect?: string;
+  rls_mode?: string;
+  rls_restricted?: boolean;
+  totals?: {
+    airline_count?: number;
+    active_airline_count?: number;
+    total_releases?: number;
+    go_count?: number;
+    caution_count?: number;
+    nogo_count?: number;
+    joint_released_count?: number;
+    high_plateau_count?: number;
+    ctot_alert_count?: number;
+    active_seats_count?: number;
+    protocol_events_count?: number;
+  };
+  tenants?: AirlineTenantRecord[];
+  per_airline?: RegulatorAirlineStats[];
+  by_airline?: Record<string, RegulatorAirlineStats>;
+  overview?: RegulatorOverviewResponse;
+}
+
+export interface Mlps3ControlDomain {
+  id: string;
+  domain_id: string;
+  domain_zh: string;
+  domain_en: string;
+  standard_ref: string;
+  passed: boolean;
+  production_ready: boolean;
+  status: string;
+  checks?: Record<string, unknown>;
+  production_gaps?: string[];
+}
+
+export interface Mlps3ComplianceResponse {
+  ok?: boolean;
+  standard?: string;
+  evaluated_at_utc?: string;
+  environment?: string;
+  is_production?: boolean;
+  overall_status: string;
+  passed_count: number;
+  total_count: number;
+  production_ready_count: number;
+  crypto_suite?: string;
+  hsm_status?: {
+    hsm_provider?: string;
+    fips_140_3_hsm?: boolean;
+    tsa_mode?: string;
+    attestation_level?: string;
+    [k: string]: unknown;
+  };
+  gm_self_test?: {
+    passed?: boolean;
+    sm3_ok?: boolean;
+    sm4_ok?: boolean;
+    sm2_ok?: boolean;
+    elapsed_ms?: number;
+    [k: string]: unknown;
+  };
+  controls?: Mlps3ControlDomain[];
+  production_gaps?: string[];
+  compliance?: Mlps3ComplianceResponse;
+}
+
+export interface RegulatorAuditVerifyResponse {
+  ok?: boolean;
+  release_id: string;
+  airline_id?: string;
+  flight_no?: string;
+  version?: number;
+  decision?: string;
+  status?: string;
+  audit_hash?: string;
+  overall_verified?: boolean;
+  all_verified?: boolean;
+  pki_all_verified?: boolean | null;
+  ed25519_ok?: boolean | null;
+  x509_chain_ok?: boolean | null;
+  rfc3161_ok?: boolean | null;
+  sm2_valid?: boolean | null;
+  sm3_valid?: boolean | null;
+  sm3_digest?: string | null;
+  worm_verified?: boolean | null;
+  worm_chain_ok?: boolean | null;
+  worm?: { verified?: boolean; storage_mode?: string; length?: number; reason?: string };
+  verification?: Record<string, unknown>;
+  layers?: Record<string, unknown>;
+  signoffs?: Array<{
+    role: string;
+    signer_name: string;
+    license_no?: string;
+    signed_at_utc?: string;
+    cert_serial_hex?: string;
+    pki_verified?: boolean;
+    ed25519_ok?: boolean;
+    x509_chain_ok?: boolean;
+    ocsp_status?: string;
+    rfc3161_ok?: boolean;
+    tsa_mode?: string;
+    crypto_suite?: string;
+    sm2_valid?: boolean;
+    sm3_valid?: boolean;
+    sm3_digest?: string;
+    pki_verification?: SignoffRecord["pki_verification"];
+  }>;
+  inspection_id?: string;
+}
+

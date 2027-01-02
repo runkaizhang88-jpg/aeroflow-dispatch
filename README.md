@@ -1,47 +1,36 @@
 # AeroFlow Dispatch
 
-**Industrial Modular DAG Flight Dispatch & Operational Flight Planning Engine (`v9.0.0`)**
+**China National Unified Modular DAG Flight Dispatch & OCC Platform (`v10.0.0`)**
 
-AeroFlow Dispatch is an enterprise, node-based Directed Acyclic Graph (DAG) flight dispatch, Operational Flight Planning (OFP), and in-flight operational monitoring workstation engineered around **CCAR-121-R7 / CCAR-25**, **ICAO Annex 3 / 6 / 14 / 15**, **ICAO Doc 4444**, **ICAO GRF**, **AIXM 5.1**, **ARINC 424-20 / 633-3**, **IATA AHM 517/518/560/583**, **NOAA WMM-2025**, and **RTCA DO-200B** operational standards.
+AeroFlow Dispatch is a nationwide, multi-airline, air-gap-ready flight dispatch, Operational Flight Planning (OFP), and real-time Operations Control Center (OCC) platform engineered around **CCAR-121-R7 / CCAR-25**, **AC-121-FS-2015-21R1 (High-Plateau Ops)**, **GB/T 32905/32907/32918 (GM/T SM2/SM3/SM4)**, **GB/T 22239-2019 (MLPS 2.0 Level 3)**, **ICAO Annex 3 / 6 / 14 / 15**, **ICAO Doc 4444**, **AIXM 5.1**, **ARINC 424-20 / 633-3**, **IATA AHM 560**, **NOAA WMM-2025**, and **RTCA DO-200B** standards.
 
 ![AeroFlow Dispatch Studio Overview](docs/screenshots/studio_overview.png)
 
 ---
 
-## Core Architecture (`v9.0.0`)
+## Core Architecture (`v10.0.0` — China National Unified OCC)
 
-### 1. Zero-Defect Deployment, PostgreSQL 16 FORCE RLS & Migration 008
-- **PostgreSQL 16 Multi-Tenant Storage (`storage/backend.py`, `migrations.py`, `storage/db.py`, `docker/postgres/init-rls-role.sql`)**: Automated bootstrap of `NOSUPERUSER NOBYPASSRLS` application role (`aeroflow_app`) verified at startup; Migration `008` adding persistent `flight_legs` and `notam_state` tables plus indexed operational columns (`altn_icao`, `altn2_icao`, `takeoff_altn_icao`, `dest1_icao`, `dep_runway`, `dest_runway`, `std_utc`, `dof_utc`); PostgreSQL advisory lock serializing concurrent multi-replica migrations; real `SELECT 1` DB readiness probe; cumulative transactional DCS LMC tracking under lock (never mutating signed `ofp_json`); `wo_id`-indexed M&E work order close/reopen lifecycle; atomic dual-cycle AIRAC staging/cutover; zero-SQLite-lock `_NoOpLock` on PostgreSQL; verified end-to-end against live `postgres:16-alpine` in GitHub Actions CI.
-- **Zero-Gap Live Runtime Wiring**: Lazy ASGI factory (`aeroflow/api/app.py`), fixed `NOTAMFilterNode` external API contract (`raw_notams`), 256-bit full SHA-256 Merkle DAG audit digests (`runner.py`), expanded kernel SHA-256 coverage across all 8 core packages (`registry.py`), strict dangling-edge rejection, per-tenant cache/epoch isolation, per-OFP coupled solver attribution, and Redis-py TLS/ACL pooled coordination (`distributed_cache.py`).
+### 1. China National Airspace, 282 Airports, 10 CAAC FIRs & 10-Aircraft Fleet
+- **Full Domestic Coverage (`data/airports/airports.json`, `data/airspace/china_firs.json`, `data/navdata/airways.json`)**: **282 verified airports** (**257 Chinese civil & joint-use airports**, **19 high-plateau ≥2438 m**, **15 general-plateau 1500–2438 m** + 25 major international/HK/MO/TW hubs) across all **10 CAAC FIRs** (`ZBPE`, `ZSHA`, `ZGZU`, `ZHWH`, `ZJSA`, `ZPKM`, `ZUUU`, `ZLHW`, `ZWUQ`, `ZYSH`), 91 waypoints, and 103 trunk & high-plateau airway segments (`L888`, `B213`, `B215`, `W40`, `A461`, `B208`, `A593`, `G212`, `R343`).
+- **10 Mainstream & Domestic Chinese Airframes (`data/aircraft/*.json`, `performance_models.py`)**: `C909-700`, `C919-STD`, `B737-800`, `B737-8M`, `A320-214`, `A320-251N`, `A321-251NX`, `A330-343`, `A350-941`, and `B787-9` — each calibrated with aerodynamic drag polars, certified total RTO brake-stack `VMBE`, GRF `RWYCC 6→1` traction scaling, IATA AHM 560 RSS CG curtailment, and cabin oxygen endurance (`15–60 min`).
+- **Metric RVSM, High-Plateau Oxygen Escape & Bilingual NOTAM (`china_airspace.py`, `notam.py`, `release_gate.py`)**: Exact CAAC Metric RVSM (`S0890`–`S1250`, 300 m separation) with official international Metric↔Imperial border transfer points (`AGAVO`, `SADLI`, `TAMOT`, `BEKOL`, `SIKOU`, `IKUBA`, `BUMBO`, `NIXAL`, `SARIN`, `PURPA`, `SAGAG`, `BIPOP`), **CCAR-121.329 `OXY-ESC`** critical-point depressurization oxygen escape gate (verified on flagship Preset 05 `ZUUU→ZULS` A330-343), and bilingual Chinese/English CAAC NOTAM parsing (`跑道关闭`, `盲降不可用`, `临时限制区/军航活动`, `暂停接受备降`).
 
-### 2. High-Fidelity Aviation Physics, NOAA WMM-2025 & 4D Optimization
-- **CCAR-25.109/113 Unbalanced Field & Contaminant Physics (`performance_models.py`, `takeoff_landing.py`)**: Corrected total certified aircraft RTO brake-stack capacities (B737-800 220 MJ, A320-214 210 MJ, C919-STD 220 MJ, B787-9 660 MJ), authentic CCAR-25.109/113 35 ft AEO / 15 ft wet OEI screens, CS-25 AMC 25.1591 hydrodynamic displacement drag + icy-runway traction-scaled reverse thrust credit (strict monotonic RWYCC 6→1 degradation), gust/VRB-aware selected-runway wind components, binary-search Flex assumed-temperature solver, curved EOSID climb penalties, eTOD Net Flight Path, and DEP/DEST ACR/PCR gates.
-- **Exact ICAO Doc 7488 Atmosphere, Geodesy, WMM-2025 & 5-Track DEM (`atmosphere.py`, `geodesy.py`, `airspace.py`, `dem.py`, `navigation.py`)**: Exact nonlinear barometric pressure altitude, **NOAA WMM-2025** 12th-degree spherical harmonic magnetic declination (`< 0.5°` global accuracy), antimeridian-safe 5-track ±10 NM geodesic corridor DEM with monotonic depressurization oxygen escape, temperature-compensated cruise drag polar, real `BUFFET-13G` & `COUPLED-CONV` gates, and asymmetric swept-wing Fuel Hook + IATA AHM 560 RSS operational curtailment + MRW/tail-tipping/lateral CG envelopes (`weight_balance.py`).
+### 2. Native Chinese National Cryptography (GM/T SM2/SM3/SM4), Dual-Crypto PKI & MLPS 2.0 Level 3
+- **Verified GB/T National Cryptography (`security/gm_crypto.py`, `security/pki.py`)**: Pure-Python, zero-C-dependency portable **GB/T 32905-2016 SM3**, **GB/T 32907-2016 SM4-CTR-HMAC-SM3 AEAD**, and **GB/T 32918-2016 SM2 (`sm2p256v1`)** passing official national test vectors (~3–6 ms per sign/verify). Configurable `AEROFLOW_CRYPTO_SUITE=DUAL` signs and verifies **both** international `X.509 Ed25519 + CMS RFC 3161 TSA` **and** domestic `GM/T SM2 + SM3` on every dispatcher/captain dual sign-off.
+- **Automated MLPS 2.0 Level 3 & DO-200B Compliance (`security/mlps3.py`, `data_store.py`)**: Live 6-domain 等保 2.0 三级 / 密评 / AC-121-FS assessment (`/api/system/compliance/mlps3`) with honest production-gap reporting, plus fail-closed RTCA DO-200B CRC32/SHA-256 verification across all **14 committed aeronautical datasets**.
 
-### 3. Hardened METAR/TAF/NOTAM/AIXM/SNOWTAM, WAFS GRIB2 & CCAR-121-R7 Compliance
-- **Aviation Weather & AIS Parsers (`metar.py`, `taf.py`, `notam.py`, `aixm_notam.py`, `snowtam.py`, `wafs_grib2.py`)**: Fractional SM (`M1/4SM`, `1 1/2SM`), FT→m RVR & NOTAM TORA conversion, `TAF CNL`/`NIL` fail-closed handling, multi-runway closures (`18L/36R`, `18L/R`), Item C `EST` + Item D daily/month-wrap schedules, AIXM 5.1 `uom="FL"`/`"FT"`/`"M"` decoding, SNOWTAM 8-hour staleness expiry, GRIB2 S-to-N / N-to-S regional sub-grid support, and 520+ seeded fuzz test cases with zero crashes.
-- **CCAR-121-R7 Part P FDTL, Fail-Closed MEL & ICAO FPL (`part_p_fdtl.py`, `mel_engine.py`, `release_gate.py`, `icao_fpl.py`, `arinc633.py`)**: Authentic **CCAR-121-R7 Table P-1** (9 report-hour bands × 7 sectors, WOCL 9.0h / daytime 14.0h), strict Table P-3 rest-facility gating (zero extension when `rest_facility_class="NONE"`), CCAR-121.465 dispatcher duty (`≤ 10h`), fail-closed `unknown_mels` (`MEL-UNK`), CCAR-121 next-day 00:00Z calendar-day MEL deadlines, default `om_verified=False`, non-overridable `WX-DEST`, `RNP_AR -> T1` + `RIF/` + FIR boundary `EET/` in ICAO Doc 4444 FPL, and `AEROFLOW-633-3-SUBSET` XML with `<ETOPS>` & `<PerformanceSummary>`.
+### 3. National-Scale Distributed Compute, Xinchuang DBs, Migration 009 & Two-Tier Governance
+- **Control-Plane / Compute-Plane Decoupling (`engine/distributed_worker.py`, `aeroflow/worker.py`)**: Hybrid **Redis Streams (`XADD`/`XREADGROUP`/`XACK`)** + bounded priority concurrent worker pool (`EMERGENCY_DIVERT` > `BLAST_RADIUS_RECOMPUTE` > `RELEASE_COMPUTE` > `WHATIF_DIFF`) powering nationwide concurrent storm/closure fleet blast-radius recomputation (`POST /api/occ/blast-radius/recompute`).
+- **PostgreSQL 16 FORCE RLS + Xinchuang DB Compatibility (`storage/backend.py`, `migrations.py`, `storage/db.py`)**: Migration `009` adds `airline_tenants`, `dispatcher_seats` (`FORCE RLS`), `occ_protocol_events` (`FORCE RLS`), and `caac_regulatory_inspections`. Supports `postgresql://`, **`opengauss://`**, **`kingbase://`**, and **`dm8://` (Dameng DM8)** dialect translation, PgBouncer transaction pooling (`docker/pgbouncer/pgbouncer.ini`), monthly range partitioning DDL (`docker/postgres/init-partitioning-and-ha.sql`), and read-only **`CAAC_INSPECTOR` / `GROUP_AUDITOR`** regulatory oversight APIs.
 
-### 4. Cryptographic CMS RFC 3161 TSA, SSRF Defense, RBAC Isolation & Fail-Closed DO-200B
-- **Real ASN.1 DER CMS `SignedData` + `TSTInfo` Verifier (`security/pki.py`, `storage/worm.py`)**: Full cryptographic CMS `SignerInfo`, `messageImprint`, nonce, and X.509 trust-anchor verification (zero raw-substring shortcuts), fail-closed missing cert/TSA, persisted RFC 6960 OCSP LTV bundle verification, explicit production PKI passphrase enforcement, S3 Object Lock `ContentMD5` + `SHA256` checksums with live read-back verification, and CCAR-121.687 `JOINT_RELEASED` pre-departure release expiry.
-- **Enterprise API, OIDC, SSRF & DO-200B Hardening (`adapters/base.py`, `security/oidc.py`, `api/security.py`, `api/app.py`, `data_store.py`)**: Centralized SSRF URL/IP/redirect guard (`safe_urlopen`), constant-time PBKDF2 dummy hashing + dual IP/user login rate limiting, strict OIDC role allowlist & JWKS `use`/`alg`/`kid` validation, `PLATFORM_ADMIN`/`ADMIN` isolation on global navdata/AIRAC routes, strict production `CAPTAIN`-only EFB ACK, directed ancestor reachability check blocking disconnected statutory node bypasses on `POST /api/releases`, sanitized `X-Request-ID`, and fail-closed DO-200B verification when `data/do200b_reference_manifest.json` is missing.
+### 4. Domestic China OCC External Protocol Bus (`occ/china_bus.py`)
+- **TravelSky DCS Type-B**: `LDM` (Load Distribution), `CPM` (Container/Pallet ULD), and `LMC` telex codecs wired into transactional cumulative `apply_dcs_lmc` checks.
+- **CAAC ATMB NTFM / AFTN / AMHS**: `FPL`/`CHG`/`DLA`/`CNL`/`DEP`/`ARR` + `SAM`/`SRM`/`SLC` CTOT slot messages with automated CCAR-121.687 release-validity & Part P FDP breach evaluation.
+- **Real-Time Flight Following**: `ACARS OOOI`, `ACARS POS`, `ADS-B` JSON, and **BeiDou RDSS (`$BDTXR` / 北斗短报文)** plateau telemetry with live fuel-burn variance alerts.
 
-### 5. Air-Gapped OCC Studio Frontend
-- **Zero-CDN Strict TypeScript Workbench (`web/index.html`, `frontend/`)**: Zero external Google Fonts CDN calls for air-gapped OCC intranet operation, single-quote XSS escaping + CSS color injection sanitizer (`safeCssColor`), `AbortController` SSE cancellation, aligned CCAR-121 override allowlist, selected runway + STD display in the DB-backed 24H Fleet Gantt & Blast Radius Analyzer, and 17 automated frontend unit tests.
-
----
-
-## CCAR-121 / ICAO Annex Regulatory Traceability & Engineering Boundaries
-
-| Regulation / Standard | AeroFlow Module Implementation | Engineering Boundary / Assumptions |
-| :--- | :--- | :--- |
-| **CCAR-121.189 / 191 / 195** | Open TEM (`OpenTEMAdapter`) + live `SCAPSubprocessAdapter`, CCAR-25.109/113 3-curve FLL with $V_{MCG}(h,T)$/VMBE, CS-25 AMC 25.1591 contaminant drag & icy reverse-thrust taper, curved EOSID, eTOD NFP, DEP & DEST ACR/PCR | Certified dispatch requires operator IATA SCAP binary (`AEROFLOW_SCAP_BINARY`) and certified AIP eTOD |
-| **ICAO Annex 14 (GRF & ACR/PCR)** | SNOWTAM RCR decoder (8h validity) + RCAM downgrade, monotonic RWYCC 6→0 (`RWYCC 0` hard `NO-GO`), DEP & DEST ACR/PCR hard gate (`PCR-PAV`) | Reference airport PCR catalog; operator AIP PCR & live SNOWTAM feed required in production |
-| **CCAR-121.617 / 619 / 623 / 625** | `WX-DEP-LVTO`, takeoff alternate LDA, distinct-runway 1-2-3 rule, asymmetric `BECMG`/`TEMPO`/`CNL` TAF, fractional-SM & RVR FT→m METAR, single/dual destination alternate gates, non-overridable `WX-DEST` | Carrier OpsSpecs persisted in DB (`opsspecs_rules`) with statutory bounds |
-| **CCAR-121-R7 Part P & 121.465** | Authentic Table P-1 9×7 FDP matrix, Table P-2 unacclimatized caps, Table P-3 strict bunk-class gating, cumulative 7d/28d/365d flight & 7d/14d/28d duty caps, dispatcher 10h duty limit, persistent CMS roster (`cms_crew_rosters`) | Operator CMS feed required for live production roster synchronization |
-| **CCAR-121.631 / B044 / 121.657** | 4D RK2 leg-by-leg variable-mass trip fuel, live `BUFFET-13G` 1.3g ceiling, dynamic B044 Redispatch DP sweep with fail-closed `DEST1` weather, 3-scenario ETOPS CFS, swept-wing Fuel Hook + IATA AHM 560 RSS curtailment + MRW/tail-tipping/lateral CG | Reference 4-airframe profiles (`B737-800`, `A320-214`, `C919-STD`, `B787-9`); tail AFM tables recommended for fleet rollout |
-| **CCAR-121.663 / 121.687 / 121.695** | Server-authoritative releases with directed statutory reachability check, X.509 v3 CA + LTV bundles + full ASN.1 DER CMS RFC 3161 TSA verification, pre-departure `JOINT_RELEASED` expiry, immutable signed OFP + cumulative `lmc_amendments`, DB/S3 WORM chain | Local software CA/TSA out of the box; production legal non-repudiation requires FIPS 140-3 HSM/KMS and accredited external RFC 3161 TSA |
-| **ICAO Annex 3 / Annex 15 / DO-200B** | Pure-Python WMO GRIB2 + optional `eccodes` + PCHIP; XXE-safe AIXM 5.1 (`FL`/`FT`/`M`), Item D + NOAA solar `SR-SS` NOTAMs; fail-closed external DO-200B CRC32/SHA-256 reference manifest | Statutory WAFS requires operator SADIS/WIFS GRIB2 stream (`AEROFLOW_WAFS_GRIB2_PATH`); Open-Meteo fallback is explicitly flagged `ADVISORY` |
+### 5. Air-Gapped 3-Mode National OCC Workstation & Multi-Arch Xinchuang Delivery
+- **Unified 3-Mode Frontend (`web/index.html`, `frontend/src/national_occ.ts`)**: Instant switching between **`DAG 编排`** (17-module visual DAG studio + 2D chart + vertical profile), **`OCC 统一席位`** (national 10-FIR KPI bar, high-plateau & CTOT risk queue, 24H fleet Gantt, concurrent blast-radius recompute, live DCS/ATMB/BeiDou protocol bus injector), and **`局方监管`** (multi-airline compliance matrix, MLPS3 + GM/T self-test dashboard, 5-layer cross-algorithm release audit verifier). Zero external CDN/Google Fonts links; 21 automated frontend unit tests.
+- **Multi-Arch & K8s Delivery (`Dockerfile`, `docker-compose.national.yml`, `deploy/k8s/national-occ-deployment.yaml`)**: `linux/amd64` + `linux/arm64` (Kunpeng/Phytium/Kylin/UOS ready), non-root read-only rootfs, API + Worker HPA manifests, PgBouncer, Redis Streams, and MinIO S3 Object Lock WORM.
 
 ---
 
@@ -53,26 +42,27 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-# Build & verify TypeScript frontend (typecheck + 17 unit tests + bundle)
+# Build & verify TypeScript frontend (strict tsc + 21 unit tests + esbuild bundle)
 cd frontend && npm ci && npm run check && cd ..
 
-# Run all backend, security, fuzzing & V&V benchmark tests (offline deterministic mode)
+# Run all backend, GM/T crypto, national OCC, fuzzing & V&V benchmark tests
 AEROFLOW_ALLOW_LIVE_FETCH=false python3 -m unittest discover -s tests -v
 
 # Start workstation server (http://127.0.0.1:8765)
 python3 run.py
 ```
 
-### Production Container Deployment (Non-Root, Read-Only Rootfs, NOBYPASSRLS PG 16)
+### National-Scale Distributed Deployment (Multi-Arch Docker / K8s)
 ```bash
 cp .env.example .env
-# Configure OIDC JWKS or AEROFLOW_USERS_FILE, AEROFLOW_SESSION_SECRET, and AEROFLOW_PKI_KEY_PASSPHRASE in .env
-
-# Single-node SQLite WAL deployment:
+# Single-node SQLite WAL:
 docker compose up --build -d
 
-# Multi-replica enterprise stack (aeroflow-enterprise + PostgreSQL 16 NOBYPASSRLS + Redis 7):
-docker compose --profile enterprise up --build -d
+# Full China National OCC cluster (2x API + Stateless Worker Pool + PG 16 + PgBouncer + Redis Streams + MinIO WORM):
+docker compose -f docker-compose.national.yml up --build -d
+
+# Kubernetes production manifests (API HPA 2->20, Worker HPA 4->50, NetworkPolicy, PDB):
+kubectl apply -f deploy/k8s/national-occ-deployment.yaml
 ```
 
 ---

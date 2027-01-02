@@ -620,7 +620,7 @@ class TestV9AuditRemediation(unittest.TestCase):
                 res = parse_snowtam_rcr(sample, reference_utc=ref)
                 self.assertTrue(res is None or isinstance(res, dict))
 
-        self.assertEqual(__version__, "9.0.0")
+        self.assertGreaterEqual(tuple(int(x) for x in __version__.split(".")[:2]), (9, 0))
 
 
 if __name__ == "__main__":

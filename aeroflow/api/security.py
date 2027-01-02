@@ -14,7 +14,7 @@ from typing import Callable, Optional, Tuple
 from fastapi import Depends, Header, HTTPException, Request, status
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from aeroflow.config import AppSettings, RBACUser
+from aeroflow.config import VALID_ROLES, AppSettings, RBACUser
 from aeroflow.observability import METRICS
 from aeroflow.security.oidc import ALLOWED_OIDC_ROLES, OIDCVerifier
 from aeroflow.security.pki import verify_session_token
@@ -22,12 +22,26 @@ from aeroflow.storage.db import DispatchStore
 
 _VALID_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._\-]{1,64}$")
 
+REGULATOR_ROLES = frozenset({"CAAC_INSPECTOR", "GROUP_AUDITOR"})
+READ_ONLY_ROLES = frozenset({"VIEWER", "CAAC_INSPECTOR", "GROUP_AUDITOR"})
+ALL_VALID_ROLES = frozenset(VALID_ROLES)
+
+
+def is_regulator_role(role: Optional[str]) -> bool:
+    """Return True for strictly read-only national/group regulatory oversight roles."""
+    return str(role or "").strip().upper() in REGULATOR_ROLES
+
+
+def is_read_only_role(role: Optional[str]) -> bool:
+    """Return True for strictly read-only roles that must never mutate operational state."""
+    return str(role or "").strip().upper() in READ_ONLY_ROLES
+
 
 @dataclass(frozen=True)
 class Principal:
     user_id: str
     name: str
-    role: str  # PLATFORM_ADMIN | ADMIN | CHIEF_DISPATCHER | DISPATCHER | CAPTAIN | VIEWER
+    role: str  # PLATFORM_ADMIN | ADMIN | CHIEF_DISPATCHER | DISPATCHER | CAPTAIN | VIEWER | CAAC_INSPECTOR | GROUP_AUDITOR
     license_no: str
     airline_id: str = "DEFAULT"
     jti: Optional[str] = None
@@ -96,7 +110,7 @@ def build_principal_resolver(
                         headers={"WWW-Authenticate": "Bearer"},
                     )
                 raw_role = str(oidc_claims.get("role") or oidc_claims.get("aeroflow_role") or "VIEWER").strip().upper()
-                role = raw_role if raw_role in ALLOWED_OIDC_ROLES else "VIEWER"
+                role = raw_role if raw_role in (ALLOWED_OIDC_ROLES | REGULATOR_ROLES) else "VIEWER"
                 return Principal(
                     user_id=str(oidc_claims.get("sub", "oidc_user")),
                     name=str(oidc_claims.get("name") or oidc_claims.get("preferred_username") or "OIDC Principal"),
@@ -119,7 +133,7 @@ def build_principal_resolver(
                         headers={"WWW-Authenticate": "Bearer"},
                     )
                 raw_role = str(claims.get("role", "VIEWER")).strip().upper()
-                role = raw_role if raw_role in (ALLOWED_OIDC_ROLES | {"ADMIN", "PLATFORM_ADMIN"}) else "VIEWER"
+                role = raw_role if raw_role in (ALLOWED_OIDC_ROLES | ALL_VALID_ROLES) else "VIEWER"
                 return Principal(
                     user_id=str(claims.get("sub", "usr")),
                     name=str(claims.get("name", "User")),
@@ -141,7 +155,7 @@ def build_principal_resolver(
         return Principal(
             user_id=user.user_id,
             name=user.name,
-            role=user.role,
+            role=user.role.strip().upper(),
             license_no=user.license_no,
             airline_id=user.airline_id,
         )
@@ -158,11 +172,18 @@ def build_role_dependency(
     allowed_roles: Tuple[str, ...],
     store: Optional[DispatchStore] = None,
     resolver: Optional[Callable[..., Principal]] = None,
+    *,
+    reject_read_only: bool = False,
 ):
     eff_resolver = resolver or build_principal_resolver(settings, store)
     allowed = {r.upper() for r in allowed_roles}
 
     def check_role(principal: Principal = Depends(eff_resolver)) -> Principal:
+        if reject_read_only and is_read_only_role(principal.role):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"RBAC Forbidden: read-only role '{principal.role}' is not permitted on write/mutation endpoints.",
+            )
         if principal.role not in allowed:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,

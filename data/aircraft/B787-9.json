@@ -21,7 +21,9 @@
     "rvsm_certified": true,
     "pbn_specs": ["RNAV5", "RNAV1", "RNP4", "RNP1", "RNP_APCH"],
     "etops_certified_min": 180,
-    "cargo_fire_suppression_min": 205
+    "cargo_fire_suppression_min": 205,
+    "high_plateau_certified": true,
+    "cabin_oxygen_supply_min": 45
   },
   "performance": {
     "mach_lrc": 0.84,

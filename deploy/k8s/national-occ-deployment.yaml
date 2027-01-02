@@ -1,0 +1,461 @@
+# ==========================================================================
+# AeroFlow Dispatch v10.0 — China National Unified OCC Kubernetes Manifests
+#
+# Includes:
+#   * Restricted PodSecurity Namespace (`aeroflow-national-occ`)
+#   * Least-privilege ServiceAccount, ConfigMap & Secret template
+#   * API Gateway Deployment + Service + HPA (2 -> 20 pods) + PDB
+#   * Compute Worker Deployment (`python3 -m aeroflow.worker`) + HPA (4 -> 50 pods) + PDB
+#   * Zero-trust air-gap NetworkPolicy (restricted ingress + whitelisted DB/Redis/WORM egress)
+#   * Multi-arch (linux/amd64 + linux/arm64) & non-root read-only rootfs securityContext
+# ==========================================================================
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aeroflow-national-occ
+  labels:
+    app.kubernetes.io/part-of: aeroflow-national-occ
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: aeroflow-occ-sa
+  namespace: aeroflow-national-occ
+  labels:
+    app.kubernetes.io/part-of: aeroflow-national-occ
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aeroflow-occ-config
+  namespace: aeroflow-national-occ
+  labels:
+    app.kubernetes.io/part-of: aeroflow-national-occ
+data:
+  AEROFLOW_ENV: "production"
+  AEROFLOW_HOST: "0.0.0.0"
+  AEROFLOW_PORT: "8765"
+  AEROFLOW_DATA_DIR: "/var/lib/aeroflow"
+  AEROFLOW_AIRGAP_MODE: "true"
+  AEROFLOW_ALLOW_LIVE_FETCH: "false"
+  AEROFLOW_ALLOW_HOT_RELOAD: "false"
+  AEROFLOW_STREAM_TIMEOUT_SEC: "90"
+  AEROFLOW_SESSION_TTL_SEC: "3600"
+  AEROFLOW_CRYPTO_SUITE: "DUAL"
+  AEROFLOW_HSM_PROVIDER: "PKCS11_HSM"
+  AEROFLOW_WORM_S3_BUCKET: "aeroflow-worm-compliance"
+  AEROFLOW_WORM_S3_PREFIX: "aeroflow-worm/"
+  AEROFLOW_WORM_S3_ENDPOINT_URL: "https://minio-worm.aeroflow-data.svc.cluster.local:9000"
+  AEROFLOW_CORS_ORIGINS: "https://occ.caac.internal"
+  AEROFLOW_WORKER_CONCURRENCY: "4"
+  AEROFLOW_WORKER_STREAM_GROUP: "occ-dispatch-workers"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: aeroflow-occ-secrets
+  namespace: aeroflow-national-occ
+  labels:
+    app.kubernetes.io/part-of: aeroflow-national-occ
+type: Opaque
+stringData:
+  # Replace via ExternalSecrets Operator / Vault / SealedSecrets before cluster apply
+  AEROFLOW_DATABASE_URL: "postgresql://aeroflow_app:REPLACE_ME@pgbouncer.aeroflow-data.svc.cluster.local:6432/aeroflow"
+  AEROFLOW_REDIS_URL: "redis://:REPLACE_ME@redis-master.aeroflow-data.svc.cluster.local:6379/0"
+  AEROFLOW_SESSION_SECRET: "REPLACE_WITH_64_CHAR_CRYPTOGRAPHICALLY_RANDOM_SESSION_SECRET_VALUE"
+  AEROFLOW_PKI_KEK_PASSPHRASE: "REPLACE_WITH_HSM_OR_KMS_WRAPPED_KEK_PASSPHRASE"
+  AWS_ACCESS_KEY_ID: "REPLACE_WITH_WORM_ACCESS_KEY"
+  AWS_SECRET_ACCESS_KEY: "REPLACE_WITH_WORM_SECRET_KEY"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aeroflow-api-gateway
+  namespace: aeroflow-national-occ
+  labels:
+    app.kubernetes.io/name: aeroflow-api-gateway
+    app.kubernetes.io/component: api
+    app.kubernetes.io/part-of: aeroflow-national-occ
+    app.kubernetes.io/version: "10.0.0"
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aeroflow-api-gateway
+      app.kubernetes.io/component: api
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: aeroflow-api-gateway
+        app.kubernetes.io/component: api
+        app.kubernetes.io/part-of: aeroflow-national-occ
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8765"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: aeroflow-occ-sa
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: aeroflow-api-gateway
+      containers:
+        - name: api-gateway
+          image: registry.internal/aeroflow/aeroflow-dispatch:10.0.0
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "run.py"]
+          ports:
+            - name: http
+              containerPort: 8765
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: aeroflow-occ-config
+            - secretRef:
+                name: aeroflow-occ-secrets
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "2000m"
+              memory: "2Gi"
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 12
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          volumeMounts:
+            - name: tmp-dir
+              mountPath: /tmp
+            - name: runtime-state
+              mountPath: /var/lib/aeroflow
+      volumes:
+        - name: tmp-dir
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: runtime-state
+          emptyDir:
+            sizeLimit: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: aeroflow-api-gateway
+  namespace: aeroflow-national-occ
+  labels:
+    app.kubernetes.io/name: aeroflow-api-gateway
+    app.kubernetes.io/part-of: aeroflow-national-occ
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: aeroflow-api-gateway
+    app.kubernetes.io/component: api
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: aeroflow-api-gateway-hpa
+  namespace: aeroflow-national-occ
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: aeroflow-api-gateway
+  minReplicas: 2
+  maxReplicas: 20
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 65
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 75
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 30
+      policies:
+        - type: Pods
+          value: 4
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Percent
+          value: 20
+          periodSeconds: 60
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: aeroflow-api-gateway-pdb
+  namespace: aeroflow-national-occ
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aeroflow-api-gateway
+      app.kubernetes.io/component: api
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aeroflow-compute-worker
+  namespace: aeroflow-national-occ
+  labels:
+    app.kubernetes.io/name: aeroflow-compute-worker
+    app.kubernetes.io/component: worker
+    app.kubernetes.io/part-of: aeroflow-national-occ
+    app.kubernetes.io/version: "10.0.0"
+spec:
+  replicas: 4
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aeroflow-compute-worker
+      app.kubernetes.io/component: worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: aeroflow-compute-worker
+        app.kubernetes.io/component: worker
+        app.kubernetes.io/part-of: aeroflow-national-occ
+    spec:
+      serviceAccountName: aeroflow-occ-sa
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: aeroflow-compute-worker
+      containers:
+        - name: compute-worker
+          image: registry.internal/aeroflow/aeroflow-dispatch:10.0.0
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "-m", "aeroflow.worker"]
+          envFrom:
+            - configMapRef:
+                name: aeroflow-occ-config
+            - secretRef:
+                name: aeroflow-occ-secrets
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "1000m"
+              memory: "1Gi"
+            limits:
+              cpu: "4000m"
+              memory: "4Gi"
+          livenessProbe:
+            exec:
+              command:
+                - python3
+                - -m
+                - aeroflow.worker
+                - --healthcheck
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command:
+                - python3
+                - -m
+                - aeroflow.worker
+                - --healthcheck
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+          volumeMounts:
+            - name: tmp-dir
+              mountPath: /tmp
+            - name: runtime-state
+              mountPath: /var/lib/aeroflow
+      volumes:
+        - name: tmp-dir
+          emptyDir:
+            sizeLimit: 512Mi
+        - name: runtime-state
+          emptyDir:
+            sizeLimit: 1Gi
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: aeroflow-compute-worker-hpa
+  namespace: aeroflow-national-occ
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: aeroflow-compute-worker
+  minReplicas: 4
+  maxReplicas: 50
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 60
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 15
+      policies:
+        - type: Pods
+          value: 8
+          periodSeconds: 30
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Percent
+          value: 15
+          periodSeconds: 60
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: aeroflow-compute-worker-pdb
+  namespace: aeroflow-national-occ
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aeroflow-compute-worker
+      app.kubernetes.io/component: worker
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aeroflow-national-occ-netpol
+  namespace: aeroflow-national-occ
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/part-of: aeroflow-national-occ
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Allow API Gateway HTTP traffic strictly from ingress-controller & Prometheus monitoring namespaces
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 8765
+  egress:
+    # DNS resolution inside cluster
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Internal data-plane only (PgBouncer 6432, PG/openGauss/Kingbase 5432, Dameng DM8 5236, Redis 6379, MinIO WORM 9000/443)
+    # Zero arbitrary public internet egress (air-gap enforcement)
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: aeroflow-data
+      ports:
+        - protocol: TCP
+          port: 6432
+        - protocol: TCP
+          port: 5432
+        - protocol: TCP
+          port: 5236
+        - protocol: TCP
+          port: 6379
+        - protocol: TCP
+          port: 9000
+        - protocol: TCP
+          port: 443

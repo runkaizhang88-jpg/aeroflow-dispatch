@@ -142,7 +142,7 @@ class OFPBuilderNode(DispatchNode):
         )
         ofp_lines = [
             "==================================================================================================",
-            f"  AEROFLOW OPERATIONAL FLIGHT PLAN & DISPATCH RELEASE v9.0   [{comp['decision']}]",
+            f"  AEROFLOW OPERATIONAL FLIGHT PLAN & DISPATCH RELEASE v10.0  [{comp['decision']}]",
             "==================================================================================================",
             f"  FLT: {task['flight_no']:<10}  DOF: {dof_utc}  STD: {std_utc}  ACFT: {ac['code']} ({ac['registration']})  CI: {task['cost_index']:<3}  PF: {ac['effective'].get('performance_factor_pct', 0.0):+.1f}%",
             f"  DEP: {task['dep']['icao']}/{dep_rwy_disp:<4}  DEST: {task['dest']['icao']}/{dest_rwy_disp:<4}  ALTN1: {task['altn']['icao']}  ALTN2: {altn2_icao}  TO-ALTN: {to_altn_icao}  REF: {utc_now}",
@@ -192,6 +192,10 @@ class OFPBuilderNode(DispatchNode):
             "verdict": comp["verdict"],
             "dep_icao": task["dep"]["icao"],
             "dest_icao": task["dest"]["icao"],
+            "dep_fir": task["dep"].get("fir", ""),
+            "dest_fir": task["dest"].get("fir", ""),
+            "dep_plateau_class": task["dep"].get("plateau_class", "STANDARD"),
+            "dest_plateau_class": task["dest"].get("plateau_class", "STANDARD"),
             "dep_runway": dep_rwy_disp,
             "dest_runway": dest_rwy_disp,
             "altn_icao": task["altn"]["icao"],
@@ -223,6 +227,8 @@ class OFPBuilderNode(DispatchNode):
             "assigned_meters": route.get("assigned_meters"),
             "flight_level_label": route.get("flight_level_label"),
             "metric_to_imperial_transition": route.get("metric_to_imperial_transition", False),
+            "china_airspace": route.get("china_airspace"),
+            "high_plateau_oxygen_escape": route.get("high_plateau_oxygen_escape"),
             "overflight_fee_usd": route.get("overflight_fee_usd", 0.0),
             "firs_crossed": route.get("firs_crossed", []),
             "atfm_delay_min": route.get("atfm_delay_min", 0),

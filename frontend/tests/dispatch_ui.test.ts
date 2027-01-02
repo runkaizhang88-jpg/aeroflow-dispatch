@@ -406,4 +406,77 @@ test("v9.0 web/index.html is air-gap safe with zero external Google Fonts CDN re
   assert.ok(!html.includes("fonts.gstatic.com"), "External Google Fonts preconnect breaks air-gapped OCC");
 });
 
+import {
+  buildCryptoSuiteBadge,
+  buildMlps3BadgeClass,
+  buildNationalAirspaceSummary,
+  formatProtocolEventRow,
+} from "../src/national_occ";
+
+test("v10.0 buildNationalAirspaceSummary computes 10 FIRs, high-plateau count, and compute pool stats", () => {
+  const summary = buildNationalAirspaceSummary({
+    firsPayload: {
+      fir_count: 10,
+      airport_count: 282,
+      high_plateau_airport_count: 19,
+      aircraft_type_count: 10,
+      firs: { ZBPE: { fir: "ZBPE", name: "Beijing", name_zh: "北京", caac_bureau: "NORTH", metric_rvsm: true, transition_alt_m: 3000, transition_lvl_m: 3600 } },
+    },
+    timelineFlights: [
+      { release_id: "R1", flight_no: "CCA4401", dep_icao: "ZUUU", dest_icao: "ZULS", decision: "GO", status: "JOINT_RELEASED", ctot_utc: "2026-12-24T19:00:00Z" },
+      { release_id: "R2", flight_no: "CCA101", dep_icao: "ZBAA", dest_icao: "ZSSS", decision: "CAUTION", status: "DISPATCHER_SIGNED", ctot_utc: null },
+      { release_id: "R3", flight_no: "CES512", dep_icao: "ZSPD", dest_icao: "ZGGG", decision: "NO-GO", status: "DRAFT", ctot_utc: null },
+    ],
+    poolStatus: { backend: "LOCAL_CONCURRENT_POOL", max_workers: 8, submitted_total: 12, completed_total: 12, failed_total: 0, in_flight: 0, avg_latency_ms: 42.5 },
+  });
+  assert.equal(summary.firCount, 10);
+  assert.equal(summary.airportCount, 282);
+  assert.equal(summary.highPlateauAirportCount, 19);
+  assert.equal(summary.aircraftTypeCount, 10);
+  assert.equal(summary.highPlateauFlightCount, 1);
+  assert.equal(summary.goCount, 1);
+  assert.equal(summary.cautionCount, 1);
+  assert.equal(summary.nogoCount, 1);
+  assert.equal(summary.jointReleasedCount, 1);
+});
+
+test("v10.0 buildCryptoSuiteBadge and buildMlps3BadgeClass map GM/T SM2 and MLPS3 statuses accurately", () => {
+  const dual = buildCryptoSuiteBadge("DUAL");
+  assert.ok(dual.includes("SM2"));
+  assert.ok(dual.includes("Ed25519"));
+  assert.equal(buildMlps3BadgeClass("COMPLIANT_READY"), "mlps-badge is-pass");
+  assert.equal(buildMlps3BadgeClass("DEV_BASELINE"), "mlps-badge is-baseline");
+  assert.equal(buildMlps3BadgeClass("ACTION_REQUIRED"), "mlps-badge is-fail");
+});
+
+test("v10.0 formatProtocolEventRow renders BeiDou/ATMB/DCS events with strict XSS escaping", () => {
+  const row = formatProtocolEventRow({
+    event_id: "PEVT-1",
+    airline_id: "CCA",
+    protocol: "BEIDOU_RDSS",
+    direction: "INBOUND",
+    flight_no: "CCA4401",
+    severity: "WARN",
+    raw_message: "$BDTXR,<script>alert(1)</script>,FOB6800",
+    parsed: { fuel_alert: "OVERBURN_WARNING", fob_kg: 6800 },
+    received_at_utc: "2027-01-01T12:00:00Z",
+  });
+  assert.ok(row.includes("BEIDOU_RDSS"));
+  assert.ok(row.includes("CCA4401"));
+  assert.ok(!row.includes("<script>"), "Protocol raw message must be HTML-escaped");
+  assert.ok(row.includes("&lt;script&gt;"));
+});
+
+test("v10.0 web/index.html ships v10.0 badge, 3-mode OCC switcher, and remains 100% air-gap safe", () => {
+  const html = fs.readFileSync(path.resolve(process.cwd(), "..", "web", "index.html"), "utf-8");
+  assert.ok(html.includes("v10.0"), "Header must display v10.0 badge");
+  assert.ok(html.includes('id="mode-btn-studio"'));
+  assert.ok(html.includes('id="mode-btn-occ"'));
+  assert.ok(html.includes('id="mode-btn-regulator"'));
+  assert.ok(html.includes('id="national-occ-view"'));
+  assert.ok(html.includes('id="regulator-view"'));
+  assert.ok(!html.includes("unpkg.com") && !html.includes("cdn.jsdelivr.net") && !html.includes("fonts.googleapis.com"));
+});
+
+
 

@@ -137,19 +137,28 @@ function renderReleasesSplitView(
   const renderSignedCard = (title: string, rec: SignoffRecord) => {
     const pkiOk = rec.pki_verified === true;
     const ocsp = rec.pki_verification?.ocsp_status || "GOOD";
+    const sm2Valid = rec.pki_verification?.sm2_valid ?? (Boolean(rec.sm2_signature_hex) ? true : undefined);
+    const sm3Digest = rec.sm3_digest || rec.pki_verification?.sm3_digest || "";
     const pkiBadge = pkiOk
       ? `<span class="tag-chip ok pki-badge">X.509 + RFC 3161 VERIFIED</span>`
       : `<span class="tag-chip danger pki-badge">${ocsp === "REVOKED" ? "CERT REVOKED (CRL/OCSP)" : "PKI UNVERIFIED"}</span>`;
+    const gmBadge =
+      sm2Valid === true
+        ? `<span class="tag-chip ok gm-dual" style="margin-left:4px">GM/T SM2+SM3</span>`
+        : sm2Valid === false
+        ? `<span class="tag-chip danger" style="margin-left:4px">SM2 FAILED</span>`
+        : "";
     return `
       <div class="signoff-card is-signed">
         <div class="signoff-card-head">
           <strong>${esc(title)}</strong>
-          ${pkiBadge}
+          <span>${pkiBadge}${gmBadge}</span>
         </div>
         <div class="strip-row"><span>SIGNER</span><span>${esc(rec.signer_name)} (${esc(rec.license_no)})</span></div>
         <div class="strip-row"><span>SIGNED UTC</span><span>${esc(rec.signed_at_utc)}</span></div>
         <div class="strip-row"><span>X.509 SERIAL / OCSP</span><span class="mono-chip">${esc((rec.cert_serial_hex || rec.key_fingerprint || "-").slice(0, 12))} · ${esc(ocsp)}</span></div>
         <div class="strip-row"><span>RFC 3161 TSA</span><span title="${esc(rec.tsa_token_sha256 || "")}">${esc(rec.tsa_mode || "TSA")}:${esc((rec.tsa_token_sha256 || rec.signature_sha256).slice(0, 12))}…</span></div>
+        ${sm3Digest ? `<div class="strip-row"><span>GM/T SM3 DIGEST</span><span class="mono-chip" title="${esc(sm3Digest)}">${esc(sm3Digest.slice(0, 16))}…</span></div>` : ""}
         ${rec.remarks ? `<div class="strip-row"><span>REMARKS</span><span>${esc(rec.remarks)}</span></div>` : ""}
       </div>
     `;

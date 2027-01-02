@@ -25,7 +25,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from aeroflow.observability import METRICS
 from aeroflow.physics.geodesy import haversine_nm
 from aeroflow.security.pki import PKIManager, get_hsm_provider_status
-from aeroflow.storage.backend import DBConnectionWrapper, StorageBackend
+from aeroflow.storage.backend import DBConnectionWrapper, StorageBackend, is_pg_wire_compatible
 from aeroflow.storage.migrations import run_migrations
 
 # Checks eligible for Chief Dispatcher audited manual override (ambiguous NOTAM / ILS procedure / MEL advisory only).
@@ -39,6 +39,107 @@ HARD_SAFETY_CHECKS = {
     "FUEL-CAP", "ETP-DRFT", "ETOPS-CARGO-FIRE", "WB-WT", "WB-MASS", "WB-CG", "WB-CURT", "RWY-PERF", "PCR-PAV",
     "OPSSPECS", "COUPLED-CONV", "BUFFET-13G",
 }
+
+# China high-plateau aerodromes (>= 2,438 m / 8,000 ft MSL, CCAR-121 Special High-Plateau Operations)
+CHINA_HIGH_PLATEAU_ICAOS = frozenset({
+    "ZULS", "ZUBD", "ZUNZ", "ZUAL", "ZUDC", "ZUKD", "ZUGZ", "ZUKJ", "ZUJZ",
+    "ZLYS", "ZLGL", "ZLQY", "ZLHX", "ZPDQ", "ZPLJ", "ZPNL", "ZWSH",
+})
+
+# Representative Chinese national trunk & plateau AOC carriers seeded idempotently into `airline_tenants`
+DEFAULT_CHINA_AIRLINE_TENANTS: Tuple[Dict[str, Any], ...] = (
+    {
+        "airline_id": "CCA",
+        "icao_code": "CCA",
+        "name": "Air China",
+        "name_zh": "中国国际航空",
+        "aoc_cert_no": "CAAC-121-001",
+        "caac_bureau": "NORTH",
+        "high_plateau_approved": 1,
+        "etops_max_min": 180,
+        "crypto_suite": "DUAL",
+        "worm_retention_years": 5,
+        "active": 1,
+    },
+    {
+        "airline_id": "CES",
+        "icao_code": "CES",
+        "name": "China Eastern Airlines",
+        "name_zh": "中国东方航空",
+        "aoc_cert_no": "CAAC-121-002",
+        "caac_bureau": "EAST",
+        "high_plateau_approved": 1,
+        "etops_max_min": 180,
+        "crypto_suite": "DUAL",
+        "worm_retention_years": 5,
+        "active": 1,
+    },
+    {
+        "airline_id": "CSN",
+        "icao_code": "CSN",
+        "name": "China Southern Airlines",
+        "name_zh": "中国南方航空",
+        "aoc_cert_no": "CAAC-121-003",
+        "caac_bureau": "CENTRAL_SOUTH",
+        "high_plateau_approved": 1,
+        "etops_max_min": 180,
+        "crypto_suite": "DUAL",
+        "worm_retention_years": 5,
+        "active": 1,
+    },
+    {
+        "airline_id": "CSC",
+        "icao_code": "CSC",
+        "name": "Sichuan Airlines",
+        "name_zh": "四川航空",
+        "aoc_cert_no": "CAAC-121-019",
+        "caac_bureau": "SOUTHWEST",
+        "high_plateau_approved": 1,
+        "etops_max_min": 120,
+        "crypto_suite": "DUAL",
+        "worm_retention_years": 5,
+        "active": 1,
+    },
+    {
+        "airline_id": "CXA",
+        "icao_code": "CXA",
+        "name": "XiamenAir",
+        "name_zh": "厦门航空",
+        "aoc_cert_no": "CAAC-121-006",
+        "caac_bureau": "EAST",
+        "high_plateau_approved": 0,
+        "etops_max_min": 180,
+        "crypto_suite": "DUAL",
+        "worm_retention_years": 5,
+        "active": 1,
+    },
+    {
+        "airline_id": "CHH",
+        "icao_code": "CHH",
+        "name": "Hainan Airlines",
+        "name_zh": "海南航空",
+        "aoc_cert_no": "CAAC-121-008",
+        "caac_bureau": "CENTRAL_SOUTH",
+        "high_plateau_approved": 1,
+        "etops_max_min": 180,
+        "crypto_suite": "DUAL",
+        "worm_retention_years": 5,
+        "active": 1,
+    },
+    {
+        "airline_id": "DEFAULT",
+        "icao_code": "AFL",
+        "name": "AeroFlow Default Carrier",
+        "name_zh": "默认航空公司",
+        "aoc_cert_no": "CAAC-121-000",
+        "caac_bureau": "NORTH",
+        "high_plateau_approved": 1,
+        "etops_max_min": 180,
+        "crypto_suite": "DUAL",
+        "worm_retention_years": 5,
+        "active": 1,
+    },
+)
 
 
 class _NoOpLock:
@@ -95,12 +196,32 @@ class DispatchStore:
     def _connect_tenant(self, airline_id: Optional[str] = "DEFAULT") -> DBConnectionWrapper:
         return self.backend.connect_tenant((airline_id or "DEFAULT").strip().upper())
 
+    def _seed_default_china_tenants_conn(self, conn: DBConnectionWrapper) -> None:
+        now = _utc_iso()
+        for t in DEFAULT_CHINA_AIRLINE_TENANTS:
+            conn.execute(
+                """
+                INSERT INTO airline_tenants (
+                    airline_id, icao_code, name, name_zh, aoc_cert_no, caac_bureau,
+                    high_plateau_approved, etops_max_min, crypto_suite, worm_retention_years,
+                    active, created_at_utc, updated_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(airline_id) DO NOTHING
+                """,
+                (
+                    t["airline_id"], t["icao_code"], t["name"], t["name_zh"], t["aoc_cert_no"],
+                    t["caac_bureau"], int(t["high_plateau_approved"]), int(t["etops_max_min"]),
+                    t["crypto_suite"], int(t["worm_retention_years"]), int(t["active"]), now, now,
+                ),
+            )
+
     def _init_schema(self) -> None:
         with self._lock:
             conn = self._connect()
             try:
                 with conn:
                     self.applied_migrations = run_migrations(conn)
+                    self._seed_default_china_tenants_conn(conn)
             finally:
                 conn.close()
 
@@ -114,9 +235,9 @@ class DispatchStore:
                 conn.close()
 
     def is_ready(self) -> bool:
-        """Real DB connectivity readiness probe executing SELECT 1 on PostgreSQL and SQLite."""
+        """Real DB connectivity readiness probe executing SELECT 1 on PG-wire/Xinchuang and SQLite."""
         try:
-            if self.backend.dialect != "postgresql" and not self.db_path.exists():
+            if self.backend.dialect == "sqlite" and not self.db_path.exists():
                 return False
             conn = self._connect()
             try:
@@ -129,9 +250,10 @@ class DispatchStore:
             return False
 
     def verify_pg_rls_role(self) -> Dict[str, Any]:
-        """Verify PostgreSQL runtime DB role is non-superuser and NOBYPASSRLS so tenant RLS cannot be silently bypassed."""
-        if self.backend.dialect != "postgresql":
-            return {"dialect": self.backend.dialect, "enforced": True, "role_name": "sqlite_local"}
+        """Verify PG-wire runtime DB role is non-superuser and NOBYPASSRLS so tenant RLS cannot be silently bypassed."""
+        if not is_pg_wire_compatible(self.backend.dialect):
+            role_lbl = "sqlite_local" if self.backend.dialect == "sqlite" else f"{self.backend.dialect}_local"
+            return {"dialect": self.backend.dialect, "enforced": True, "role_name": role_lbl}
         res = self.backend.verify_pg_rls_role()
         if not res.get("enforced"):
             raise RuntimeError(
@@ -2337,6 +2459,656 @@ class DispatchStore:
             "total_active_flights": len(fleet),
             "impacted_count": len(impacted),
             "impacted_flights": impacted,
+        }
+
+    # ---------------- v10.0 China National Unified OCC: Two-Tier Governance, Seats & Protocol Bus ----------------
+
+    @staticmethod
+    def _format_airline_tenant(row: Any) -> Dict[str, Any]:
+        return {
+            "airline_id": str(row["airline_id"]),
+            "icao_code": str(row["icao_code"]),
+            "name": str(row["name"]),
+            "name_zh": str(row["name_zh"] or ""),
+            "aoc_cert_no": str(row["aoc_cert_no"] or ""),
+            "caac_bureau": str(row["caac_bureau"] or "NORTH"),
+            "high_plateau_approved": bool(int(row["high_plateau_approved"] or 0)),
+            "etops_max_min": int(row["etops_max_min"] or 120),
+            "crypto_suite": str(row["crypto_suite"] or "DUAL"),
+            "worm_retention_years": int(row["worm_retention_years"] or 5),
+            "active": bool(int(row["active"] or 0)),
+            "created_at_utc": str(row["created_at_utc"]),
+            "updated_at_utc": str(row["updated_at_utc"]),
+        }
+
+    def ensure_default_china_tenants(self) -> List[Dict[str, Any]]:
+        """Idempotently seed China's representative AOC carriers (CCA/CES/CSN/CSC/CXA/CHH/DEFAULT)."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    self._seed_default_china_tenants_conn(conn)
+            finally:
+                conn.close()
+        return self.list_airline_tenants()
+
+    def upsert_airline_tenant(
+        self,
+        airline_id: str,
+        icao_code: str = "",
+        name: str = "",
+        name_zh: str = "",
+        aoc_cert_no: str = "",
+        caac_bureau: str = "NORTH",
+        high_plateau_approved: bool = False,
+        etops_max_min: int = 120,
+        crypto_suite: str = "DUAL",
+        worm_retention_years: int = 5,
+        active: bool = True,
+    ) -> Dict[str, Any]:
+        aid = (airline_id or "").strip().upper()
+        if not aid:
+            raise ValueError("airline_id is required.")
+        icao = (icao_code or aid[:3]).strip().upper()
+        nm = (name or aid).strip()
+        bureau = (caac_bureau or "NORTH").strip().upper()
+        suite = (crypto_suite or "DUAL").strip().upper()
+        hp = 1 if high_plateau_approved else 0
+        etops = max(0, int(etops_max_min))
+        worm_yrs = max(1, int(worm_retention_years))
+        act = 1 if active else 0
+        now = _utc_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    conn.execute(
+                        """
+                        INSERT INTO airline_tenants (
+                            airline_id, icao_code, name, name_zh, aoc_cert_no, caac_bureau,
+                            high_plateau_approved, etops_max_min, crypto_suite, worm_retention_years,
+                            active, created_at_utc, updated_at_utc
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(airline_id) DO UPDATE SET
+                            icao_code = excluded.icao_code,
+                            name = excluded.name,
+                            name_zh = excluded.name_zh,
+                            aoc_cert_no = excluded.aoc_cert_no,
+                            caac_bureau = excluded.caac_bureau,
+                            high_plateau_approved = excluded.high_plateau_approved,
+                            etops_max_min = excluded.etops_max_min,
+                            crypto_suite = excluded.crypto_suite,
+                            worm_retention_years = excluded.worm_retention_years,
+                            active = excluded.active,
+                            updated_at_utc = excluded.updated_at_utc
+                        """,
+                        (aid, icao, nm, name_zh.strip(), aoc_cert_no.strip(), bureau, hp, etops, suite, worm_yrs, act, now, now),
+                    )
+                    row = conn.execute("SELECT * FROM airline_tenants WHERE airline_id = ?", (aid,)).fetchone()
+            finally:
+                conn.close()
+        return self._format_airline_tenant(row)
+
+    def list_airline_tenants(self, *, active_only: bool = False) -> List[Dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    if active_only:
+                        rows = conn.execute(
+                            "SELECT * FROM airline_tenants WHERE active = 1 ORDER BY airline_id ASC"
+                        ).fetchall()
+                    else:
+                        rows = conn.execute(
+                            "SELECT * FROM airline_tenants ORDER BY airline_id ASC"
+                        ).fetchall()
+                return [self._format_airline_tenant(r) for r in rows]
+            finally:
+                conn.close()
+
+    def get_airline_tenant(self, airline_id: str) -> Optional[Dict[str, Any]]:
+        aid = (airline_id or "").strip().upper()
+        if not aid:
+            return None
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    row = conn.execute("SELECT * FROM airline_tenants WHERE airline_id = ?", (aid,)).fetchone()
+                return self._format_airline_tenant(row) if row is not None else None
+            finally:
+                conn.close()
+
+    @staticmethod
+    def _format_dispatcher_seat(row: Any) -> Dict[str, Any]:
+        try:
+            active_flights = json.loads(row["active_flights_json"] or "[]")
+            if not isinstance(active_flights, list):
+                active_flights = []
+        except Exception:
+            active_flights = []
+        dh = round(float(row["duty_hours"] or 0.0), 2)
+        return {
+            "seat_id": str(row["seat_id"]),
+            "airline_id": str(row["airline_id"]),
+            "seat_name": str(row["seat_name"]),
+            "sector_scope": str(row["sector_scope"] or "DOMESTIC_TRUNK"),
+            "dispatcher_id": str(row["dispatcher_id"] or ""),
+            "dispatcher_name": str(row["dispatcher_name"] or ""),
+            "license_no": str(row["license_no"] or ""),
+            "shift_start_utc": row["shift_start_utc"],
+            "duty_hours": dh,
+            "duty_cap_warning": dh >= 9.0,
+            "duty_cap_exceeded": dh > 10.0,
+            "active_flights": active_flights,
+            "status": str(row["status"] or "ON_DUTY"),
+            "updated_at_utc": str(row["updated_at_utc"]),
+        }
+
+    def upsert_dispatcher_seat(
+        self,
+        seat_id: Optional[str] = None,
+        airline_id: str = "DEFAULT",
+        seat_name: str = "DOMESTIC-01",
+        sector_scope: str = "DOMESTIC_TRUNK",
+        dispatcher_id: str = "",
+        dispatcher_name: str = "",
+        license_no: str = "",
+        shift_start_utc: Optional[str] = None,
+        duty_hours: float = 0.0,
+        active_flights: Optional[List[str]] = None,
+        status: str = "ON_DUTY",
+    ) -> Dict[str, Any]:
+        aid = (airline_id or "").strip().upper()
+        if not aid:
+            raise PermissionError("Tenant context (airline_id) is mandatory for dispatcher seat access.")
+        sid = (seat_id or f"SEAT-{aid}-{uuid.uuid4().hex[:6].upper()}").strip().upper()
+        sname = (seat_name or sid).strip()
+        scope = (sector_scope or "DOMESTIC_TRUNK").strip().upper()
+        st = (status or "ON_DUTY").strip().upper()
+        dh = round(max(0.0, float(duty_hours)), 2)
+        flights = [str(f).strip().upper() for f in (active_flights or []) if str(f).strip()]
+        now = _utc_iso()
+        shift_ts = shift_start_utc or now
+        with self._lock:
+            conn = self._connect_tenant(aid)
+            try:
+                with conn:
+                    existing = conn.execute(
+                        "SELECT airline_id FROM dispatcher_seats WHERE seat_id = ?",
+                        (sid,),
+                    ).fetchone()
+                    if existing is not None and str(existing["airline_id"]).upper() != aid:
+                        raise PermissionError(f"Tenant isolation violation: seat '{sid}' belongs to another airline.")
+                    conn.execute(
+                        """
+                        INSERT INTO dispatcher_seats (
+                            seat_id, airline_id, seat_name, sector_scope, dispatcher_id,
+                            dispatcher_name, license_no, shift_start_utc, duty_hours,
+                            active_flights_json, status, updated_at_utc
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(seat_id) DO UPDATE SET
+                            seat_name = excluded.seat_name,
+                            sector_scope = excluded.sector_scope,
+                            dispatcher_id = excluded.dispatcher_id,
+                            dispatcher_name = excluded.dispatcher_name,
+                            license_no = excluded.license_no,
+                            shift_start_utc = excluded.shift_start_utc,
+                            duty_hours = excluded.duty_hours,
+                            active_flights_json = excluded.active_flights_json,
+                            status = excluded.status,
+                            updated_at_utc = excluded.updated_at_utc
+                        """,
+                        (
+                            sid, aid, sname, scope, dispatcher_id.strip(), dispatcher_name.strip(),
+                            license_no.strip(), shift_ts, dh, json.dumps(flights, ensure_ascii=False), st, now,
+                        ),
+                    )
+                    row = conn.execute(
+                        "SELECT * FROM dispatcher_seats WHERE seat_id = ? AND airline_id = ?",
+                        (sid, aid),
+                    ).fetchone()
+            finally:
+                conn.close()
+        return self._format_dispatcher_seat(row)
+
+    def list_dispatcher_seats(self, airline_id: str, *, status: Optional[str] = None) -> List[Dict[str, Any]]:
+        aid = (airline_id or "").strip().upper()
+        if not aid:
+            raise PermissionError("Tenant context (airline_id) is mandatory for dispatcher seat listing.")
+        with self._lock:
+            conn = self._connect_tenant(aid)
+            try:
+                with conn:
+                    if status:
+                        rows = conn.execute(
+                            "SELECT * FROM dispatcher_seats WHERE airline_id = ? AND status = ? ORDER BY seat_id ASC",
+                            (aid, status.strip().upper()),
+                        ).fetchall()
+                    else:
+                        rows = conn.execute(
+                            "SELECT * FROM dispatcher_seats WHERE airline_id = ? ORDER BY seat_id ASC",
+                            (aid,),
+                        ).fetchall()
+                return [self._format_dispatcher_seat(r) for r in rows]
+            finally:
+                conn.close()
+
+    @staticmethod
+    def _format_protocol_event(row: Any) -> Dict[str, Any]:
+        try:
+            parsed_obj = json.loads(row["parsed_json"] or "{}")
+        except Exception:
+            parsed_obj = {}
+        return {
+            "event_id": str(row["event_id"]),
+            "airline_id": str(row["airline_id"]),
+            "protocol": str(row["protocol"]),
+            "direction": str(row["direction"] or "INBOUND"),
+            "flight_no": str(row["flight_no"] or ""),
+            "release_id": row["release_id"],
+            "severity": str(row["severity"] or "INFO"),
+            "raw_message": str(row["raw_message"]),
+            "parsed": parsed_obj,
+            "received_at_utc": str(row["received_at_utc"]),
+        }
+
+    def record_protocol_event(
+        self,
+        airline_id: str = "DEFAULT",
+        protocol: str = "",
+        raw_message: str = "",
+        parsed: Optional[Dict[str, Any]] = None,
+        direction: str = "INBOUND",
+        flight_no: str = "",
+        release_id: Optional[str] = None,
+        severity: str = "INFO",
+        event_id: Optional[str] = None,
+        received_at_utc: Optional[str] = None,
+        parsed_json: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        aid = (airline_id or "").strip().upper()
+        if not aid:
+            raise PermissionError("Tenant context (airline_id) is mandatory for OCC protocol event recording.")
+        proto = (protocol or "").strip().upper()
+        if not proto:
+            raise ValueError("protocol is required for OCC protocol event.")
+        eid = (event_id or f"PEVT-{uuid.uuid4().hex[:10].upper()}").strip().upper()
+        dir_u = (direction or "INBOUND").strip().upper()
+        fn = (flight_no or "").strip().upper()
+        sev = (severity or "INFO").strip().upper()
+        ts = received_at_utc or _utc_iso()
+        if parsed is not None:
+            parsed_str = json.dumps(parsed, ensure_ascii=False)
+        elif parsed_json is not None:
+            parsed_str = str(parsed_json)
+        else:
+            parsed_str = "{}"
+
+        with self._lock:
+            conn = self._connect_tenant(aid)
+            try:
+                with conn:
+                    existing = conn.execute(
+                        "SELECT airline_id FROM occ_protocol_events WHERE event_id = ?",
+                        (eid,),
+                    ).fetchone()
+                    if existing is not None and str(existing["airline_id"]).upper() != aid:
+                        raise PermissionError(f"Tenant isolation violation: protocol event '{eid}' belongs to another airline.")
+                    conn.execute(
+                        """
+                        INSERT INTO occ_protocol_events (
+                            event_id, airline_id, protocol, direction, flight_no,
+                            release_id, severity, raw_message, parsed_json, received_at_utc
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(event_id) DO UPDATE SET
+                            protocol = excluded.protocol,
+                            direction = excluded.direction,
+                            flight_no = excluded.flight_no,
+                            release_id = excluded.release_id,
+                            severity = excluded.severity,
+                            raw_message = excluded.raw_message,
+                            parsed_json = excluded.parsed_json,
+                            received_at_utc = excluded.received_at_utc
+                        """,
+                        (eid, aid, proto, dir_u, fn, release_id, sev, raw_message, parsed_str, ts),
+                    )
+                    row = conn.execute(
+                        "SELECT * FROM occ_protocol_events WHERE event_id = ? AND airline_id = ?",
+                        (eid, aid),
+                    ).fetchone()
+            finally:
+                conn.close()
+        return self._format_protocol_event(row)
+
+    def list_protocol_events(
+        self,
+        airline_id: str,
+        flight_no: Optional[str] = None,
+        protocol: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        aid = (airline_id or "").strip().upper()
+        if not aid:
+            raise PermissionError("Tenant context (airline_id) is mandatory for OCC protocol event queries.")
+        lim = max(1, min(500, int(limit)))
+        clauses = ["airline_id = ?"]
+        params: List[Any] = [aid]
+        if flight_no:
+            clauses.append("flight_no = ?")
+            params.append(flight_no.strip().upper())
+        if protocol:
+            clauses.append("protocol = ?")
+            params.append(protocol.strip().upper())
+        params.append(lim)
+        with self._lock:
+            conn = self._connect_tenant(aid)
+            try:
+                with conn:
+                    rows = conn.execute(
+                        f"SELECT * FROM occ_protocol_events WHERE {' AND '.join(clauses)} "
+                        f"ORDER BY received_at_utc DESC, event_id DESC LIMIT ?",
+                        tuple(params),
+                    ).fetchall()
+                return [self._format_protocol_event(r) for r in rows]
+            finally:
+                conn.close()
+
+    @staticmethod
+    def _format_regulatory_inspection(row: Any) -> Dict[str, Any]:
+        try:
+            details_obj = json.loads(row["details_json"] or "{}")
+        except Exception:
+            details_obj = {}
+        return {
+            "inspection_id": str(row["inspection_id"]),
+            "inspector_id": str(row["inspector_id"]),
+            "inspector_name": str(row["inspector_name"]),
+            "scope": str(row["scope"]),
+            "target_airline_id": row["target_airline_id"],
+            "target_release_id": row["target_release_id"],
+            "verdict": str(row["verdict"] or "VIEWED"),
+            "details": details_obj,
+            "inspected_at_utc": str(row["inspected_at_utc"]),
+        }
+
+    def record_regulatory_inspection(
+        self,
+        inspector_id: str,
+        inspector_name: str = "CAAC Inspector",
+        scope: str = "NATIONAL_OVERVIEW",
+        target_airline_id: Optional[str] = None,
+        target_release_id: Optional[str] = None,
+        verdict: str = "VIEWED",
+        details: Optional[Dict[str, Any]] = None,
+        inspection_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        iid = (inspection_id or f"INSP-{uuid.uuid4().hex[:10].upper()}").strip().upper()
+        insp_id = (inspector_id or "").strip()
+        if not insp_id:
+            raise ValueError("inspector_id is required for CAAC regulatory inspection logging.")
+        insp_name = (inspector_name or "CAAC Inspector").strip()
+        sc = (scope or "NATIONAL_OVERVIEW").strip().upper()
+        t_aid = target_airline_id.strip().upper() if target_airline_id else None
+        t_rel = target_release_id.strip() if target_release_id else None
+        verd = (verdict or "VIEWED").strip().upper()
+        ts = _utc_iso()
+        det_str = json.dumps(details or {}, ensure_ascii=False)
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    conn.execute(
+                        """
+                        INSERT INTO caac_regulatory_inspections (
+                            inspection_id, inspector_id, inspector_name, scope,
+                            target_airline_id, target_release_id, verdict, details_json, inspected_at_utc
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (iid, insp_id, insp_name, sc, t_aid, t_rel, verd, det_str, ts),
+                    )
+                    row = conn.execute(
+                        "SELECT * FROM caac_regulatory_inspections WHERE inspection_id = ?",
+                        (iid,),
+                    ).fetchone()
+            finally:
+                conn.close()
+        return self._format_regulatory_inspection(row)
+
+    def list_regulatory_inspections(
+        self,
+        limit: int = 100,
+        target_airline_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        lim = max(1, min(500, int(limit)))
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    if target_airline_id:
+                        rows = conn.execute(
+                            "SELECT * FROM caac_regulatory_inspections WHERE target_airline_id = ? "
+                            "ORDER BY inspected_at_utc DESC, inspection_id DESC LIMIT ?",
+                            (target_airline_id.strip().upper(), lim),
+                        ).fetchall()
+                    else:
+                        rows = conn.execute(
+                            "SELECT * FROM caac_regulatory_inspections "
+                            "ORDER BY inspected_at_utc DESC, inspection_id DESC LIMIT ?",
+                            (lim,),
+                        ).fetchall()
+                return [self._format_regulatory_inspection(r) for r in rows]
+            finally:
+                conn.close()
+
+    @staticmethod
+    def _is_high_plateau_release(dep_icao: str, dest_icao: str, ofp_json_str: str) -> bool:
+        if (dep_icao or "").strip().upper() in CHINA_HIGH_PLATEAU_ICAOS:
+            return True
+        if (dest_icao or "").strip().upper() in CHINA_HIGH_PLATEAU_ICAOS:
+            return True
+        if not ofp_json_str:
+            return False
+        try:
+            ofp = json.loads(ofp_json_str)
+            if not isinstance(ofp, dict):
+                return False
+            if ofp.get("high_plateau") or ofp.get("is_high_plateau") or ofp.get("high_plateau_ops"):
+                return True
+            if isinstance(ofp.get("high_plateau_assessment"), dict) and ofp["high_plateau_assessment"].get("is_high_plateau"):
+                return True
+            for chk in ofp.get("checks") or []:
+                if isinstance(chk, dict):
+                    code = str(chk.get("code") or "").upper()
+                    if code.startswith(("HP-", "HIGH-PLATEAU", "PLATEAU")):
+                        return True
+        except Exception:
+            return False
+        return False
+
+    def get_regulator_national_overview(
+        self,
+        inspector_id: str,
+        inspector_name: str = "CAAC Inspector",
+    ) -> Dict[str, Any]:
+        """
+        CAAC National Read-Only Oversight Overview (v10.0):
+        Logs an immutable inspection event into `caac_regulatory_inspections` and returns
+        cross-tenant summary metrics (registered airline tenants + per-airline counts of
+        releases / GO / CAUTION / NO-GO / high-plateau / CTOT alerts / active seats).
+        Gracefully handles PostgreSQL non-superuser FORCE RLS restrictions without crashing.
+        """
+        tenants = self.list_airline_tenants()
+        tenant_map: Dict[str, Dict[str, Any]] = {t["airline_id"]: t for t in tenants}
+
+        def _make_bucket(aid: str) -> Dict[str, Any]:
+            tm = tenant_map.get(aid) or {}
+            return {
+                "airline_id": aid,
+                "icao_code": str(tm.get("icao_code") or aid[:3]),
+                "name": str(tm.get("name") or aid),
+                "name_zh": str(tm.get("name_zh") or ""),
+                "caac_bureau": str(tm.get("caac_bureau") or ""),
+                "high_plateau_approved": bool(tm.get("high_plateau_approved", False)),
+                "etops_max_min": int(tm.get("etops_max_min", 120)),
+                "crypto_suite": str(tm.get("crypto_suite") or "DUAL"),
+                "active": bool(tm.get("active", True)),
+                "total_releases": 0,
+                "go_count": 0,
+                "caution_count": 0,
+                "nogo_count": 0,
+                "joint_released_count": 0,
+                "high_plateau_count": 0,
+                "ctot_alert_count": 0,
+                "active_seats_count": 0,
+                "protocol_events_count": 0,
+                "rls_restricted": False,
+            }
+
+        buckets: Dict[str, Dict[str, Any]] = {t["airline_id"]: _make_bucket(t["airline_id"]) for t in tenants}
+        rls_restricted = False
+        is_pg = is_pg_wire_compatible(self.backend.dialect)
+
+        def _accumulate_release(row: Any) -> None:
+            aid = str(row["airline_id"] or "DEFAULT").upper()
+            b = buckets.setdefault(aid, _make_bucket(aid))
+            b["total_releases"] += 1
+            dec = str(row["decision"] or "").upper()
+            if dec == "GO":
+                b["go_count"] += 1
+            elif dec == "CAUTION":
+                b["caution_count"] += 1
+            elif dec == "NO-GO":
+                b["nogo_count"] += 1
+            if str(row["status"] or "").upper() == "JOINT_RELEASED":
+                b["joint_released_count"] += 1
+            if self._is_high_plateau_release(str(row["dep_icao"] or ""), str(row["dest_icao"] or ""), str(row["ofp_json"] or "")):
+                b["high_plateau_count"] += 1
+
+        if not is_pg:
+            with self._lock:
+                conn = self._connect()
+                try:
+                    with conn:
+                        for r in conn.execute(
+                            "SELECT airline_id, decision, status, dep_icao, dest_icao, ofp_json FROM releases"
+                        ).fetchall():
+                            _accumulate_release(r)
+                        for r in conn.execute(
+                            "SELECT airline_id, COUNT(*) AS cnt FROM aftn_filings "
+                            "WHERE ctot_utc IS NOT NULL AND ctot_utc <> '' GROUP BY airline_id"
+                        ).fetchall():
+                            aid = str(r["airline_id"] or "DEFAULT").upper()
+                            buckets.setdefault(aid, _make_bucket(aid))["ctot_alert_count"] += int(r["cnt"] or 0)
+                        for r in conn.execute(
+                            "SELECT airline_id, COUNT(*) AS total_cnt, "
+                            "SUM(CASE WHEN protocol = 'ATMB_SAM_CTOT' THEN 1 ELSE 0 END) AS ctot_cnt "
+                            "FROM occ_protocol_events GROUP BY airline_id"
+                        ).fetchall():
+                            aid = str(r["airline_id"] or "DEFAULT").upper()
+                            b = buckets.setdefault(aid, _make_bucket(aid))
+                            b["protocol_events_count"] += int(r["total_cnt"] or 0)
+                            b["ctot_alert_count"] += int(r["ctot_cnt"] or 0)
+                        for r in conn.execute(
+                            "SELECT airline_id, COUNT(*) AS cnt FROM dispatcher_seats "
+                            "WHERE status = 'ON_DUTY' GROUP BY airline_id"
+                        ).fetchall():
+                            aid = str(r["airline_id"] or "DEFAULT").upper()
+                            buckets.setdefault(aid, _make_bucket(aid))["active_seats_count"] += int(r["cnt"] or 0)
+                finally:
+                    conn.close()
+            rls_mode = "SQLITE_CROSS_TENANT_READONLY"
+        else:
+            # On PostgreSQL / PG-wire engines with non-superuser FORCE RLS, query each registered tenant
+            # inside its own transaction-local RLS context; degrade gracefully if any tenant query is restricted.
+            for tid in list(buckets.keys()):
+                conn: Optional[DBConnectionWrapper] = None
+                try:
+                    conn = self._connect_tenant(tid)
+                    with conn:
+                        for r in conn.execute(
+                            "SELECT airline_id, decision, status, dep_icao, dest_icao, ofp_json "
+                            "FROM releases WHERE airline_id = ?",
+                            (tid,),
+                        ).fetchall():
+                            _accumulate_release(r)
+                        aftn_row = conn.execute(
+                            "SELECT COUNT(*) AS cnt FROM aftn_filings "
+                            "WHERE airline_id = ? AND ctot_utc IS NOT NULL AND ctot_utc <> ''",
+                            (tid,),
+                        ).fetchone()
+                        if aftn_row:
+                            buckets[tid]["ctot_alert_count"] += int(aftn_row["cnt"] or 0)
+                        proto_row = conn.execute(
+                            "SELECT COUNT(*) AS total_cnt, "
+                            "COALESCE(SUM(CASE WHEN protocol = 'ATMB_SAM_CTOT' THEN 1 ELSE 0 END), 0) AS ctot_cnt "
+                            "FROM occ_protocol_events WHERE airline_id = ?",
+                            (tid,),
+                        ).fetchone()
+                        if proto_row:
+                            buckets[tid]["protocol_events_count"] += int(proto_row["total_cnt"] or 0)
+                            buckets[tid]["ctot_alert_count"] += int(proto_row["ctot_cnt"] or 0)
+                        seat_row = conn.execute(
+                            "SELECT COUNT(*) AS cnt FROM dispatcher_seats WHERE airline_id = ? AND status = 'ON_DUTY'",
+                            (tid,),
+                        ).fetchone()
+                        if seat_row:
+                            buckets[tid]["active_seats_count"] += int(seat_row["cnt"] or 0)
+                except Exception:
+                    rls_restricted = True
+                    buckets[tid]["rls_restricted"] = True
+                finally:
+                    if conn is not None:
+                        conn.close()
+            rls_mode = "PG_RLS_RESTRICTED_GRACEFUL" if rls_restricted else "PG_RLS_TENANT_SCOPED_READONLY"
+
+        per_airline = sorted(buckets.values(), key=lambda x: x["airline_id"])
+        totals = {
+            "airline_count": len(tenants),
+            "active_airline_count": sum(1 for t in tenants if t["active"]),
+            "total_releases": sum(b["total_releases"] for b in per_airline),
+            "go_count": sum(b["go_count"] for b in per_airline),
+            "caution_count": sum(b["caution_count"] for b in per_airline),
+            "nogo_count": sum(b["nogo_count"] for b in per_airline),
+            "joint_released_count": sum(b["joint_released_count"] for b in per_airline),
+            "high_plateau_count": sum(b["high_plateau_count"] for b in per_airline),
+            "ctot_alert_count": sum(b["ctot_alert_count"] for b in per_airline),
+            "active_seats_count": sum(b["active_seats_count"] for b in per_airline),
+            "protocol_events_count": sum(b["protocol_events_count"] for b in per_airline),
+        }
+
+        insp = self.record_regulatory_inspection(
+            inspector_id=inspector_id,
+            inspector_name=inspector_name,
+            scope="NATIONAL_OVERVIEW",
+            target_airline_id=None,
+            target_release_id=None,
+            verdict="VIEWED",
+            details={
+                "rls_mode": rls_mode,
+                "rls_restricted": rls_restricted,
+                "airline_count": totals["airline_count"],
+                "total_releases": totals["total_releases"],
+                "go_count": totals["go_count"],
+                "caution_count": totals["caution_count"],
+                "nogo_count": totals["nogo_count"],
+                "high_plateau_count": totals["high_plateau_count"],
+                "ctot_alert_count": totals["ctot_alert_count"],
+            },
+        )
+        return {
+            "generated_at_utc": _utc_iso(),
+            "read_only": True,
+            "inspector_id": insp["inspector_id"],
+            "inspector_name": insp["inspector_name"],
+            "inspection_id": insp["inspection_id"],
+            "dialect": self.backend.dialect,
+            "rls_mode": rls_mode,
+            "rls_restricted": rls_restricted,
+            "totals": totals,
+            "tenants": tenants,
+            "per_airline": per_airline,
+            "by_airline": {b["airline_id"]: b for b in per_airline},
         }
 
 

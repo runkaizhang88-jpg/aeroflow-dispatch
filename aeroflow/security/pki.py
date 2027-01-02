@@ -39,11 +39,39 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 from cryptography.x509 import ocsp
 from cryptography.x509.oid import ExtendedKeyUsageOID, ExtensionOID, NameOID
 
+from aeroflow.security.gm_crypto import (
+    sm2_generate_keypair,
+    sm2_sign,
+    sm2_verify,
+    sm3_digest,
+    sm3_hex,
+    sm4_decrypt_aead,
+    sm4_encrypt_aead,
+)
+
 
 # ---------------- Pluggable HSM / KMS Key Attestation Metadata ----------------
 
 
 _EXTERNAL_HARDWARE_SIGNER_REGISTERED = False
+
+VALID_CRYPTO_SUITES = ("DUAL", "GM_SM2", "INTERNATIONAL")
+GM_SM2_ALGORITHM_LABEL = "GM/T-0003-SM2-SM3"
+
+
+def get_active_crypto_suite(override: Optional[str] = None) -> str:
+    """
+    Resolve active cryptographic suite from override or `AEROFLOW_CRYPTO_SUITE`:
+    - `DUAL` (default): signs & verifies BOTH Ed25519+SHA-256 AND GB/T SM2+SM3
+    - `GM_SM2`: requires GB/T SM2+SM3 alongside X.509/TSA envelope
+    - `INTERNATIONAL`: Ed25519+SHA-256 primary (still verifies SM2 if attached)
+    """
+    raw = (override if override is not None else os.environ.get("AEROFLOW_CRYPTO_SUITE", "DUAL")).strip().upper()
+    if raw in VALID_CRYPTO_SUITES:
+        return raw
+    if not raw:
+        return "DUAL"
+    raise ValueError(f"Unsupported AEROFLOW_CRYPTO_SUITE '{raw}'; expected one of {VALID_CRYPTO_SUITES}")
 
 
 def get_hsm_provider_status() -> Dict[str, Any]:
@@ -52,6 +80,10 @@ def get_hsm_provider_status() -> Dict[str, Any]:
     kms_key_id = os.environ.get("AEROFLOW_KMS_KEY_ID", "").strip()
     tsa_url = os.environ.get("AEROFLOW_RFC3161_TSA_URL", "").strip()
     is_hardware = bool(_EXTERNAL_HARDWARE_SIGNER_REGISTERED and kms_key_id)
+    try:
+        crypto_suite = get_active_crypto_suite()
+    except ValueError:
+        crypto_suite = "DUAL"
     return {
         "hsm_provider": provider if is_hardware else "LOCAL_SOFTWARE_VAULT",
         "configured_hsm_provider": provider,
@@ -60,6 +92,8 @@ def get_hsm_provider_status() -> Dict[str, Any]:
         "attestation_level": "HSM_FIPS_140_3" if is_hardware else "SOFTWARE_X509_CA_LOCAL",
         "external_rfc3161_tsa_url": tsa_url or None,
         "tsa_mode": "EXTERNAL_RFC3161_TSA" if tsa_url else "INTERNAL_X509_TSA",
+        "crypto_suite": crypto_suite,
+        "gm_algorithms": ["SM2", "SM3", "SM4"],
     }
 
 
@@ -84,6 +118,36 @@ class DigitalSignatureEnvelope:
     tsa_mode: str = "INTERNAL_X509_TSA"
     attestation_level: str = "SOFTWARE_X509_CA_LOCAL"
     ltv_bundle: Optional[Dict[str, Any]] = None
+    # v10.0+ GM/T SM2/SM3 Dual-Crypto fields
+    crypto_suite: str = "DUAL"
+    sm3_digest: str = ""
+    sm2_signature_hex: str = ""
+    sm2_public_key_hex: str = ""
+    sm2_algorithm: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "canonical_payload": self.canonical_payload,
+            "signature_ed25519_b64": self.signature_ed25519_b64,
+            "public_key_pem": self.public_key_pem,
+            "key_fingerprint": self.key_fingerprint,
+            "tsa_token_sha256": self.tsa_token_sha256,
+            "signature_sha256": self.signature_sha256,
+            "signer_cert_pem": self.signer_cert_pem,
+            "issuing_ca_cert_pem": self.issuing_ca_cert_pem,
+            "root_ca_cert_pem": self.root_ca_cert_pem,
+            "cert_serial_hex": self.cert_serial_hex,
+            "rfc3161_token_b64": self.rfc3161_token_b64,
+            "tsa_cert_pem": self.tsa_cert_pem,
+            "tsa_mode": self.tsa_mode,
+            "attestation_level": self.attestation_level,
+            "ltv_bundle": self.ltv_bundle,
+            "crypto_suite": self.crypto_suite,
+            "sm3_digest": self.sm3_digest,
+            "sm2_signature_hex": self.sm2_signature_hex,
+            "sm2_public_key_hex": self.sm2_public_key_hex,
+            "sm2_algorithm": self.sm2_algorithm,
+        }
 
 
 def _write_secure_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
@@ -154,14 +218,21 @@ class PKIManager:
     - Role-isolated Ed25519 signing keys persisted securely under AEROFLOW_DATA_DIR/pki
     """
 
-    def __init__(self, pki_dir: Path) -> None:
+    def __init__(self, pki_dir: Path, *, crypto_suite: Optional[str] = None) -> None:
         self.pki_dir = Path(pki_dir)
         self.pki_dir.mkdir(parents=True, exist_ok=True)
+        self._crypto_suite_override = crypto_suite
         self._key_cache: Dict[str, Ed25519PrivateKey] = {}
+        self._sm2_key_cache: Dict[str, Tuple[str, str]] = {}
         self._cert_cache: Dict[str, x509.Certificate] = {}
         self._revoked_serials_file = self.pki_dir / "revoked_serials.json"
+        self._sm2_bindings_file = self.pki_dir / "sm2_key_bindings.json"
         self._crl_path = self.pki_dir / "issuing_ca.crl.pem"
         self._ensure_ca_hierarchy()
+
+    @property
+    def crypto_suite(self) -> str:
+        return get_active_crypto_suite(self._crypto_suite_override)
 
     def _safe_id(self, signer_key_id: str) -> str:
         raw = str(signer_key_id or "signer")
@@ -187,6 +258,10 @@ class PKIManager:
             _write_secure_bytes(kek_file, os.urandom(32).hex().encode("ascii"), 0o600)
         return kek_file.read_bytes().strip()
 
+    def _sm4_vault_kek(self) -> bytes:
+        """Derive 16-byte SM4 key-encryption key from the PKI vault passphrase using SM3."""
+        return sm3_digest(b"AEROFLOW-SM2-VAULT-KEK-V1:" + self._key_passphrase())[:16]
+
     def _load_or_gen_ed25519(self, filename: str) -> Ed25519PrivateKey:
         path = self.pki_dir / filename
         pw = self._key_passphrase()
@@ -208,6 +283,129 @@ class PKIManager:
             ),
         )
         return key
+
+    def get_or_create_sm2_keypair(self, signer_key_id: str) -> Tuple[str, str]:
+        """
+        Load or generate a per-signer GB/T 32918-2016 SM2 keypair `(priv_hex, pub_hex)`.
+        The private scalar is encrypted at rest using SM4-CTR-HMAC-SM3 authenticated vault.
+        """
+        safe = self._safe_id(signer_key_id)
+        cached = self._sm2_key_cache.get(safe)
+        if cached is not None:
+            return cached
+
+        vault_path = self.pki_dir / f"{safe}.sm2.vault.json"
+        kek16 = self._sm4_vault_kek()
+        if vault_path.exists():
+            doc = json.loads(vault_path.read_text(encoding="utf-8"))
+            pub_hex = str(doc["public_key_hex"]).strip().lower()
+            enc_env = doc["encrypted_private_key"]
+            aad = f"sm2_vault:{safe}:{pub_hex}".encode("utf-8")
+            priv_hex = sm4_decrypt_aead(kek16, enc_env, aad=aad).decode("ascii").strip().lower()
+            self._sm2_key_cache[safe] = (priv_hex, pub_hex)
+            return priv_hex, pub_hex
+
+        priv_hex, pub_hex = sm2_generate_keypair()
+        aad = f"sm2_vault:{safe}:{pub_hex}".encode("utf-8")
+        enc_env = sm4_encrypt_aead(kek16, priv_hex.encode("ascii"), aad=aad)
+        vault_doc = {
+            "schema": "AEROFLOW_SM2_VAULT_V1",
+            "curve": "sm2p256v1",
+            "cipher": "SM4-CTR-HMAC-SM3",
+            "kdf": "SM3-KEK-V1",
+            "safe_id": safe,
+            "public_key_hex": pub_hex,
+            "encrypted_private_key": enc_env,
+        }
+        _write_secure_bytes(vault_path, json.dumps(vault_doc, indent=2, sort_keys=True).encode("utf-8"), 0o600)
+        self._sm2_key_cache[safe] = (priv_hex, pub_hex)
+        self._record_sm2_binding(safe_id=safe, sm2_pub_hex=pub_hex)
+        return priv_hex, pub_hex
+
+    def _load_sm2_bindings(self) -> Dict[str, Dict[str, str]]:
+        empty: Dict[str, Dict[str, str]] = {"by_safe_id": {}, "by_ed25519_fp": {}, "by_cert_serial": {}}
+        if not self._sm2_bindings_file.exists():
+            return empty
+        try:
+            raw = json.loads(self._sm2_bindings_file.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return empty
+            return {
+                "by_safe_id": dict(raw.get("by_safe_id") or {}),
+                "by_ed25519_fp": dict(raw.get("by_ed25519_fp") or {}),
+                "by_cert_serial": dict(raw.get("by_cert_serial") or {}),
+            }
+        except Exception:
+            return empty
+
+    def _record_sm2_binding(
+        self,
+        *,
+        safe_id: str,
+        sm2_pub_hex: str,
+        ed25519_fp: str = "",
+        cert_serial_hex: str = "",
+    ) -> None:
+        bindings = self._load_sm2_bindings()
+        pub_l = sm2_pub_hex.strip().lower()
+        changed = False
+        if safe_id and bindings["by_safe_id"].get(safe_id) != pub_l:
+            bindings["by_safe_id"][safe_id] = pub_l
+            changed = True
+        if ed25519_fp and bindings["by_ed25519_fp"].get(ed25519_fp) != pub_l:
+            bindings["by_ed25519_fp"][ed25519_fp] = pub_l
+            changed = True
+        if cert_serial_hex:
+            ser_l = cert_serial_hex.strip().lower()
+            if bindings["by_cert_serial"].get(ser_l) != pub_l:
+                bindings["by_cert_serial"][ser_l] = pub_l
+                changed = True
+        if changed:
+            _write_secure_bytes(
+                self._sm2_bindings_file,
+                json.dumps(bindings, indent=2, sort_keys=True).encode("utf-8"),
+                0o600,
+            )
+
+    def get_stored_sm2_public_key(self, signer_key_id: str) -> Optional[str]:
+        """Return persisted SM2 public key hex for `signer_key_id` without decrypting the private scalar."""
+        safe = self._safe_id(signer_key_id)
+        cached = self._sm2_key_cache.get(safe)
+        if cached is not None:
+            return cached[1]
+        vault_path = self.pki_dir / f"{safe}.sm2.vault.json"
+        if vault_path.exists():
+            try:
+                doc = json.loads(vault_path.read_text(encoding="utf-8"))
+                pub = str(doc.get("public_key_hex") or "").strip().lower()
+                if pub:
+                    return pub
+            except Exception:
+                pass
+        return self._load_sm2_bindings()["by_safe_id"].get(safe)
+
+    def _lookup_stored_sm2_pubkeys(
+        self,
+        *,
+        signer_key_id: Optional[str] = None,
+        ed25519_fp: str = "",
+        cert_serial_hex: str = "",
+    ) -> List[str]:
+        found: List[str] = []
+        if signer_key_id:
+            by_id = self.get_stored_sm2_public_key(signer_key_id)
+            if by_id:
+                found.append(by_id.lower())
+        bindings = self._load_sm2_bindings()
+        if ed25519_fp:
+            by_fp = bindings["by_ed25519_fp"].get(ed25519_fp)
+            if by_fp:
+                found.append(by_fp.lower())
+        if cert_serial_hex:
+            by_ser = bindings["by_cert_serial"].get(cert_serial_hex.strip().lower())
+            if by_ser:
+                found.append(by_ser.lower())
+        return found
 
     def _ensure_ca_hierarchy(self) -> None:
         now = datetime.now(timezone.utc)
@@ -630,19 +828,38 @@ class PKIManager:
         if not chain_check["valid"]:
             raise PermissionError(f"PKI Signing Blocked: signer certificate invalid/revoked ({chain_check['reason']}).")
 
+        suite = self.crypto_suite
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-        sig_bytes = priv.sign(canonical.encode("utf-8"))
+        canonical_bytes = canonical.encode("utf-8")
+        sig_bytes = priv.sign(canonical_bytes)
         sig_b64 = base64.b64encode(sig_bytes).decode("ascii")
-        imprint = hashlib.sha256(canonical.encode("utf-8") + sig_bytes).digest()
+        imprint = hashlib.sha256(canonical_bytes + sig_bytes).digest()
         tsa_res = self.issue_rfc3161_timestamp(imprint)
         ocsp_snap = self.check_ocsp_status(cert)
         hsm = get_hsm_provider_status()
 
-        # PAdES-LTV style archive snapshot: signed OCSP response + CRL hash + CA chain at exact signing instant.
+        # GB/T 32905-2016 SM3 digest + GB/T 32918-2016 SM2 signature (DUAL / GM_SM2 suites)
+        sm3_dig = sm3_hex(canonical_bytes)
+        sm2_sig_hex = ""
+        sm2_pub_hex = ""
+        sm2_alg = ""
+        cert_serial_hex = format(cert.serial_number, "x")
+        if suite in ("DUAL", "GM_SM2"):
+            sm2_priv_hex, sm2_pub_hex = self.get_or_create_sm2_keypair(signer_key_id)
+            sm2_sig_hex = sm2_sign(sm2_priv_hex, canonical_bytes)
+            sm2_alg = GM_SM2_ALGORITHM_LABEL
+            self._record_sm2_binding(
+                safe_id=self._safe_id(signer_key_id),
+                sm2_pub_hex=sm2_pub_hex,
+                ed25519_fp=fp,
+                cert_serial_hex=cert_serial_hex,
+            )
+
+        # PAdES-LTV style archive snapshot: signed OCSP response + CRL hash + CA chain + GM/T SM2/SM3 dual-crypto proof.
         ltv_bundle = {
             "schema": "AEROFLOW_PKI_LTV_V1",
             "captured_at_utc": tsa_res["gen_time_utc"],
-            "cert_serial_hex": format(cert.serial_number, "x"),
+            "cert_serial_hex": cert_serial_hex,
             "cert_not_before_utc": cert.not_valid_before_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "cert_not_after_utc": cert.not_valid_after_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "ocsp_status_at_signing": ocsp_snap["ocsp_status"],
@@ -650,6 +867,12 @@ class PKIManager:
             "crl_sha256": hashlib.sha256(self.get_crl_pem().encode("ascii")).hexdigest(),
             "tsa_mode": tsa_res["tsa_mode"],
             "tsa_token_sha256": tsa_res["tsa_token_sha256"],
+            "crypto_suite": suite,
+            "signer_key_id": signer_key_id,
+            "sm3_digest": sm3_dig,
+            "sm2_signature_hex": sm2_sig_hex,
+            "sm2_public_key_hex": sm2_pub_hex,
+            "sm2_algorithm": sm2_alg,
         }
 
         return DigitalSignatureEnvelope(
@@ -662,13 +885,38 @@ class PKIManager:
             signer_cert_pem=cert.public_bytes(serialization.Encoding.PEM).decode("ascii"),
             issuing_ca_cert_pem=self.issuing_ca_pem,
             root_ca_cert_pem=self.root_ca_pem,
-            cert_serial_hex=format(cert.serial_number, "x"),
+            cert_serial_hex=cert_serial_hex,
             rfc3161_token_b64=tsa_res["rfc3161_token_b64"],
             tsa_cert_pem=tsa_res["tsa_cert_pem"],
             tsa_mode=tsa_res["tsa_mode"],
             attestation_level=hsm["attestation_level"],
             ltv_bundle=ltv_bundle,
+            crypto_suite=suite,
+            sm3_digest=sm3_dig,
+            sm2_signature_hex=sm2_sig_hex,
+            sm2_public_key_hex=sm2_pub_hex,
+            sm2_algorithm=sm2_alg,
         )
+
+    def sign_payload(
+        self,
+        signer_key_id: str,
+        payload: Dict[str, Any],
+        *,
+        common_name: str = "",
+        role: str = "DISPATCHER",
+        license_no: str = "N/A",
+        airline_id: str = "DEFAULT",
+    ) -> Dict[str, Any]:
+        """Sign `payload` and return a JSON-serializable dict containing Ed25519/X.509/TSA + GM/T SM2/SM3 fields."""
+        return self.sign_envelope(
+            signer_key_id,
+            payload,
+            common_name=common_name,
+            role=role,
+            license_no=license_no,
+            airline_id=airline_id,
+        ).to_dict()
 
     def verify_certificate_chain_and_revocation(
         self,
@@ -848,8 +1096,13 @@ class PKIManager:
         rfc3161_token_b64: str = "",
         signed_at_utc: Optional[str] = None,
         ltv_bundle: Optional[Dict[str, Any]] = None,
+        sm2_signature_hex: str = "",
+        sm2_public_key_hex: str = "",
+        sm3_digest: str = "",
+        signer_key_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Full 6-layer fail-closed audit verification: Ed25519 + Cert/Key Binding + X.509 CA Chain + CRL/OCSP + RFC 3161 TSA + LTV Bundle."""
+        """Full 7-layer fail-closed audit verification: Ed25519 + Cert/Key Binding + X.509 CA Chain + CRL/OCSP + RFC 3161 TSA + LTV Bundle + GM/T SM2/SM3."""
+        suite = self.crypto_suite
         sig_ok = verify_ed25519_envelope(payload, signature_ed25519_b64, public_key_pem)
         # P0-18: Fail closed on missing X.509 certificate or missing RFC 3161 timestamp token!
         if not signer_cert_pem:
@@ -862,6 +1115,9 @@ class PKIManager:
                 "ocsp_status": "MISSING_CERT",
                 "rfc3161_ok": False,
                 "ltv_bundle_verified": False,
+                "sm2_valid": False,
+                "sm3_valid": False,
+                "crypto_suite": suite,
             }
         if not rfc3161_token_b64:
             return {
@@ -873,6 +1129,9 @@ class PKIManager:
                 "ocsp_status": "MISSING_TSA",
                 "rfc3161_ok": False,
                 "ltv_bundle_verified": False,
+                "sm2_valid": False,
+                "sm3_valid": False,
+                "crypto_suite": suite,
             }
 
         cert_pubkey_match = False
@@ -925,7 +1184,67 @@ class PKIManager:
                 ltv_ok = False
                 ltv_reason = f"LTV_VERIFY_ERROR:{exc}"
 
-        all_ok = sig_ok and cert_pubkey_match and bool(chain_res["valid"]) and bool(tsa_res["valid"]) and ltv_ok
+        # Layer 7: GB/T SM2/SM3 Dual-Crypto verification + stored signer SM2 public-key binding
+        canonical_bytes = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        computed_sm3 = sm3_hex(canonical_bytes)
+        ltv_dict = ltv_bundle if isinstance(ltv_bundle, dict) else {}
+        eff_sm2_sig = (sm2_signature_hex or str(ltv_dict.get("sm2_signature_hex") or "")).strip()
+        eff_sm2_pub = (sm2_public_key_hex or str(ltv_dict.get("sm2_public_key_hex") or "")).strip()
+        eff_sm3_digest = (sm3_digest or str(ltv_dict.get("sm3_digest") or "")).strip()
+        eff_signer_id = signer_key_id or (str(ltv_dict.get("signer_key_id") or "").strip() or None)
+
+        ed_fp = hashlib.sha256(public_key_pem.encode("ascii")).hexdigest()[:16] if public_key_pem else ""
+        cert_serial_hex = format(cert_obj.serial_number, "x") if cert_obj is not None else ""
+        stored_sm2_pubs = self._lookup_stored_sm2_pubkeys(
+            signer_key_id=eff_signer_id,
+            ed25519_fp=ed_fp,
+            cert_serial_hex=cert_serial_hex,
+        )
+
+        sm2_valid = False
+        sm2_pubkey_bound = True
+        sm2_reason = "NOT_PROVIDED"
+        if eff_sm2_sig:
+            if not eff_sm2_pub:
+                unique_stored = sorted(set(stored_sm2_pubs))
+                if len(unique_stored) == 1:
+                    eff_sm2_pub = unique_stored[0]
+                else:
+                    sm2_pubkey_bound = False
+                    sm2_reason = "MISSING_SM2_PUBLIC_KEY"
+            if eff_sm2_pub:
+                if stored_sm2_pubs:
+                    for stored_pub in stored_sm2_pubs:
+                        if not hmac.compare_digest(eff_sm2_pub.lower(), stored_pub.lower()):
+                            sm2_pubkey_bound = False
+                            sm2_valid = False
+                            sm2_reason = "SM2_PUBLIC_KEY_MISMATCH_WITH_STORED_SIGNER"
+                            break
+                if sm2_pubkey_bound:
+                    sm2_valid = sm2_verify(eff_sm2_pub, canonical_bytes, eff_sm2_sig)
+                    sm2_reason = "SM2_SM3_VERIFIED" if sm2_valid else "SM2_SIGNATURE_INVALID"
+        elif suite == "GM_SM2":
+            sm2_reason = "MISSING_SM2_SIGNATURE_REQUIRED_BY_GM_SM2"
+
+        if eff_sm3_digest:
+            sm3_valid = hmac.compare_digest(eff_sm3_digest.lower(), computed_sm3.lower())
+        elif eff_sm2_sig:
+            sm3_valid = sm2_valid
+        else:
+            sm3_valid = False
+
+        gm_required = bool(eff_sm2_sig) or (suite == "GM_SM2")
+        sm3_ok_gate = sm3_valid if eff_sm3_digest else True
+        gm_ok = (sm2_valid and sm2_pubkey_bound and sm3_ok_gate) if gm_required else sm3_ok_gate
+
+        all_ok = (
+            sig_ok
+            and cert_pubkey_match
+            and bool(chain_res["valid"])
+            and bool(tsa_res["valid"])
+            and ltv_ok
+            and gm_ok
+        )
         return {
             "pki_verified": all_ok,
             "ed25519_ok": sig_ok,
@@ -945,6 +1264,12 @@ class PKIManager:
             "rfc3161_ok": bool(tsa_res["valid"]),
             "tsa_mode": tsa_res.get("tsa_mode"),
             "tsa_gen_time_utc": tsa_res.get("gen_time_utc"),
+            "crypto_suite": suite,
+            "sm2_valid": bool(sm2_valid),
+            "sm3_valid": bool(sm3_valid),
+            "sm2_pubkey_bound": bool(sm2_pubkey_bound),
+            "sm2_reason": sm2_reason,
+            "sm3_digest": computed_sm3,
         }
 
 

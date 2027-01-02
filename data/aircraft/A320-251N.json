@@ -1,0 +1,104 @@
+{
+  "code": "A320-251N",
+  "name": "Airbus A320-251N neo (LEAP-1A26)",
+  "wake_category": "M",
+  "seats": 174,
+  "limits": {
+    "oew_kg": 44300,
+    "mzfw_kg": 64300,
+    "mtow_kg": 79000,
+    "mrw_kg": 79400,
+    "mlw_kg": 67400,
+    "max_fuel_kg": 19000,
+    "max_cruise_fl": 398,
+    "opt_cruise_fl": 350,
+    "min_runway_m": 2100,
+    "max_crosswind_dry_kt": 38,
+    "max_crosswind_wet_kt": 29,
+    "max_tailwind_kt": 15,
+    "oei_ceiling_ft": 21500,
+    "oei_tas_kt": 355,
+    "rvsm_certified": true,
+    "pbn_specs": ["RNAV5", "RNAV1", "RNP4", "RNP1", "RNP_APCH", "RNP_AR"],
+    "etops_certified_min": 180,
+    "cargo_fire_suppression_min": 195,
+    "high_plateau_certified": true,
+    "cabin_oxygen_supply_min": 45
+  },
+  "performance": {
+    "mach_lrc": 0.780,
+    "mach_high_speed": 0.805,
+    "cruise_fuel_burn_kg_hr": 2120,
+    "ref_cruise_mass_kg": 63500,
+    "burn_sensitivity_per_1000kg": 0.020,
+    "fl_burn_penalty_per_1000ft": 0.013,
+    "climb_fuel_kg": 1060,
+    "climb_dist_nm": 108,
+    "climb_time_min": 19,
+    "descent_fuel_kg": 265,
+    "descent_dist_nm": 92,
+    "descent_time_min": 18,
+    "holding_fuel_kg_hr": 1860,
+    "taxi_fuel_kg": 155,
+    "ref_toda_sl_m": 2280,
+    "ref_lda_sl_m": 1660,
+    "climb_grad_2seg_ref_pct": 3.6,
+    "ci_range": [0, 99],
+    "flap_profiles": {
+      "CONF_1F": {"cl_max": 1.94, "dcd": 0.0090, "v2_over_vs": 1.20, "to_len_mult": 1.08, "v_speed_delta_kt": 7.0},
+      "CONF_2":  {"cl_max": 2.24, "dcd": 0.0165, "v2_over_vs": 1.18, "to_len_mult": 1.00, "v_speed_delta_kt": 0.0},
+      "CONF_3":  {"cl_max": 2.54, "dcd": 0.0308, "v2_over_vs": 1.16, "to_len_mult": 0.91, "v_speed_delta_kt": -6.0}
+    }
+  },
+  "weight_balance": {
+    "has_trim_tank": false,
+    "doi": 48.5,
+    "ref_arm_m": 17.85,
+    "lemac_m": 16.80,
+    "mac_m": 4.193,
+    "k_constant": 1000.0,
+    "c_constant": 50.0,
+    "pax_weight_kg": 75.0,
+    "pax_class_weights_kg": {"adult": 75.0, "child": 35.0, "infant": 10.0, "crew": 85.0},
+    "stations": {
+      "fwd_cabin_arm_m": 10.6,
+      "mid_cabin_arm_m": 17.7,
+      "aft_cabin_arm_m": 24.9,
+      "fwd_cargo_arm_m": 12.1,
+      "aft_cargo_arm_m": 23.6,
+      "wing_fuel_arm_m": 17.90,
+      "center_fuel_arm_m": 17.65,
+      "wing_tank_cap_kg": 12400
+    },
+    "envelope_polygon": [
+      { "mac": 17.0, "weight_kg": 43000 },
+      { "mac": 17.0, "weight_kg": 60000 },
+      { "mac": 21.0, "weight_kg": 79000 },
+      { "mac": 37.5, "weight_kg": 79000 },
+      { "mac": 40.0, "weight_kg": 67400 },
+      { "mac": 40.0, "weight_kg": 43000 }
+    ],
+    "zfw_envelope": [
+      { "mac": 17.5, "weight_kg": 43000 },
+      { "mac": 17.5, "weight_kg": 58000 },
+      { "mac": 19.5, "weight_kg": 64300 },
+      { "mac": 39.0, "weight_kg": 64300 },
+      { "mac": 39.5, "weight_kg": 43000 }
+    ],
+    "tow_envelope": [
+      { "mac": 17.0, "weight_kg": 43000 },
+      { "mac": 17.0, "weight_kg": 60000 },
+      { "mac": 21.0, "weight_kg": 79000 },
+      { "mac": 37.5, "weight_kg": 79000 },
+      { "mac": 40.0, "weight_kg": 67400 },
+      { "mac": 40.0, "weight_kg": 43000 }
+    ],
+    "lw_envelope": [
+      { "mac": 17.0, "weight_kg": 43000 },
+      { "mac": 17.0, "weight_kg": 60000 },
+      { "mac": 19.5, "weight_kg": 67400 },
+      { "mac": 39.5, "weight_kg": 67400 },
+      { "mac": 40.0, "weight_kg": 43000 }
+    ]
+  }
+}

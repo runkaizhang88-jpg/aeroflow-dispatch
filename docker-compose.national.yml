@@ -1,0 +1,332 @@
+# ==========================================================================
+# AeroFlow Dispatch v10.0 — China National Unified OCC Reference Stack
+#
+# Topology:
+#   * API Gateway x2 replicas (stateless ASGI, non-root, read-only rootfs)
+#   * Compute Worker Pool (`python3 -m aeroflow.worker`, stateless DAG solvers)
+#   * PostgreSQL 16 (NOBYPASSRLS role + monthly range partitioning + FORCE RLS)
+#   * PgBouncer (transaction-mode pooling safe with SET LOCAL app.current_tenant)
+#   * Redis 7 Streams (AOF + noeviction for distributed locks, cache & job queue)
+#   * MinIO S3 Object Lock WORM (CCAR-121.695 5-year COMPLIANCE retention)
+#   * Prometheus (metrics scraping across API gateways)
+# ==========================================================================
+
+x-aeroflow-common-env: &aeroflow-common-env
+  AEROFLOW_ENV: "${AEROFLOW_ENV:-production}"
+  AEROFLOW_HOST: "0.0.0.0"
+  AEROFLOW_PORT: "8765"
+  AEROFLOW_DATA_DIR: "/var/lib/aeroflow"
+  AEROFLOW_AIRGAP_MODE: "${AEROFLOW_AIRGAP_MODE:-true}"
+  AEROFLOW_ALLOW_LIVE_FETCH: "${AEROFLOW_ALLOW_LIVE_FETCH:-false}"
+  AEROFLOW_ALLOW_HOT_RELOAD: "false"
+  AEROFLOW_STREAM_TIMEOUT_SEC: "${AEROFLOW_STREAM_TIMEOUT_SEC:-90}"
+  AEROFLOW_CORS_ORIGINS: "${AEROFLOW_CORS_ORIGINS:-http://localhost:8765,http://127.0.0.1:8765,http://localhost:8766}"
+  # Routed through PgBouncer transaction-mode pooler using non-superuser NOBYPASSRLS role
+  AEROFLOW_DATABASE_URL: "${AEROFLOW_DATABASE_URL:-postgresql://aeroflow_app:${POSTGRES_APP_PASSWORD:-change_me_in_production}@pgbouncer:6432/${POSTGRES_DB:-aeroflow}}"
+  AEROFLOW_REDIS_URL: "${AEROFLOW_REDIS_URL:-redis://:${REDIS_PASSWORD:-change_me_redis_pw}@redis:6379/0}"
+  AEROFLOW_SESSION_SECRET: "${AEROFLOW_SESSION_SECRET:-replace-with-at-least-32-char-random-secret-value}"
+  AEROFLOW_SESSION_TTL_SEC: "${AEROFLOW_SESSION_TTL_SEC:-3600}"
+  AEROFLOW_API_KEY: "${AEROFLOW_API_KEY:-replace-with-strong-occ-api-key-16chars}"
+  AEROFLOW_USERS_FILE: "${AEROFLOW_USERS_FILE:-}"
+  AEROFLOW_USERS_JSON: "${AEROFLOW_USERS_JSON:-}"
+  AEROFLOW_HSM_PROVIDER: "${AEROFLOW_HSM_PROVIDER:-LOCAL_SOFTWARE_VAULT}"
+  AEROFLOW_CRYPTO_SUITE: "${AEROFLOW_CRYPTO_SUITE:-DUAL}"
+  AEROFLOW_PKI_KEK_PASSPHRASE: "${AEROFLOW_PKI_KEK_PASSPHRASE:-}"
+  AEROFLOW_RFC3161_TSA_URL: "${AEROFLOW_RFC3161_TSA_URL:-}"
+  AEROFLOW_WORM_S3_BUCKET: "${AEROFLOW_WORM_S3_BUCKET:-aeroflow-worm-compliance}"
+  AEROFLOW_WORM_S3_ENDPOINT_URL: "${AEROFLOW_WORM_S3_ENDPOINT_URL:-http://minio:9000}"
+  AEROFLOW_WORM_S3_PREFIX: "${AEROFLOW_WORM_S3_PREFIX:-aeroflow-worm/}"
+  AWS_ACCESS_KEY_ID: "${MINIO_ROOT_USER:-aeroflow_worm}"
+  AWS_SECRET_ACCESS_KEY: "${MINIO_ROOT_PASSWORD:-change_me_minio_worm_pw}"
+  AWS_DEFAULT_REGION: "${AWS_DEFAULT_REGION:-cn-north-1}"
+
+services:
+  aeroflow-api-1:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: aeroflow-dispatch:10.0.0
+    container_name: aeroflow-occ-api-1
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp
+    depends_on:
+      pgbouncer:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    ports:
+      - "${AEROFLOW_API1_PORT:-8765}:8765"
+    environment:
+      <<: *aeroflow-common-env
+      AEROFLOW_INSTANCE_ID: "api-gateway-1"
+    volumes:
+      - occ_shared_state:/var/lib/aeroflow
+    networks:
+      - occ-national-net
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/readyz', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  aeroflow-api-2:
+    image: aeroflow-dispatch:10.0.0
+    container_name: aeroflow-occ-api-2
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp
+    depends_on:
+      aeroflow-api-1:
+        condition: service_healthy
+      pgbouncer:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    ports:
+      - "${AEROFLOW_API2_PORT:-8766}:8765"
+    environment:
+      <<: *aeroflow-common-env
+      AEROFLOW_INSTANCE_ID: "api-gateway-2"
+    volumes:
+      - occ_shared_state:/var/lib/aeroflow
+    networks:
+      - occ-national-net
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/readyz', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  aeroflow-worker:
+    image: aeroflow-dispatch:10.0.0
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp
+    command: ["python3", "-m", "aeroflow.worker"]
+    deploy:
+      replicas: 2
+    depends_on:
+      pgbouncer:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    environment:
+      <<: *aeroflow-common-env
+      AEROFLOW_WORKER_CONCURRENCY: "${AEROFLOW_WORKER_CONCURRENCY:-4}"
+      AEROFLOW_WORKER_STREAM_GROUP: "${AEROFLOW_WORKER_STREAM_GROUP:-occ-dispatch-workers}"
+    volumes:
+      - occ_shared_state:/var/lib/aeroflow
+    networks:
+      - occ-national-net
+    healthcheck:
+      test: ["CMD", "python3", "-m", "aeroflow.worker", "--healthcheck"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: aeroflow-occ-postgres
+    restart: unless-stopped
+    command:
+      - "postgres"
+      - "-c"
+      - "max_connections=250"
+      - "-c"
+      - "shared_buffers=512MB"
+      - "-c"
+      - "effective_cache_size=1536MB"
+      - "-c"
+      - "wal_level=replica"
+      - "-c"
+      - "synchronous_commit=on"
+      - "-c"
+      - "password_encryption=scram-sha-256"
+      - "-c"
+      - "log_min_duration_statement=500"
+    environment:
+      POSTGRES_DB: "${POSTGRES_DB:-aeroflow}"
+      POSTGRES_USER: "${POSTGRES_USER:-aeroflow}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-change_me_in_production}"
+    volumes:
+      - occ_pgdata:/var/lib/postgresql/data
+      - ./docker/postgres/init-rls-role.sql:/docker-entrypoint-initdb.d/01-init-rls-role.sql:ro
+      - ./docker/postgres/init-partitioning-and-ha.sql:/docker-entrypoint-initdb.d/02-init-partitioning-and-ha.sql:ro
+    networks:
+      - occ-national-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-aeroflow} -d ${POSTGRES_DB:-aeroflow}"]
+      interval: 10s
+      timeout: 5s
+      retries: 8
+
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.23.1-p0
+    container_name: aeroflow-occ-pgbouncer
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_HOST: "postgres"
+      DB_PORT: "5432"
+      DB_NAME: "${POSTGRES_DB:-aeroflow}"
+      DB_USER: "aeroflow_app"
+      DB_PASSWORD: "${POSTGRES_APP_PASSWORD:-change_me_in_production}"
+      AUTH_TYPE: "scram-sha-256"
+      POOL_MODE: "transaction"
+      MAX_CLIENT_CONN: "4000"
+      DEFAULT_POOL_SIZE: "64"
+      MIN_POOL_SIZE: "10"
+      RESERVE_POOL_SIZE: "20"
+      MAX_PREPARED_STATEMENTS: "200"
+      IDLE_TRANSACTION_TIMEOUT: "30"
+      QUERY_TIMEOUT: "30"
+      IGNORE_STARTUP_PARAMETERS: "extra_float_digits,options"
+    volumes:
+      - ./docker/pgbouncer/pgbouncer.ini:/etc/pgbouncer/pgbouncer.reference.ini:ro
+    networks:
+      - occ-national-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 6432 -U aeroflow_app -d ${POSTGRES_DB:-aeroflow} || nc -z 127.0.0.1 6432"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  redis:
+    image: redis:7-alpine
+    container_name: aeroflow-occ-redis
+    restart: unless-stopped
+    command:
+      - "redis-server"
+      - "--appendonly"
+      - "yes"
+      - "--appendfsync"
+      - "everysec"
+      - "--maxmemory"
+      - "1gb"
+      - "--maxmemory-policy"
+      - "noeviction"
+      - "--requirepass"
+      - "${REDIS_PASSWORD:-change_me_redis_pw}"
+    volumes:
+      - occ_redis:/data
+    networks:
+      - occ-national-net
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a ${REDIS_PASSWORD:-change_me_redis_pw} ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+
+  minio:
+    image: minio/minio:RELEASE.2025-02-07T23-21-09Z
+    container_name: aeroflow-occ-minio-worm
+    restart: unless-stopped
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: "${MINIO_ROOT_USER:-aeroflow_worm}"
+      MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD:-change_me_minio_worm_pw}"
+    ports:
+      - "${MINIO_API_PORT:-9000}:9000"
+      - "${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - occ_minio:/data
+    networks:
+      - occ-national-net
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+
+  minio-worm-init:
+    image: minio/mc:RELEASE.2025-02-08T19-14-21Z
+    container_name: aeroflow-occ-minio-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        mc alias set local http://minio:9000 "${MINIO_ROOT_USER:-aeroflow_worm}" "${MINIO_ROOT_PASSWORD:-change_me_minio_worm_pw}"
+        mc mb --with-lock --ignore-existing local/${AEROFLOW_WORM_S3_BUCKET:-aeroflow-worm-compliance}
+        mc retention set --default COMPLIANCE 1825d local/${AEROFLOW_WORM_S3_BUCKET:-aeroflow-worm-compliance}
+        echo "MinIO S3 Object Lock WORM bucket ready (5-year COMPLIANCE retention)."
+    networks:
+      - occ-national-net
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: aeroflow-occ-prometheus
+    restart: unless-stopped
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=30d"
+    configs:
+      - source: prometheus_config
+        target: /etc/prometheus/prometheus.yml
+    ports:
+      - "${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - occ_prometheus:/prometheus
+    networks:
+      - occ-national-net
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/ready"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+
+configs:
+  prometheus_config:
+    content: |
+      global:
+        scrape_interval: 15s
+        evaluation_interval: 15s
+      scrape_configs:
+        - job_name: "aeroflow-occ-api"
+          metrics_path: "/metrics"
+          static_configs:
+            - targets: ["aeroflow-api-1:8765", "aeroflow-api-2:8765"]
+              labels:
+                service: "aeroflow-national-occ"
+
+networks:
+  occ-national-net:
+    driver: bridge
+
+volumes:
+  occ_shared_state:
+  occ_pgdata:
+  occ_redis:
+  occ_minio:
+  occ_prometheus:

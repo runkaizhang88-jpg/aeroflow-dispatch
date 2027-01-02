@@ -17,7 +17,9 @@
     "max_crosswind_wet_kt": 25,
     "max_tailwind_kt": 10,
     "etops_certified_min": 120,
-    "cargo_fire_suppression_min": 135
+    "cargo_fire_suppression_min": 135,
+    "high_plateau_certified": false,
+    "cabin_oxygen_supply_min": 15
   },
   "performance": {
     "mach_lrc": 0.775,
