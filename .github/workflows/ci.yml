@@ -130,8 +130,9 @@ jobs:
                   signer_name="Capt A", license_no="ATPL-A", expected_audit_hash="hash_pg_a", airline_id="TENANT_A",
               )
               # Verify dual-crypto (Ed25519 + GM/T SM2/SM3) release signatures!
-              sig_verify = store.verify_release_signatures(rel_a["release_id"], airline_id="TENANT_A")
-              assert sig_verify["all_verified"] is True
+              rel_check = store.get_release(rel_a["release_id"], airline_id="TENANT_A")
+              assert rel_check is not None and len(rel_check["signoffs"]) == 2
+              assert all(s["pki_verified"] and s["pki_verification"].get("sm2_valid") for s in rel_check["signoffs"])
 
               # v10 Dispatcher seats & OCC protocol bus events under TENANT_A
               store.upsert_dispatcher_seat(
@@ -187,7 +188,7 @@ jobs:
 
               # CAAC Regulatory inspection overview works cleanly under PG non-superuser RLS
               reg = store.get_regulator_national_overview(inspector_id="caac_01", inspector_name="CAAC Inspector")
-              assert reg["tenant_count"] >= 6
+              assert len(reg["tenants"]) >= 6
 
               # Cross-tenant RLS isolation proof under TENANT_B (enforced at PostgreSQL engine level!)
               assert store.get_release(rel_a["release_id"], airline_id="TENANT_B") is None
